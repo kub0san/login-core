@@ -32,7 +32,7 @@ class RegisterEventFiringTest {
         command = new RegisterCommand(TestPlugin.create(), Runnable::run, storage, new AuthState(), "SHADOW",
             (name, ip) -> {
                 throw new AssertionError("SHADOW mode must not look up names");
-            });
+            }, PasswordCommandTestSupport.permissiveBudget());
     }
 
     @AfterEach

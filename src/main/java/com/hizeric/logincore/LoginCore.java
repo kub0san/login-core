@@ -104,11 +104,17 @@ public final class LoginCore extends JavaPlugin {
             getCommand("logincore").setExecutor(adminCommand);
             getCommand("logincore").setTabCompleter(adminCommand);
 
+            // Shared across the three password commands: rotating subcommands or usernames
+            // cannot multiply the server-wide or per-IP attempt budget.
+            RateBudget authBudget = new RateBudget(
+                1_000, Duration.ofMinutes(10), 20, Duration.ofMinutes(1));
             LoginCommand loginCommand = new LoginCommand(this, workers, storage, authState,
-                authListener::onPasswordLogin);
+                authListener::onPasswordLogin, authBudget);
             RegisterCommand registerCommand = new RegisterCommand(this, workers, storage, authState,
-                getConfig().getString("mode", "ENFORCE"), (name, ip) -> mojang.lookupName(name, ip));
-            ChangepasswordCommand changepasswordCommand = new ChangepasswordCommand(this, workers, storage, authState);
+                getConfig().getString("mode", "ENFORCE"), (name, ip) -> mojang.lookupName(name, ip),
+                authBudget);
+            ChangepasswordCommand changepasswordCommand =
+                new ChangepasswordCommand(this, workers, storage, authState, authBudget);
             getCommand("login").setExecutor(loginCommand);
             getCommand("login").setTabCompleter(loginCommand);
             getCommand("register").setExecutor(registerCommand);

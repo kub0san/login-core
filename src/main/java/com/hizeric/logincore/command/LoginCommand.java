@@ -1,5 +1,6 @@
 package com.hizeric.logincore.command;
 
+import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
 import net.kyori.adventure.text.minimessage.MiniMessage;
@@ -11,6 +12,8 @@ import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -24,7 +27,9 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
 
     private static final int MAX_FAILURES = 5;
     private static final Duration WINDOW = Duration.ofSeconds(60);
+    static final String THROTTLED = "<red>Too many attempts. Please wait a moment.";
 
+    private final RateBudget rateBudget;
     private final JavaPlugin plugin;
     private final Executor workers;
     private final Storage storage;
@@ -34,12 +39,13 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
     private final ConcurrentMap<String, Failures> failures = new ConcurrentHashMap<>();
 
     public LoginCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
-                        Predicate<Player> onPasswordLogin) {
+                        Predicate<Player> onPasswordLogin, RateBudget rateBudget) {
         this.plugin = plugin;
         this.workers = workers;
         this.storage = storage;
         this.authState = authState;
         this.onPasswordLogin = onPasswordLogin;
+        this.rateBudget = rateBudget;
     }
 
     @Override
@@ -54,6 +60,11 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
         }
         if (InputSanitizer.hasControlChars(args[0])) {
             message(sender, "<red>Invalid password.");
+            return true;
+        }
+        // Consume before scheduling work so a rotated username cannot bypass the IP budget.
+        if (!rateBudget.tryConsumeForIp(remoteIp(player)) || !rateBudget.tryConsumeGlobal()) {
+            message(sender, THROTTLED);
             return true;
         }
         workers.execute(() -> login(sender, player, normalize(player.getName()), args[0]));
@@ -142,6 +153,15 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
 
     private void message(CommandSender sender, String text) {
         sender.sendMessage(miniMessage.deserialize(text));
+    }
+
+    private static String remoteIp(Player player) {
+        InetSocketAddress address = player.getAddress();
+        if (address == null) {
+            return RateBudget.GLOBAL_IP_BUCKET;
+        }
+        InetAddress inet = address.getAddress();
+        return RateBudget.normalizeIp(inet == null ? address.getHostString() : inet.getHostAddress());
     }
 
     private static String normalize(String name) {

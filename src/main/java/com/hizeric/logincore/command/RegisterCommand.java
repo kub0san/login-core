@@ -30,10 +30,12 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
     private final AccountCookie accountCookie;
     private final String mode;
     private final BiFunction<String, String, LookupResult> nameLookup;
+    private final RateBudget rateBudget;
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
 
     public RegisterCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
-                           String mode, BiFunction<String, String, LookupResult> nameLookup) {
+                           String mode, BiFunction<String, String, LookupResult> nameLookup,
+                           RateBudget rateBudget) {
         this.plugin = plugin;
         this.workers = workers;
         this.storage = storage;
@@ -41,6 +43,7 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
         this.accountCookie = new AccountCookie(plugin);
         this.mode = mode;
         this.nameLookup = nameLookup;
+        this.rateBudget = rateBudget;
     }
 
     @Override
@@ -63,6 +66,11 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
         }
         if (!PasswordPolicy.valid(args[0])) {
             message(sender, "<red>Password must be between 6 and 72 bytes.");
+            return true;
+        }
+        // One token per attempt caps both registrations and name lookups from the same IP.
+        if (!rateBudget.tryConsumeForIp(remoteIp(player)) || !rateBudget.tryConsumeGlobal()) {
+            message(sender, LoginCommand.THROTTLED);
             return true;
         }
         workers.execute(() -> register(sender, player, args[0]));

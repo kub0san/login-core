@@ -4,7 +4,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.Deque;
-import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 public final class RateBudget {
@@ -18,7 +19,8 @@ public final class RateBudget {
     private final int perIpLimit;
     private final Duration perIpWindow;
     private final Deque<Long> globalTimestamps = new ArrayDeque<>();
-    private final Map<String, Deque<Long>> perIpTimestamps = new HashMap<>();
+    // Access order: the first iterator entry is the least-recently-used IP bucket.
+    private final Map<String, Deque<Long>> perIpTimestamps = new LinkedHashMap<>(16, 0.75f, true);
     private final Object lock = new Object();
 
     public RateBudget(int globalLimit, Duration globalWindow, int perIpLimit, Duration perIpWindow) {
@@ -58,8 +60,11 @@ public final class RateBudget {
                     prune(entry.getValue(), perIpWindow);
                     return entry.getValue().isEmpty();
                 });
+                // Expired buckets are gone; evict the LRU one rather than denying every new IP.
                 if (perIpTimestamps.size() >= MAX_TRACKED_IPS) {
-                    return false;
+                    Iterator<String> iterator = perIpTimestamps.keySet().iterator();
+                    iterator.next();
+                    iterator.remove();
                 }
             }
             Deque<Long> timestamps = perIpTimestamps.computeIfAbsent(bucket, ignored -> new ArrayDeque<>());

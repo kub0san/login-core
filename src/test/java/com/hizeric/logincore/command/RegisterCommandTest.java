@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -44,7 +45,8 @@ class RegisterCommandTest {
     }
 
     private RegisterCommand commandWithLookup(BiFunction<String, String, LookupResult> lookup) {
-        return new RegisterCommand(TestPlugin.create(), Runnable::run, storage, state, "ENFORCE", lookup);
+        return new RegisterCommand(TestPlugin.create(), Runnable::run, storage, state, "ENFORCE", lookup,
+            PasswordCommandTestSupport.permissiveBudget());
     }
 
     @Test
@@ -203,7 +205,7 @@ class RegisterCommandTest {
         command = new RegisterCommand(TestPlugin.create(), Runnable::run, storage, state, "SHADOW",
             (name, ip) -> {
                 throw new AssertionError("SHADOW mode must not look up names");
-            });
+            }, PasswordCommandTestSupport.permissiveBudget());
         Recorder player = PasswordCommandTestSupport.player("ShadowGuy");
 
         assertTrue(command.onCommand(player.player(), null, "register", new String[]{"secret12", "secret12"}));
@@ -257,5 +259,46 @@ class RegisterCommandTest {
     void tabCompletionNeverSuggestsPasswords() {
         assertTrue(command.onTabComplete(PasswordCommandTestSupport.player("OfflineGuy").player(), null,
             "register", new String[]{""}).isEmpty());
+    }
+
+    @Test
+    void perIpBudgetBlocksRotatedRegistrations() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        RateBudget budget = new RateBudget(100, Duration.ofMinutes(10), 1, Duration.ofMinutes(1));
+        RegisterCommand limited = new RegisterCommand(TestPlugin.create(), Runnable::run, storage, state,
+            "ENFORCE", (name, ip) -> {
+                calls.incrementAndGet();
+                return LookupResult.notPremium();
+            }, budget);
+        Recorder first = PasswordCommandTestSupport.player("BudgetGuy", "203.0.113.1");
+        Recorder rotated = PasswordCommandTestSupport.player("RotatedGuy", "203.0.113.1");
+
+        assertTrue(limited.onCommand(first.player(), null, "register", new String[]{"secret12", "secret12"}));
+        assertTrue(limited.onCommand(rotated.player(), null, "register", new String[]{"secret12", "secret12"}));
+
+        assertEquals(1, calls.get(), "a throttled registration must not perform a name lookup");
+        assertTrue(storage.verifyPassword("BUDGETGUY", "secret12").get());
+        assertFalse(storage.isRegistered("RotatedGuy").get());
+        assertTrue(rotated.said("Too many attempts"), rotated.transcript());
+    }
+
+    @Test
+    void globalBudgetBlocksNewIpsAfterExhaustion() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        RateBudget budget = new RateBudget(1, Duration.ofMinutes(10), 100, Duration.ofMinutes(1));
+        RegisterCommand limited = new RegisterCommand(TestPlugin.create(), Runnable::run, storage, state,
+            "ENFORCE", (name, ip) -> {
+                calls.incrementAndGet();
+                return LookupResult.notPremium();
+            }, budget);
+        Recorder first = PasswordCommandTestSupport.player("FirstGuy", "203.0.113.1");
+        Recorder second = PasswordCommandTestSupport.player("SecondGuy", "203.0.113.2");
+
+        assertTrue(limited.onCommand(first.player(), null, "register", new String[]{"secret12", "secret12"}));
+        assertTrue(limited.onCommand(second.player(), null, "register", new String[]{"secret12", "secret12"}));
+
+        assertEquals(1, calls.get());
+        assertFalse(storage.isRegistered("SecondGuy").get());
+        assertTrue(second.said("Too many attempts"), second.transcript());
     }
 }

@@ -1,14 +1,17 @@
 package com.hizeric.logincore.command;
 
+import com.hizeric.logincore.mojang.RateBudget;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.entity.Player;
 
 import java.lang.reflect.Proxy;
+import java.net.InetSocketAddress;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -19,12 +22,24 @@ final class PasswordCommandTestSupport {
     private PasswordCommandTestSupport() {
     }
 
+    /** No throttling for tests that exercise password logic rather than rate limits. */
+    static RateBudget permissiveBudget() {
+        return new RateBudget(1_000_000, Duration.ofMinutes(10), 1_000_000, Duration.ofMinutes(10));
+    }
+
     static Recorder player(String name) {
+        return player(name, null);
+    }
+
+    /** Unresolved address keeps IP-rotation tests free of DNS while still exercising remoteIp(). */
+    static Recorder player(String name, String ip) {
+        InetSocketAddress address = ip == null ? null : InetSocketAddress.createUnresolved(ip, 25565);
         List<String> messages = new CopyOnWriteArrayList<>();
         List<String> kicks = new CopyOnWriteArrayList<>();
         Player proxy = (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
             (self, method, args) -> switch (method.getName()) {
                 case "getName" -> name;
+                case "getAddress" -> address;
                 case "hasPermission" -> Boolean.TRUE;
                 case "isOnline" -> Boolean.TRUE;
                 case "sendMessage" -> {

@@ -2,6 +2,7 @@ package com.hizeric.logincore.command;
 
 import com.hizeric.logincore.TestPlugin;
 import com.hizeric.logincore.command.PasswordCommandTestSupport.Recorder;
+import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
 import org.junit.jupiter.api.AfterEach;
@@ -11,6 +12,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.time.Duration;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -38,7 +40,8 @@ class LoginCommandTest {
         storage = new Storage(temporaryDirectory.resolve("login.db"));
         storage.registerPlayer("OfflineGuy", "secret12").get();
         state = new AuthState();
-        command = new LoginCommand(TestPlugin.create(), Runnable::run, storage, state, player -> true);
+        command = new LoginCommand(TestPlugin.create(), Runnable::run, storage, state, player -> true,
+            PasswordCommandTestSupport.permissiveBudget());
     }
 
     @AfterEach
@@ -61,7 +64,7 @@ class LoginCommandTest {
     void rejectedPasswordHookSkipsGrantAndSuccessMessage() throws Exception {
         Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
         LoginCommand hooked = new LoginCommand(TestPlugin.create(), Runnable::run, storage, state,
-            candidate -> false);
+            candidate -> false, PasswordCommandTestSupport.permissiveBudget());
 
         assertTrue(hooked.onCommand(player.player(), null, "login", new String[]{"secret12"}));
 
@@ -77,7 +80,7 @@ class LoginCommandTest {
         LoginCommand hooked = new LoginCommand(TestPlugin.create(), Runnable::run, storage, state,
             candidate -> {
                 throw new IllegalStateException("<red>INJECTED</red>");
-            });
+            }, PasswordCommandTestSupport.permissiveBudget());
 
         assertTrue(hooked.onCommand(player.player(), null, "login", new String[]{"secret12"}));
 
@@ -122,7 +125,7 @@ class LoginCommandTest {
                 hookThread.set(Thread.currentThread().getName());
                 hookCalled.countDown();
                 return true;
-            });
+            }, PasswordCommandTestSupport.permissiveBudget());
             Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
 
             assertTrue(offloaded.onCommand(player.player(), null, "login", new String[]{"secret12"}));
@@ -223,5 +226,39 @@ class LoginCommandTest {
     void tabCompletionNeverSuggestsPasswords() {
         assertTrue(command.onTabComplete(PasswordCommandTestSupport.player("OfflineGuy").player(), null,
             "login", new String[]{""}).isEmpty());
+    }
+
+    @Test
+    void perIpBudgetBlocksRotatedUsernames() {
+        RateBudget budget = new RateBudget(100, Duration.ofMinutes(10), 1, Duration.ofMinutes(1));
+        LoginCommand limited = new LoginCommand(TestPlugin.create(), Runnable::run, storage, state,
+            candidate -> true, budget);
+        Recorder first = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
+        Recorder rotated = PasswordCommandTestSupport.player("RotatedGuy", "203.0.113.1");
+
+        assertTrue(limited.onCommand(first.player(), null, "login", new String[]{"wrongpass"}));
+        assertTrue(limited.onCommand(rotated.player(), null, "login", new String[]{"secret12"}));
+
+        assertTrue(first.said("attempts remaining"), first.transcript());
+        assertTrue(rotated.said("Too many attempts"), rotated.transcript());
+        assertFalse(rotated.said("logged in"), rotated.transcript());
+        assertFalse(state.isAuthenticated("rotatedguy"));
+    }
+
+    @Test
+    void globalBudgetBlocksNewIpsAfterExhaustion() throws Exception {
+        storage.registerPlayer("OtherGuy", "secret12").get();
+        RateBudget budget = new RateBudget(1, Duration.ofMinutes(10), 100, Duration.ofMinutes(1));
+        LoginCommand limited = new LoginCommand(TestPlugin.create(), Runnable::run, storage, state,
+            candidate -> true, budget);
+        Recorder first = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
+        Recorder second = PasswordCommandTestSupport.player("OtherGuy", "203.0.113.2");
+
+        assertTrue(limited.onCommand(first.player(), null, "login", new String[]{"wrongpass"}));
+        assertTrue(limited.onCommand(second.player(), null, "login", new String[]{"secret12"}));
+
+        assertTrue(second.said("Too many attempts"), second.transcript());
+        assertFalse(state.isAuthenticated("otherguy"));
+        assertFalse(second.said("logged in"), second.transcript());
     }
 }

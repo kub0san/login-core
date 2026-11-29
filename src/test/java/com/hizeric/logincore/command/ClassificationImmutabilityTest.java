@@ -27,12 +27,14 @@ class ClassificationImmutabilityTest {
 
             TestPlugin plugin = TestPlugin.create();
             AuthState state = new AuthState();
-            LoginCommand login = new LoginCommand(plugin, Runnable::run, storage, state, player -> true);
+            LoginCommand login = new LoginCommand(plugin, Runnable::run, storage, state, player -> true,
+                PasswordCommandTestSupport.permissiveBudget());
             RegisterCommand register = new RegisterCommand(plugin, Runnable::run, storage, state, "SHADOW",
                 (name, ip) -> {
                     throw new AssertionError("SHADOW mode must not look up names");
-                });
-            ChangepasswordCommand changepassword = new ChangepasswordCommand(plugin, Runnable::run, storage, state);
+                }, PasswordCommandTestSupport.permissiveBudget());
+            ChangepasswordCommand changepassword = new ChangepasswordCommand(plugin, Runnable::run, storage, state,
+                PasswordCommandTestSupport.permissiveBudget());
 
             PasswordCommandTestSupport.Recorder premium = PasswordCommandTestSupport.player("PremiumGuy");
             PasswordCommandTestSupport.Recorder offline = PasswordCommandTestSupport.player("OfflineGuy");

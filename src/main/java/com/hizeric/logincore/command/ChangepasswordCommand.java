@@ -1,5 +1,6 @@
 package com.hizeric.logincore.command;
 
+import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
 import net.kyori.adventure.text.minimessage.MiniMessage;
@@ -11,22 +12,37 @@ import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 
 public final class ChangepasswordCommand implements CommandExecutor, TabCompleter {
 
+    private static final int MAX_FAILURES = 5;
+    private static final Duration WINDOW = Duration.ofSeconds(60);
+
+    private final RateBudget rateBudget;
     private final JavaPlugin plugin;
     private final Executor workers;
     private final Storage storage;
     private final AuthState authState;
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
+    private final ConcurrentMap<String, Failures> failures = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Failures> ipFailures = new ConcurrentHashMap<>();
 
-    public ChangepasswordCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState) {
+    public ChangepasswordCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
+                                 RateBudget rateBudget) {
         this.plugin = plugin;
         this.workers = workers;
         this.storage = storage;
         this.authState = authState;
+        this.rateBudget = rateBudget;
     }
 
     @Override
@@ -47,7 +63,12 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
             message(sender, "<red>Password must be between 6 and 72 bytes.");
             return true;
         }
-        workers.execute(() -> changePassword(sender, player.getName(), args[0], args[1]));
+        String ip = remoteIp(player);
+        if (!rateBudget.tryConsumeForIp(ip) || !rateBudget.tryConsumeGlobal()) {
+            message(sender, LoginCommand.THROTTLED);
+            return true;
+        }
+        workers.execute(() -> changePassword(sender, player, ip, args[0], args[1]));
         return true;
     }
 
@@ -56,7 +77,9 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
         return List.of();
     }
 
-    private void changePassword(CommandSender sender, String name, String oldPassword, String newPassword) {
+    private void changePassword(CommandSender sender, Player player, String ip,
+                                String oldPassword, String newPassword) {
+        String name = player.getName();
         try {
             if ("PREMIUM".equalsIgnoreCase(storage.classification(name).get().orElse(null))) {
                 onMain(() -> message(sender, "<red>Premium accounts do not use passwords."));
@@ -67,7 +90,12 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
                 return;
             }
             if (storage.changePassword(name, oldPassword, newPassword).get()) {
+                failures.remove(normalize(name));
+                ipFailures.remove(ip);
                 onMain(() -> message(sender, "<green>Your password changed."));
+            } else if (tooManyFailures(normalize(name), ip)) {
+                onMain(() -> player.kick(miniMessage.deserialize(
+                    "<red>Too many failed password-change attempts. Reconnect and try again.")));
             } else {
                 onMain(() -> message(sender, "<red>Current password is incorrect."));
             }
@@ -75,6 +103,34 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
             onMain(() -> message(sender, "<red>Password change failed: "
                 + InputSanitizer.escapeMiniMessage(ex.getMessage())));
         }
+    }
+
+    /** Wrong old passwords count per name and per IP; either budget reaching five locks the caller out. */
+    private boolean tooManyFailures(String name, String ip) {
+        Instant now = Instant.now();
+        int nameCount = failures.compute(name, (key, previous) -> extend(previous, now)).count();
+        int ipCount = ipFailures.compute(ip, (key, previous) -> extend(previous, now)).count();
+        return nameCount >= MAX_FAILURES || ipCount >= MAX_FAILURES;
+    }
+
+    private static Failures extend(Failures previous, Instant now) {
+        if (previous == null || !previous.firstAt().plus(WINDOW).isAfter(now)) {
+            return new Failures(1, now);
+        }
+        return new Failures(previous.count() + 1, previous.firstAt());
+    }
+
+    private static String remoteIp(Player player) {
+        InetSocketAddress address = player.getAddress();
+        if (address == null) {
+            return RateBudget.GLOBAL_IP_BUCKET;
+        }
+        InetAddress inet = address.getAddress();
+        return RateBudget.normalizeIp(inet == null ? address.getHostString() : inet.getHostAddress());
+    }
+
+    private static String normalize(String name) {
+        return name.toLowerCase(Locale.ROOT);
     }
 
     private void onMain(Runnable action) {
@@ -87,5 +143,8 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
 
     private void message(CommandSender sender, String text) {
         sender.sendMessage(miniMessage.deserialize(text));
+    }
+
+    private record Failures(int count, Instant firstAt) {
     }
 }
