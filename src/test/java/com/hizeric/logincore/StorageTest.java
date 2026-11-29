@@ -6,6 +6,9 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,9 +23,11 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -439,6 +444,58 @@ class StorageTest {
     }
 
     @Test
+    void renameRollsBackOnRuntimeError() throws Exception {
+        assertRenameRollsBackOn(new IllegalStateException("forced runtime failure"));
+    }
+
+    @Test
+    void renameRollsBackOnError() throws Exception {
+        // An Error is not a RuntimeException; only a Throwable catch-all rolls this back.
+        assertRenameRollsBackOn(new AssertionError("forced error"));
+    }
+
+    private void assertRenameRollsBackOn(Throwable failure) throws Exception {
+        Path database = temporaryDirectory.resolve("rollback-" + failure.getClass().getSimpleName() + ".db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            storage.putLink("OldName", UUID, "OldName", "AUTO").get();
+            storage.setClassification("OldName", "PREMIUM").get();
+            insertAuthme(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
+            insertAuthme(connection, "NewName", "squatter-hash", 77L, "NewName", "squatter-token");
+            storage.setClassification("NewName", "OFFLINE").get();
+
+            Connection real = storageConnection(storage);
+            Connection failing = (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class}, (proxy, method, args) -> {
+                    if ("commit".equals(method.getName())) {
+                        throw failure;
+                    }
+                    try {
+                        return method.invoke(real, args);
+                    } catch (InvocationTargetException ex) {
+                        throw ex.getCause();
+                    }
+                });
+            Field field = Storage.class.getDeclaredField("connection");
+            field.setAccessible(true);
+            field.set(storage, failing);
+
+            CompletionException thrown = assertThrows(CompletionException.class,
+                () -> storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").join());
+            assertSame(failure, thrown.getCause(), "the original throwable must be rethrown unchanged");
+            field.set(storage, real); // let close() operate on the real connection
+
+            assertEquals(UUID, storage.link("OldName").get().orElseThrow().mojangUuid());
+            assertEquals("PREMIUM", storage.classification("OldName").get().orElseThrow());
+            assertEquals("premium-hash", authmeString(connection, "oldname", "password"));
+            assertEquals("squatter-hash", authmeString(connection, "newname", "password"));
+            assertEquals("OFFLINE", storage.classification("NewName").get().orElseThrow());
+            assertTrue(storage.link("NewName").get().isEmpty());
+            assertEquals(0, countEvicted(connection), "the forced failure must not add to the archive");
+            assertTrue(real.getAutoCommit(), "the wrapper must restore the prior auto-commit state");
+        }
+    }
+
+    @Test
     void restoreEvictedBringsBackPasswordAndRegdate() throws Exception {
         Path database = temporaryDirectory.resolve("restore.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {
@@ -485,6 +542,25 @@ class StorageTest {
     }
 
     @Test
+    void restoreEvictedTreatsClassificationWithoutAuthmeAsCollision() throws Exception {
+        Path database = temporaryDirectory.resolve("restore-classification-only.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            insertAuthme(connection, "NewName", "squatter-hash", 77L, "NewName", "squatter-token");
+            storage.setClassification("NewName", "OFFLINE").get();
+            assertEquals(Storage.RenameMigrationResult.COMMITTED,
+                storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get());
+
+            storage.setClassification("Returning", "OFFLINE").get();
+            assertEquals(Storage.RestoreResult.COLLISION,
+                storage.restoreEvicted("squatter-token", "Returning").get());
+
+            assertFalse(storage.isRegistered("Returning").get(), "the rolled-back authme insert must not persist");
+            assertEquals("OFFLINE", storage.classification("Returning").get().orElseThrow());
+            assertTrue(storage.findEvicted("squatter-token").get().isPresent(), "the archive must survive");
+        }
+    }
+
+    @Test
     void registerPlayerAssignsAnAccountToken() throws Exception {
         Path database = temporaryDirectory.resolve("register-token.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {
@@ -493,6 +569,69 @@ class StorageTest {
             assertEquals(token, java.util.UUID.fromString(token).toString(),
                 "new accounts need a token so a later eviction can be restored");
         }
+    }
+
+    @Test
+    void concurrentRegistrationsLeaveExactlyOneRow() throws Exception {
+        Path database = temporaryDirectory.resolve("concurrent-register.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            CompletableFuture<Boolean> first = storage.registerPlayer("SameName", "hunter2");
+            CompletableFuture<Boolean> second = storage.registerPlayer("samename", "hunter2");
+
+            boolean firstWon = first.join();
+            boolean secondWon = second.join();
+
+            assertTrue(firstWon ^ secondWon, "exactly one registration for a name may win");
+            assertEquals(1, countAuthme(connection));
+            assertTrue(storage.verifyPassword("SAMENAME", "hunter2").get());
+        }
+    }
+
+    @Test
+    void authmePasswordIsCaseInsensitiveAndBlankSafe() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("authme-password.db"))) {
+            assertTrue(storage.registerPlayer("NoTcH", "hunter2").get());
+            assertTrue(storage.authmePassword("NOTCH").get().isPresent());
+            assertTrue(storage.authmePassword("").get().isEmpty());
+        }
+    }
+
+    @Test
+    void backupCollisionProducesAFreshCopy() throws Exception {
+        Path database = temporaryDirectory.resolve("backup-collision.db");
+        try (Storage storage = new Storage(database)) {
+            Path first = invokeBackup(storage);
+            Path second = invokeBackup(storage);
+
+            assertNotEquals(first, second, "a same-second collision must not overwrite the first backup");
+            assertArrayEquals(Files.readAllBytes(database), Files.readAllBytes(first));
+            assertArrayEquals(Files.readAllBytes(database), Files.readAllBytes(second));
+        }
+    }
+
+    @Test
+    void closeRollsBackBeforeClosingConnection() throws Exception {
+        Storage storage = new Storage(temporaryDirectory.resolve("close-rollback.db"));
+        Connection real = storageConnection(storage);
+        real.setAutoCommit(false);
+        List<String> calls = new ArrayList<>();
+        Connection tracking = (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+            new Class<?>[]{Connection.class}, (proxy, method, args) -> {
+                calls.add(method.getName());
+                try {
+                    return method.invoke(real, args);
+                } catch (InvocationTargetException ex) {
+                    throw ex.getCause();
+                }
+            });
+        Field field = Storage.class.getDeclaredField("connection");
+        field.setAccessible(true);
+        field.set(storage, tracking);
+
+        storage.close();
+
+        assertTrue(calls.indexOf("rollback") >= 0 && calls.indexOf("rollback") < calls.indexOf("close"),
+            "rollback must happen before close: " + calls);
     }
 
     @Test
@@ -575,6 +714,23 @@ class StorageTest {
         try (Statement statement = connection.createStatement();
              ResultSet result = statement.executeQuery("SELECT COUNT(*) FROM evicted_accounts")) {
             return result.next() ? result.getInt(1) : 0;
+        }
+    }
+
+    private static int countAuthme(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement();
+             ResultSet result = statement.executeQuery("SELECT COUNT(*) FROM authme")) {
+            return result.next() ? result.getInt(1) : 0;
+        }
+    }
+
+    private static Path invokeBackup(Storage storage) throws Exception {
+        Method method = Storage.class.getDeclaredMethod("backupDatabase");
+        method.setAccessible(true);
+        try {
+            return (Path) method.invoke(storage);
+        } catch (InvocationTargetException ex) {
+            throw (Exception) ex.getCause();
         }
     }
 

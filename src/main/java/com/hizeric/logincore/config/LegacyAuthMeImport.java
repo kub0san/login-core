@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -50,11 +51,20 @@ public final class LegacyAuthMeImport {
         // Read the legacy pointers before anything is rewritten.
         String backend = disk.getString("DataSource.backend", "SQLITE");
         String databaseName = disk.getString("DataSource.mySQLDatabase", "authme");
+        if (!isValidDatabaseName(databaseName)) {
+            logger.severe("Invalid legacy database name: " + databaseName);
+            throw new IOException("Invalid legacy database name: " + databaseName);
+        }
 
         Path authmeDb = dataFolder.resolve("authme.db");
         boolean databaseCopied = false;
         if ("SQLITE".equalsIgnoreCase(backend)) {
             Path legacyDb = dataFolder.resolve(databaseName + ".db");
+            Path normalizedFolder = dataFolder.toAbsolutePath().normalize();
+            if (!legacyDb.toAbsolutePath().normalize().startsWith(normalizedFolder)) {
+                logger.severe("Legacy database path escapes the data folder: " + databaseName);
+                throw new IOException("Invalid legacy database name: " + databaseName);
+            }
             if (!legacyDb.toAbsolutePath().normalize().equals(authmeDb.toAbsolutePath().normalize())
                 && Files.exists(legacyDb)) {
                 if (Files.exists(authmeDb)) {
@@ -86,9 +96,26 @@ public final class LegacyAuthMeImport {
     }
 
     private static void copySibling(Path legacyDb, Path authmeDb, String suffix) throws IOException {
-        Path source = Path.of(legacyDb + suffix);
+        Path source = legacyDb.resolveSibling(legacyDb.getFileName() + suffix);
         if (Files.exists(source)) {
-            Files.copy(source, Path.of(authmeDb + suffix));
+            Files.copy(source, authmeDb.resolveSibling(authmeDb.getFileName() + suffix));
+        }
+    }
+
+    private static boolean isValidDatabaseName(String name) {
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        if (name.contains("/") || name.contains("\\") || name.contains("..")) {
+            return false;
+        }
+        if (!name.matches("[A-Za-z0-9][A-Za-z0-9_.-]*")) {
+            return false;
+        }
+        try {
+            return Path.of(name).getFileName().toString().equals(name);
+        } catch (InvalidPathException ex) {
+            return false;
         }
     }
 }

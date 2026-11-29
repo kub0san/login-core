@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LegacyAuthMeImportTest {
@@ -114,6 +115,24 @@ class LegacyAuthMeImportTest {
         assertArrayEquals("wal".getBytes(StandardCharsets.UTF_8), Files.readAllBytes(fresh.resolve("authme.db-wal")));
         assertArrayEquals("shm".getBytes(StandardCharsets.UTF_8), Files.readAllBytes(fresh.resolve("authme.db-shm")));
         assertTrue(Files.exists(fresh.resolve("custom.db")), "the legacy file is never deleted");
+    }
+
+    @Test
+    void pathTraversalDatabaseNameIsRejectedBeforeAnyWrite() throws Exception {
+        Path folder = temporaryDirectory.resolve("traversal");
+        Files.createDirectories(folder);
+        String traversalConfig = LEGACY_CONFIG.replace("MYSQL", "SQLITE")
+            .replace("mySQLDatabase: authme", "mySQLDatabase: ../../evil");
+        Files.writeString(folder.resolve("config.yml"), traversalConfig, StandardCharsets.UTF_8);
+
+        IOException failure = assertThrows(IOException.class, () -> importIfNeeded(folder));
+
+        assertTrue(failure.getMessage().contains("Invalid legacy database name"));
+        assertArrayEquals(traversalConfig.getBytes(StandardCharsets.UTF_8),
+            Files.readAllBytes(folder.resolve("config.yml")), "config must stay untouched for retry");
+        assertFalse(Files.exists(folder.resolve("authme.db")));
+        assertFalse(Files.exists(folder.resolve("../../evil.db")), "nothing may be written outside the data folder");
+        assertEquals(0, filesMatching(folder, ".legacy-"));
     }
 
     @Test

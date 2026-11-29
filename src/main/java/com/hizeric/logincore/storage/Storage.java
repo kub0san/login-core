@@ -1,7 +1,6 @@
 package com.hizeric.logincore.storage;
 
 import java.io.IOException;
-import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -248,10 +247,13 @@ public final class Storage implements AutoCloseable {
 
     /** Reads the stored AuthMe password hash; empty when the name has no authme row. */
     public CompletableFuture<Optional<String>> authmePassword(String name) {
+        if (name == null || name.isBlank()) {
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
         return submit(() -> {
             try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT password FROM authme WHERE username = ? COLLATE NOCASE")) {
-                statement.setString(1, name);
+                statement.setString(1, normalize(name));
                 try (ResultSet result = statement.executeQuery()) {
                     return result.next() ? Optional.ofNullable(result.getString(1)) : Optional.empty();
                 }
@@ -341,16 +343,7 @@ public final class Storage implements AutoCloseable {
         String hashed = com.hizeric.logincore.authme.BCrypt.hashpw(password, hash);
         String normalized = normalize(name);
         return submit(() -> {
-            // Check existing
-            try (PreparedStatement check = connection.prepareStatement(
-                    "SELECT 1 FROM authme WHERE username = ? COLLATE NOCASE")) {
-                check.setString(1, normalized);
-                try (ResultSet rs = check.executeQuery()) {
-                    if (rs.next()) {
-                        return false;
-                    }
-                }
-            }
+            // Insert directly: the UNIQUE constraint is the only atomic existence check.
             try (PreparedStatement insert = connection.prepareStatement("""
                 INSERT INTO authme (username, password, regdate, regip, realname, playerUUID, account_token, isLogged, hasSession)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)
@@ -364,8 +357,17 @@ public final class Storage implements AutoCloseable {
                 insert.setString(7, UUID.randomUUID().toString());
                 insert.executeUpdate();
                 return true;
+            } catch (SQLException ex) {
+                if (isUniqueViolation(ex)) {
+                    return false;
+                }
+                throw ex;
             }
         });
+    }
+
+    private static boolean isUniqueViolation(SQLException ex) {
+        return ex.getMessage() != null && ex.getMessage().toLowerCase(Locale.ROOT).contains("unique");
     }
 
     /** Verifies a plain password against the stored BCrypt hash. Returns false if no account or unsupported hash. */
@@ -463,11 +465,13 @@ public final class Storage implements AutoCloseable {
         String timestamp = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
             .withZone(ZoneOffset.UTC).format(Instant.now());
         Path backup = databasePath.resolveSibling(databasePath.getFileName() + ".bak-" + timestamp);
+        // Keep prior backups intact: a same-second collision gets a fresh sibling name.
+        int attempt = 0;
+        while (Files.exists(backup)) {
+            backup = databasePath.resolveSibling(databasePath.getFileName() + ".bak-" + timestamp + "-" + (++attempt));
+        }
         try {
-            // No REPLACE_EXISTING: an existing backup at this timestamp is skipped, not overwritten.
             Files.copy(databasePath, backup);
-        } catch (FileAlreadyExistsException ex) {
-            return backup;
         } catch (IOException ex) {
             throw new SQLException("Unable to back up login-core SQLite storage", ex);
         }
@@ -500,31 +504,19 @@ public final class Storage implements AutoCloseable {
     public CompletableFuture<Boolean> commitPremiumIdentity(String name, String mojangUuid,
                                                             String canonicalName, String source) {
         String normalizedName = classificationKey(name);
-        return submit(() -> {
-            boolean autoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try {
-                if (insertClassification(normalizedName, "PREMIUM") == 0
-                    && !"PREMIUM".equals(storedClassification(normalizedName))) {
-                    connection.rollback();
-                    return false;
-                }
-                if (!writeLink(normalizedName, mojangUuid, canonicalName, source)) {
-                    connection.rollback();
-                    return false;
-                }
-                connection.commit();
-                return true;
-            } catch (SQLException ex) {
+        return submit(() -> inTransaction(() -> {
+            if (insertClassification(normalizedName, "PREMIUM") == 0
+                && !"PREMIUM".equals(storedClassification(normalizedName))) {
                 connection.rollback();
-                throw ex;
-            } catch (RuntimeException ex) {
-                connection.rollback();
-                throw ex;
-            } finally {
-                connection.setAutoCommit(autoCommit);
+                return false;
             }
-        });
+            if (!writeLink(normalizedName, mojangUuid, canonicalName, source)) {
+                connection.rollback();
+                return false;
+            }
+            connection.commit();
+            return true;
+        }));
     }
 
     /**
@@ -537,89 +529,77 @@ public final class Storage implements AutoCloseable {
         String oldKey = classificationKey(oldName);
         String newKey = classificationKey(newName);
         String canonical = newName.trim();
-        return submit(() -> {
-            boolean autoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try {
-                // Release the old name. Classification uses DELETE because it is immutable.
+        return submit(() -> inTransaction(() -> {
+            // Release the old name. Classification uses DELETE because it is immutable.
+            try (PreparedStatement statement = connection.prepareStatement(
+                "DELETE FROM links WHERE name_lower = ?")) {
+                statement.setString(1, oldKey);
+                statement.executeUpdate();
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                "DELETE FROM account_classification WHERE name_lower = ?")) {
+                statement.setString(1, oldKey);
+                statement.executeUpdate();
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                "DELETE FROM authme WHERE username = ? COLLATE NOCASE")) {
+                statement.setString(1, oldKey);
+                statement.executeUpdate();
+            }
+
+            // Evict a squatter, preserving its account data for a later restore.
+            long now = Instant.now().toEpochMilli();
+            int archived;
+            try (PreparedStatement statement = connection.prepareStatement("""
+                INSERT INTO evicted_accounts
+                    (token, old_username, password, regdate, realname, evicted_at, reason)
+                SELECT account_token, username, password, regdate, realname, ?, 'premium-rename'
+                FROM authme WHERE username = ? COLLATE NOCASE
+                """)) {
+                statement.setLong(1, now);
+                statement.setString(2, newKey);
+                archived = statement.executeUpdate();
+            }
+            if (archived > 0) {
                 try (PreparedStatement statement = connection.prepareStatement(
-                    "DELETE FROM links WHERE name_lower = ?")) {
-                    statement.setString(1, oldKey);
+                    "DELETE FROM authme WHERE username = ? COLLATE NOCASE")) {
+                    statement.setString(1, newKey);
                     statement.executeUpdate();
                 }
                 try (PreparedStatement statement = connection.prepareStatement(
                     "DELETE FROM account_classification WHERE name_lower = ?")) {
-                    statement.setString(1, oldKey);
-                    statement.executeUpdate();
-                }
-                try (PreparedStatement statement = connection.prepareStatement(
-                    "DELETE FROM authme WHERE username = ? COLLATE NOCASE")) {
-                    statement.setString(1, oldKey);
-                    statement.executeUpdate();
-                }
-
-                // Evict a squatter, preserving its account data for a later restore.
-                long now = Instant.now().toEpochMilli();
-                int archived;
-                try (PreparedStatement statement = connection.prepareStatement("""
-                    INSERT INTO evicted_accounts
-                        (token, old_username, password, regdate, realname, evicted_at, reason)
-                    SELECT account_token, username, password, regdate, realname, ?, 'premium-rename'
-                    FROM authme WHERE username = ? COLLATE NOCASE
-                    """)) {
-                    statement.setLong(1, now);
-                    statement.setString(2, newKey);
-                    archived = statement.executeUpdate();
-                }
-                if (archived > 0) {
-                    try (PreparedStatement statement = connection.prepareStatement(
-                        "DELETE FROM authme WHERE username = ? COLLATE NOCASE")) {
-                        statement.setString(1, newKey);
-                        statement.executeUpdate();
-                    }
-                    try (PreparedStatement statement = connection.prepareStatement(
-                        "DELETE FROM account_classification WHERE name_lower = ?")) {
-                        statement.setString(1, newKey);
-                        statement.executeUpdate();
-                    }
-                }
-
-                // Write the premium identity. The old link is already gone, so the UUID is free.
-                if (insertClassification(newKey, "PREMIUM") == 0
-                    && !"PREMIUM".equals(storedClassification(newKey))) {
-                    connection.rollback();
-                    return RenameMigrationResult.CONFLICT;
-                }
-                if (!writeLink(newKey, mojangUuid, canonical, "AUTO")) {
-                    connection.rollback();
-                    return RenameMigrationResult.CONFLICT;
-                }
-                try (PreparedStatement statement = connection.prepareStatement("""
-                    INSERT INTO authme
-                        (username, password, regdate, realname, playerUUID, account_token, isLogged, hasSession)
-                    VALUES (?, ?, ?, ?, ?, ?, 0, 0)
-                    """)) {
                     statement.setString(1, newKey);
-                    // Premium has no local password; a random UUID is not a supported hash, so it cannot authenticate.
-                    statement.setString(2, UUID.randomUUID().toString());
-                    statement.setLong(3, now);
-                    statement.setString(4, canonical);
-                    statement.setString(5, mojangUuid);
-                    statement.setString(6, newToken);
                     statement.executeUpdate();
                 }
-                connection.commit();
-                return RenameMigrationResult.COMMITTED;
-            } catch (SQLException ex) {
-                connection.rollback();
-                throw ex;
-            } catch (RuntimeException ex) {
-                connection.rollback();
-                throw ex;
-            } finally {
-                connection.setAutoCommit(autoCommit);
             }
-        });
+
+            // Write the premium identity. The old link is already gone, so the UUID is free.
+            if (insertClassification(newKey, "PREMIUM") == 0
+                && !"PREMIUM".equals(storedClassification(newKey))) {
+                connection.rollback();
+                return RenameMigrationResult.CONFLICT;
+            }
+            if (!writeLink(newKey, mojangUuid, canonical, "AUTO")) {
+                connection.rollback();
+                return RenameMigrationResult.CONFLICT;
+            }
+            try (PreparedStatement statement = connection.prepareStatement("""
+                INSERT INTO authme
+                    (username, password, regdate, realname, playerUUID, account_token, isLogged, hasSession)
+                VALUES (?, ?, ?, ?, ?, ?, 0, 0)
+                """)) {
+                statement.setString(1, newKey);
+                // Premium has no local password; a random UUID is not a supported hash, so it cannot authenticate.
+                statement.setString(2, UUID.randomUUID().toString());
+                statement.setLong(3, now);
+                statement.setString(4, canonical);
+                statement.setString(5, mojangUuid);
+                statement.setString(6, newToken);
+                statement.executeUpdate();
+            }
+            connection.commit();
+            return RenameMigrationResult.COMMITTED;
+        }));
     }
 
     /** Reads an archived cracked account by its stable token. */
@@ -644,55 +624,47 @@ public final class Storage implements AutoCloseable {
 
     /**
      * Restores an archived cracked account into a new name. Fails closed without touching the
-     * archive when the name is already PREMIUM or already registered.
+     * archive when the name is already classified or already registered.
      */
     public CompletableFuture<RestoreResult> restoreEvicted(String token, String newName) {
         String normalized = classificationKey(newName);
-        return submit(() -> {
-            boolean autoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try {
-                Optional<EvictedAccount> archived = findEvictedRow(token);
-                if (archived.isEmpty()) {
-                    connection.rollback();
-                    return RestoreResult.NOT_FOUND;
-                }
-                if ("PREMIUM".equals(storedClassification(normalized)) || hasAuthme(normalized)) {
-                    connection.rollback();
-                    return RestoreResult.COLLISION;
-                }
-                EvictedAccount row = archived.orElseThrow();
-                try (PreparedStatement statement = connection.prepareStatement("""
-                    INSERT INTO authme
-                        (username, password, regdate, realname, playerUUID, account_token, isLogged, hasSession)
-                    VALUES (?, ?, ?, ?, ?, ?, 0, 0)
-                    """)) {
-                    statement.setString(1, normalized);
-                    statement.setString(2, row.password());
-                    statement.setLong(3, row.regdate());
-                    statement.setString(4, row.realname() == null ? newName.trim() : row.realname());
-                    statement.setString(5, offlineUuid(newName));
-                    statement.setString(6, row.token());
-                    statement.executeUpdate();
-                }
-                insertClassification(normalized, "OFFLINE");
-                try (PreparedStatement statement = connection.prepareStatement(
-                    "DELETE FROM evicted_accounts WHERE token = ?")) {
-                    statement.setString(1, row.token());
-                    statement.executeUpdate();
-                }
-                connection.commit();
-                return RestoreResult.RESTORED;
-            } catch (SQLException ex) {
+        return submit(() -> inTransaction(() -> {
+            Optional<EvictedAccount> archived = findEvictedRow(token);
+            if (archived.isEmpty()) {
                 connection.rollback();
-                throw ex;
-            } catch (RuntimeException ex) {
-                connection.rollback();
-                throw ex;
-            } finally {
-                connection.setAutoCommit(autoCommit);
+                return RestoreResult.NOT_FOUND;
             }
-        });
+            if ("PREMIUM".equals(storedClassification(normalized)) || hasAuthme(normalized)) {
+                connection.rollback();
+                return RestoreResult.COLLISION;
+            }
+            EvictedAccount row = archived.orElseThrow();
+            try (PreparedStatement statement = connection.prepareStatement("""
+                INSERT INTO authme
+                    (username, password, regdate, realname, playerUUID, account_token, isLogged, hasSession)
+                VALUES (?, ?, ?, ?, ?, ?, 0, 0)
+                """)) {
+                statement.setString(1, normalized);
+                statement.setString(2, row.password());
+                statement.setLong(3, row.regdate());
+                statement.setString(4, row.realname() == null ? newName.trim() : row.realname());
+                statement.setString(5, offlineUuid(newName));
+                statement.setString(6, row.token());
+                statement.executeUpdate();
+            }
+            // A pre-existing classification without an authme row still means the name is taken.
+            if (insertClassification(normalized, "OFFLINE") == 0) {
+                connection.rollback();
+                return RestoreResult.COLLISION;
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                "DELETE FROM evicted_accounts WHERE token = ?")) {
+                statement.setString(1, row.token());
+                statement.executeUpdate();
+            }
+            connection.commit();
+            return RestoreResult.RESTORED;
+        }));
     }
 
     private boolean hasAuthme(String normalizedName) throws SQLException {
@@ -815,6 +787,29 @@ public final class Storage implements AutoCloseable {
         }
     }
 
+    /** Rolls back on any Throwable, then restores the prior auto-commit state. */
+    private <T> T inTransaction(SqlOperation<T> operation) throws SQLException {
+        boolean autoCommit = connection.getAutoCommit();
+        connection.setAutoCommit(false);
+        try {
+            return operation.run();
+        } catch (Throwable t) {
+            try {
+                connection.rollback();
+            } catch (SQLException rb) {
+                t.addSuppressed(rb);
+            }
+            if (t instanceof SQLException se) throw se;
+            if (t instanceof RuntimeException re) throw re;
+            if (t instanceof Error e) throw e;
+            throw new IllegalStateException(t);
+        } finally {
+            try {
+                connection.setAutoCommit(autoCommit);
+            } catch (SQLException ignored) { }
+        }
+    }
+
     private <T> CompletableFuture<T> submit(SqlOperation<T> operation) {
         return CompletableFuture.supplyAsync(() -> {
             try {
@@ -848,6 +843,12 @@ public final class Storage implements AutoCloseable {
             Thread.currentThread().interrupt();
         }
         if (connection != null) {
+            // A stray open transaction must not be committed by the JDBC driver on close.
+            try {
+                if (!connection.isClosed() && !connection.getAutoCommit()) {
+                    connection.rollback();
+                }
+            } catch (SQLException ignored) { }
             try {
                 connection.close();
             } catch (SQLException ex) {
