@@ -34,6 +34,8 @@ class PremiumLoginListenerConcurrencyTest {
 
     private static final String NAME = "SharedName";
     private static final String NORMALIZED = NAME.toLowerCase(java.util.Locale.ROOT);
+    private static final String OTHER_NAME = "OtherName";
+    private static final String OTHER_NORMALIZED = OTHER_NAME.toLowerCase(java.util.Locale.ROOT);
     private static final String IP_ONE = "10.1.0.1";
     private static final String IP_TWO = "10.2.0.2";
 
@@ -105,6 +107,33 @@ class PremiumLoginListenerConcurrencyTest {
         }
     }
 
+    @Test
+    void rejectedIpReserveMustNotStrandTheRejectedName() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("rejected-name.db"))) {
+            TestPlugin plugin = TestPlugin.create();
+            plugin.getConfig().set("throttle.max-pending-handshakes-per-ip", 1);
+            VerifiedSessions sessions = new VerifiedSessions();
+            LoginMetrics metrics = new LoginMetrics();
+            PremiumLoginListener listener = new PremiumLoginListener(plugin, storage,
+                sessions, null, null, null, metrics);
+
+            Object admitted = newAttempt("admitted:1", "admitted-channel", new EmbeddedChannel(), IP_ONE);
+            Object rejected = newAttempt("rejected:1", "rejected-channel", new EmbeddedChannel(), IP_ONE,
+                OTHER_NAME);
+
+            assertTrue(invokeReserve(listener, admitted), "the first name must be admitted");
+            assertFalse(invokeReserve(listener, rejected), "a second name from the same IP must be throttled");
+
+            assertTrue(activeNames(listener).contains(NORMALIZED), "the admitted name must remain reserved");
+            assertFalse(activeNames(listener).contains(OTHER_NORMALIZED),
+                "the rejected name must not be stranded in activeNames");
+            assertFalse((Boolean) field(rejected, "nameReserved"));
+            assertFalse((Boolean) field(rejected, "ipCounted"));
+            assertEquals(1, throttle(listener).count(IP_ONE));
+            assertEquals(LoginFlowState.DISCONNECTED, field(rejected, "phase"));
+        }
+    }
+
     private static VerifiedSession session(String connectionId) {
         return new VerifiedSession(connectionId, NAME, IP_ONE,
             MojangClient.SessionResult.verified(UUID.fromString("069a79f4-44e9-4726-a5be-fca90e38a0e1"), NAME),
@@ -113,12 +142,17 @@ class PremiumLoginListenerConcurrencyTest {
 
     private static Object newAttempt(String connectionId, String channelId, Channel channel, String ip)
         throws Exception {
+        return newAttempt(connectionId, channelId, channel, ip, NAME);
+    }
+
+    private static Object newAttempt(String connectionId, String channelId, Channel channel, String ip,
+                                     String name) throws Exception {
         Class<?> attemptType = Class.forName("com.hizeric.logincore.handshake.PremiumLoginListener$Attempt");
         Constructor<?> constructor = attemptType.getDeclaredConstructor(String.class, String.class, String.class,
             String.class, UUID.class, SignatureData.class, ClientVersion.class, User.class, Channel.class);
         constructor.setAccessible(true);
         // disconnect() catches the NPE from the null user; a real User needs a live PacketEvents API.
-        return constructor.newInstance(connectionId, channelId, NAME, ip, null, null,
+        return constructor.newInstance(connectionId, channelId, name, ip, null, null,
             ClientVersion.UNKNOWN, null, channel);
     }
 

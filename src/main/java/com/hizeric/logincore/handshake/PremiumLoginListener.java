@@ -171,6 +171,8 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
     private void cleanupReusedChannel(Attempt attempt) {
         Attempt previous = attempts.get(attempt.channelId);
         if (previous != null && previous != attempt) {
+            plugin.getLogger().warning("Overwriting pending login on channel " + attempt.channelId
+                + " (previous connection " + previous.connectionId + ")");
             removeAttempt(previous, true);
         }
     }
@@ -184,6 +186,10 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         attempt.nameReserved = true;
         if (!pendingByIp.reserve(attempt.remoteIp, attempt.normalizedName,
             getConfigInt("throttle.max-pending-handshakes-per-ip", 2))) {
+            // The attempt is not in attempts yet, so disconnect -> removeAttempt cannot free the
+            // name reservation; roll it back here before the rejected connection is closed.
+            activeNames.remove(attempt.normalizedName);
+            attempt.nameReserved = false;
             disconnect(attempt, "throttled");
             return false;
         }
