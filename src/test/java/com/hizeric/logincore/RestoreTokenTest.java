@@ -69,6 +69,22 @@ class RestoreTokenTest {
     }
 
     @Test
+    void hardenedTokenRestoresUnderDifferentNameAfterPremiumTakeover() throws Exception {
+        String raw = issueAndArchive("owner", ADDRESS);
+        // A premium account now holds the original name, so the cracked owner joins under a new name.
+        storage.setClassification("owner", "PREMIUM").get();
+
+        assertTrue(storage.findEvicted(raw, "returning", ADDRESS).get().isPresent());
+        assertTrue(storage.findEvicted(raw, "returning", OTHER_ADDRESS).get().isEmpty(), "IP binding survives");
+        assertEquals(Storage.RestoreResult.RESTORED,
+            storage.restoreEvicted(raw, "returning", "returning", ADDRESS).get());
+        assertTrue(storage.authmePassword("returning").get().isPresent());
+        assertTrue(storage.findEvicted(raw, "returning", ADDRESS).get().isEmpty(), "the token is one-shot");
+        assertEquals(Storage.RestoreResult.NOT_FOUND,
+            storage.restoreEvicted(raw, "returning", "returning", ADDRESS).get(), "replay returns NOT_FOUND");
+    }
+
+    @Test
     void expiredTokenIsNotRestorable() throws Exception {
         String raw = issueAndArchive("owner", ADDRESS);
         try (Statement statement = connection.createStatement()) {

@@ -88,6 +88,28 @@ class PreAuthRestrictionListenerRestoreTest {
     }
 
     @Test
+    void hardenedTokenRestoresToDifferentNameAfterPremiumRename() throws Exception {
+        String premiumName = "SecondPremium";
+        String squatterName = "HardenedSquatter";
+        String premiumUuid = "11111111-1111-1111-1111-111111111111";
+        storage.putLink(premiumName, premiumUuid, premiumName, "AUTO").get();
+        storage.setClassification(premiumName, "PREMIUM").get();
+        assertTrue(storage.registerPlayer(squatterName, "squatter-pass").get());
+        String raw = storage.issueRestoreToken(squatterName, ADDRESS).get().orElseThrow();
+        assertEquals(Storage.RenameMigrationResult.COMMITTED,
+            storage.migratePremiumRename(premiumName, squatterName, premiumUuid, "premium-token").get());
+
+        listener.onJoin(player("ReturningHardened", raw));
+
+        await(() -> storage.isRegistered("ReturningHardened").join());
+        assertTrue(storage.authmePassword("ReturningHardened").join().isPresent());
+        assertTrue(storage.findEvicted(raw, "ReturningHardened", ADDRESS).join().isEmpty(), "token consumed");
+        assertEquals(Storage.RestoreResult.NOT_FOUND,
+            storage.restoreEvicted(raw, "ReturningHardened", "ReturningHardened", ADDRESS).join(),
+            "a replay must not restore again");
+    }
+
+    @Test
     void kickClearsPendingLoginPremiumCacheAndAuthState() throws Exception {
         storage.setClassification("PremiumGuy", "PREMIUM").get();
         listener.onJoin(player("PremiumGuy", null));

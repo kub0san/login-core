@@ -770,6 +770,7 @@ public final class Storage implements AutoCloseable {
 
     /** NONE means the raw token has no server record; REJECTED means one exists but is unusable. */
     private TokenState tokenState(String hash, String name, String remoteIp) throws SQLException {
+        String boundName;
         try (PreparedStatement statement = connection.prepareStatement("""
             SELECT name_lower, remote_ip, consumed_at, expires_at, replaced_by
             FROM restore_tokens WHERE token_hash = ?
@@ -783,16 +784,40 @@ public final class Storage implements AutoCloseable {
                     || result.getLong("expires_at") <= Instant.now().toEpochMilli()) {
                     return TokenState.REJECTED;
                 }
-                if (name == null || !classificationKey(name).equals(result.getString("name_lower"))) {
-                    return TokenState.REJECTED;
-                }
+                boundName = result.getString("name_lower");
                 String boundIp = result.getString("remote_ip");
                 if (boundIp != null && !boundIp.equals(remoteIp)) {
                     return TokenState.REJECTED;
                 }
-                return TokenState.MANAGED;
             }
         }
+        if (name == null) {
+            return TokenState.REJECTED;
+        }
+        if (classificationKey(name).equals(boundName)) {
+            return TokenState.MANAGED;
+        }
+        // Premium rename: the original name is now owned by a premium account, so the cracked
+        // user must join under a different name. Accept only when the archive's original name is
+        // the bound name; a stolen cookie with an unrelated joining name still fails closed.
+        return archivedOriginalNameMatches(hash, boundName) ? TokenState.MANAGED : TokenState.REJECTED;
+    }
+
+    /** True when this token archived the bound account and a premium identity now holds that name. */
+    private boolean archivedOriginalNameMatches(String hash, String boundName) throws SQLException {
+        String originalName;
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT old_username FROM evicted_accounts WHERE token = ?")) {
+            statement.setString(1, hash);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    return false;
+                }
+                originalName = result.getString("old_username");
+            }
+        }
+        return originalName != null && classificationKey(originalName).equals(boundName)
+            && "PREMIUM".equals(storedClassification(boundName));
     }
 
     /**
