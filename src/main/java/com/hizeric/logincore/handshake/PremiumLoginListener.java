@@ -30,11 +30,13 @@ import org.bukkit.plugin.java.JavaPlugin;
 import javax.crypto.spec.SecretKeySpec;
 import java.net.InetSocketAddress;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -126,27 +128,41 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         try {
             CompletableFuture<Boolean> registered = storage.isRegistered(name);
             CompletableFuture<Optional<String>> storedClassification = storage.classification(name);
-            storage.account(name)
+            attempt.storageFuture = storage.account(name)
                 .thenCombineAsync(registered, (account, isRegistered) -> new AccountContext(account, isRegistered), workers)
                 .thenCombineAsync(storedClassification, (context, classification) -> {
                     context.storedClassification = classification.orElse(null);
                     return context;
                 }, workers)
                 .thenApplyAsync(context -> {
+                    // Skip the (possibly blocking) Mojang lookup once the attempt is no longer live.
+                    // The cancellation is picked up by handleLookupCompletion, which releases and returns.
+                    if (!isCurrent(attempt)) {
+                        throw new CancellationException("stale login attempt");
+                    }
                     context.lookupResult = mojang.lookupName(name, remoteIp);
                     return context;
                 }, workers)
-                .whenComplete((context, error) -> runOnChannel(attempt, () -> {
-                    if (error != null) {
-                        handleLookupFailure(attempt, error);
-                        return;
-                    }
-                    decide(attempt, context);
-                }));
+                .whenComplete((context, error) -> handleLookupCompletion(attempt, context, error));
         } catch (RejectedExecutionException ex) {
             plugin.getLogger().warning("Login worker queue is full; rejecting connection for " + name);
             disconnect(attempt, "throttled");
         }
+    }
+
+    /** Terminal callback of the storage/lookup chain: never disconnect a stale or cancelled attempt. */
+    private void handleLookupCompletion(Attempt attempt, AccountContext context, Throwable error) {
+        if (isCancellation(error) || !isCurrent(attempt)) {
+            release(attempt.connectionId, true);
+            return;
+        }
+        runOnChannel(attempt, () -> {
+            if (error != null) {
+                handleLookupFailure(attempt, error);
+                return;
+            }
+            decide(attempt, context);
+        });
     }
 
     /** Drop a different attempt already stored under this channel id before it is overwritten. */
@@ -297,18 +313,28 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             CipherInstaller.install(attempt.channel, key);
             attempt.phase = LoginFlowState.SESSION_CHECK_PENDING;
             String serverHash = ServerHash.compute("", sharedSecret, encryptionKeys.keyPair().getPublic().getEncoded());
-            mojang.hasJoinedAsync(attempt.name, serverHash, workers)
-                .whenComplete((result, error) -> runOnChannel(attempt, () -> {
-                    if (error != null) {
-                        handleLookupFailure(attempt, error);
-                        return;
-                    }
-                    completeSessionVerification(attempt, result);
-                }));
+            attempt.storageFuture = mojang.hasJoinedAsync(attempt.name, serverHash, workers)
+                .toCompletableFuture()
+                .whenComplete((result, error) -> handleSessionCompletion(attempt, result, error));
         } catch (Exception ex) {
             plugin.getLogger().warning("Login encryption verification failed for " + attempt.name + ": " + ex.getMessage());
             disconnect(attempt, "verify-failed");
         }
+    }
+
+    /** Terminal callback of the session check: never verify a stale or cancelled attempt. */
+    private void handleSessionCompletion(Attempt attempt, MojangClient.SessionResult result, Throwable error) {
+        if (isCancellation(error) || !isCurrent(attempt)) {
+            release(attempt.connectionId, true);
+            return;
+        }
+        runOnChannel(attempt, () -> {
+            if (error != null) {
+                handleLookupFailure(attempt, error);
+                return;
+            }
+            completeSessionVerification(attempt, result);
+        });
     }
 
     private void completeSessionVerification(Attempt attempt, MojangClient.SessionResult result) {
@@ -444,6 +470,16 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         return attempt.channel.isActive() && attempts.get(attempt.channelId) == attempt;
     }
 
+    /** CompletableFuture reports cancellation either directly or wrapped in a CompletionException. */
+    private static boolean isCancellation(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof CancellationException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void release(String connectionId, boolean removeVerified) {
         Attempt attempt = findAttempt(connectionId);
         if (attempt == null) {
@@ -485,7 +521,12 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
     }
 
     private void removeAttempt(Attempt attempt, boolean removeVerified) {
-        attempts.remove(attempt.channelId, attempt);
+        // Only the caller that actually removes the attempt may free its reserved capacity.
+        // closeFuture, disconnect and a stale completion can race on the same attempt; without
+        // this guard they would each release the (reference-counted) per-IP reservation.
+        if (!attempts.remove(attempt.channelId, attempt)) {
+            return;
+        }
         if (attempt.timeout != null) {
             attempt.timeout.cancel(false);
         }
@@ -503,6 +544,13 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         if (removeVerified) {
             verifiedSessions.remove(attempt.connectionId);
         }
+        // Cancel last: a callback fired synchronously by cancel() must see a stale attempt and
+        // cannot disconnect. Cancellation is cooperative (storage has its own executor), but this
+        // covers every removal path -- disconnect/reinject remove the attempt before closeFuture.
+        CompletableFuture<?> storageFuture = attempt.storageFuture;
+        if (storageFuture != null) {
+            storageFuture.cancel(true);
+        }
     }
 
     public void releaseAfterAuth(String connectionId) {
@@ -514,23 +562,35 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
     }
 
     public void shutdown() {
-        for (Attempt attempt : attempts.values()) {
-            Runnable cleanup = () -> {
-                attempt.phase = LoginFlowState.CLOSED;
-                verifiedSessions.remove(attempt.connectionId);
-                removeAttempt(attempt, true);
-                attempt.channel.close();
-            };
+        // Snapshot: the closeFuture listener removes attempts while this loop is running.
+        for (Attempt attempt : new ArrayList<>(attempts.values())) {
             try {
+                Runnable cleanup = () -> {
+                    release(attempt.connectionId, true);
+                    attempt.channel.close();
+                };
                 if (attempt.channel.eventLoop().inEventLoop()) {
                     cleanup.run();
                 } else {
                     attempt.channel.eventLoop().execute(cleanup);
                 }
             } catch (RejectedExecutionException ex) {
+                // The event loop is shutting down. Do not mutate state on the caller thread:
+                // close() fires closeFuture, whose listener calls release(connectionId, true)
+                // on the event loop. verifiedSessions is therefore only touched off-thread by
+                // that listener's own thread-safe map, never by this fallback path.
                 plugin.getLogger().warning("Could not schedule connection cleanup for "
+                    + attempt.name + "; closing channel instead: " + ex.getMessage());
+                try {
+                    attempt.channel.close();
+                } catch (RuntimeException closeError) {
+                    plugin.getLogger().warning("Could not close channel for "
+                        + attempt.name + ": " + closeError.getMessage());
+                }
+            } catch (RuntimeException ex) {
+                // One bad attempt must never abort shutdown of the remaining connections.
+                plugin.getLogger().warning("Connection cleanup failed for "
                     + attempt.name + ": " + ex.getMessage());
-                cleanup.run();
             }
         }
     }
@@ -615,6 +675,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         private volatile String storedClassification;
         private volatile ScheduledFuture<?> timeout;
         private volatile ScheduledFuture<?> expiry;
+        private volatile CompletableFuture<?> storageFuture;
 
         private Attempt(String connectionId, String channelId, String name, String remoteIp, UUID uuidHint,
                         SignatureData signatureData, ClientVersion clientVersion, User user, Channel channel) {

@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -67,6 +68,24 @@ class PremiumLoginListenerCleanupTest {
             assertTrue(sessions.find(NAME, address()).isEmpty(), "find must return empty after disconnect");
             assertFalse(sessions.hasLiveAlias(NAME, IP), "hasLiveAlias must return false after disconnect");
             assertEquals(0, sessions.size());
+        }
+    }
+
+    @Test
+    void releaseCancelsTheAttemptsStorageFuture() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("cleanup-future.db"))) {
+            PremiumLoginListener listener = new PremiumLoginListener(TestPlugin.create(), storage,
+                new VerifiedSessions(), null, null, null, new LoginMetrics());
+            EmbeddedChannel channel = new EmbeddedChannel();
+            Object attempt = newAttempt("future:1", "future-channel", channel);
+            CompletableFuture<String> storageFuture = new CompletableFuture<>();
+            setField(attempt, "storageFuture", storageFuture);
+            attempts(listener).put("future-channel", attempt);
+
+            invokeRelease(listener, "future:1", true);
+
+            assertTrue(storageFuture.isCancelled(), "release must cancel the root storage future");
+            assertTrue(attempts(listener).isEmpty());
         }
     }
 

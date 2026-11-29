@@ -1,37 +1,57 @@
 package com.hizeric.logincore.handshake;
 
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Bounds pending handshakes per IP by distinct normalized player names, not by connection count.
- * Entries are dropped as soon as their last name is released.
+ * The limit applies to distinct names, so several connections for the same name share one slot.
+ *
+ * <p>Every successful {@link #reserve(String, String, int)} must be paired with exactly one
+ * {@link #release(String, String)} per attempt (the caller flags ownership to avoid a double
+ * release). Re-reserving a name that is already present is idempotent and reference-counted:
+ * it bumps that name's count and returns {@code true} without re-checking the distinct-name
+ * limit. A name is evicted only when its last reference is released, and an IP's entry is
+ * dropped when it holds no names.
  */
 public final class PendingHandshakeThrottle {
 
-    private final Map<String, Set<String>> byIp = new HashMap<>();
+    private final Map<String, Map<String, Integer>> byIp = new HashMap<>();
     private final Object lock = new Object();
 
     public boolean reserve(String ip, String normalizedName, int limit) {
         synchronized (lock) {
-            Set<String> names = byIp.computeIfAbsent(ip, ignored -> new HashSet<>());
-            if (names.contains(normalizedName)) {
-                return true;
+            Map<String, Integer> names = byIp.get(ip);
+            if (names == null) {
+                names = new HashMap<>();
+                byIp.put(ip, names);
+            } else {
+                Integer references = names.get(normalizedName);
+                if (references != null) {
+                    names.put(normalizedName, references + 1);
+                    return true;
+                }
+                if (names.size() >= Math.max(1, limit)) {
+                    return false;
+                }
             }
-            if (names.size() >= Math.max(1, limit)) {
-                return false;
-            }
-            names.add(normalizedName);
+            names.put(normalizedName, 1);
             return true;
         }
     }
 
     public void release(String ip, String normalizedName) {
         synchronized (lock) {
-            Set<String> names = byIp.get(ip);
+            Map<String, Integer> names = byIp.get(ip);
             if (names == null) {
+                return;
+            }
+            Integer references = names.get(normalizedName);
+            if (references == null) {
+                return;
+            }
+            if (references > 1) {
+                names.put(normalizedName, references - 1);
                 return;
             }
             names.remove(normalizedName);
@@ -43,7 +63,7 @@ public final class PendingHandshakeThrottle {
 
     public int count(String ip) {
         synchronized (lock) {
-            Set<String> names = byIp.get(ip);
+            Map<String, Integer> names = byIp.get(ip);
             return names == null ? 0 : names.size();
         }
     }

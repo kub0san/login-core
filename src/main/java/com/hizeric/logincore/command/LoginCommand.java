@@ -4,7 +4,6 @@ import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
 import net.kyori.adventure.text.minimessage.MiniMessage;
-import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -21,6 +20,8 @@ import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 public final class LoginCommand implements CommandExecutor, TabCompleter {
@@ -28,6 +29,7 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
     private static final int MAX_FAILURES = 5;
     private static final Duration WINDOW = Duration.ofSeconds(60);
     static final String THROTTLED = "<red>Too many attempts. Please wait a moment.";
+    static final String SERVER_BUSY = "<red>Server is busy. Please try again.";
 
     private final RateBudget rateBudget;
     private final JavaPlugin plugin;
@@ -35,17 +37,26 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
     private final Storage storage;
     private final AuthState authState;
     private final Predicate<Player> onPasswordLogin;
+    private final Consumer<Runnable> onMain;
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
     private final ConcurrentMap<String, Failures> failures = new ConcurrentHashMap<>();
 
+    /** Test seam: runs main-thread callbacks inline; production wiring passes a scheduling seam. */
     public LoginCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
                         Predicate<Player> onPasswordLogin, RateBudget rateBudget) {
+        this(plugin, workers, storage, authState, onPasswordLogin, rateBudget, Runnable::run);
+    }
+
+    public LoginCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
+                        Predicate<Player> onPasswordLogin, RateBudget rateBudget,
+                        Consumer<Runnable> onMain) {
         this.plugin = plugin;
         this.workers = workers;
         this.storage = storage;
         this.authState = authState;
         this.onPasswordLogin = onPasswordLogin;
         this.rateBudget = rateBudget;
+        this.onMain = onMain;
     }
 
     @Override
@@ -67,7 +78,12 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
             message(sender, THROTTLED);
             return true;
         }
-        workers.execute(() -> login(sender, player, normalize(player.getName()), args[0]));
+        try {
+            workers.execute(() -> login(sender, player, normalize(player.getName()), args[0]));
+        } catch (RejectedExecutionException ex) {
+            // Pool is shutting down: keep the failure user-facing instead of throwing on the command thread.
+            message(sender, SERVER_BUSY);
+        }
         return true;
     }
 
@@ -79,7 +95,7 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
     private void login(CommandSender sender, Player player, String name, String password) {
         try {
             if ("PREMIUM".equalsIgnoreCase(storage.classification(name).get().orElse(null))) {
-                onMain(() -> message(sender, "<red>Premium accounts do not use passwords."));
+                onMain.accept(() -> message(sender, "<red>Premium accounts do not use passwords."));
                 return;
             }
             if (storage.verifyPassword(name, password).get()) {
@@ -96,7 +112,7 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
                         Thread.currentThread().interrupt();
                     }
                     plugin.getLogger().warning("Password login hook failed for " + name + ": " + ex);
-                    onMain(() -> message(sender, "<red>Login failed: "
+                    onMain.accept(() -> message(sender, "<red>Login failed: "
                         + InputSanitizer.escapeMiniMessage(ex.getMessage())));
                     return;
                 }
@@ -104,7 +120,7 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
                     rollbackLoginFlag(name);
                     return;
                 }
-                onMain(() -> {
+                onMain.accept(() -> {
                     failures.remove(name);
                     authState.authenticate(name);
                     message(sender, "<green>You are now logged in.");
@@ -119,36 +135,32 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
                 return new Failures(previous.count() + 1, previous.firstAt());
             });
             if (updated.count() >= MAX_FAILURES) {
-                onMain(() -> player.kick(miniMessage.deserialize(
+                onMain.accept(() -> player.kick(miniMessage.deserialize(
                     "<red>Too many failed login attempts. Reconnect and try again.")));
             } else {
                 int remaining = Math.max(0, MAX_FAILURES - updated.count());
-                onMain(() -> message(sender, "<red>Incorrect password. " + remaining + " attempts remaining."));
+                onMain.accept(() -> message(sender, "<red>Incorrect password. " + remaining + " attempts remaining."));
             }
         } catch (Exception ex) {
-            onMain(() -> message(sender, "<red>Login failed: "
+            onMain.accept(() -> message(sender, "<red>Login failed: "
                 + InputSanitizer.escapeMiniMessage(ex.getMessage())));
         }
     }
 
     /** Undo the DB flag set before the in-memory grant; failure must not leave the row logged in. */
     private void rollbackLoginFlag(String name) {
-        workers.execute(() -> {
-            try {
-                storage.setLoggedOut(name).join();
-            } catch (RuntimeException ex) {
-                plugin.getLogger().warning("Could not roll back login flag for "
-                    + name + ": " + ex.getMessage());
-            }
-        });
-    }
-
-    private void onMain(Runnable action) {
-        if (!plugin.isEnabled()) {
-            action.run();
-            return;
+        try {
+            workers.execute(() -> {
+                try {
+                    storage.setLoggedOut(name).join();
+                } catch (RuntimeException ex) {
+                    plugin.getLogger().warning("Could not roll back login flag for "
+                        + name + ": " + ex.getMessage());
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            plugin.getLogger().fine("Could not roll back login flag for " + name + ": pool is shut down");
         }
-        Bukkit.getScheduler().runTask(plugin, action);
     }
 
     private void message(CommandSender sender, String text) {

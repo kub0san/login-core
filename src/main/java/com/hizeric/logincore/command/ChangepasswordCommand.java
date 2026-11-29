@@ -4,7 +4,6 @@ import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
 import net.kyori.adventure.text.minimessage.MiniMessage;
-import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -21,6 +20,8 @@ import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
 
 public final class ChangepasswordCommand implements CommandExecutor, TabCompleter {
 
@@ -28,21 +29,27 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
     private static final Duration WINDOW = Duration.ofSeconds(60);
 
     private final RateBudget rateBudget;
-    private final JavaPlugin plugin;
     private final Executor workers;
     private final Storage storage;
     private final AuthState authState;
+    private final Consumer<Runnable> onMain;
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
     private final ConcurrentMap<String, Failures> failures = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Failures> ipFailures = new ConcurrentHashMap<>();
 
+    /** Test seam: runs main-thread callbacks inline; production wiring passes a scheduling seam. */
     public ChangepasswordCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
                                  RateBudget rateBudget) {
-        this.plugin = plugin;
+        this(plugin, workers, storage, authState, rateBudget, Runnable::run);
+    }
+
+    public ChangepasswordCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
+                                 RateBudget rateBudget, Consumer<Runnable> onMain) {
         this.workers = workers;
         this.storage = storage;
         this.authState = authState;
         this.rateBudget = rateBudget;
+        this.onMain = onMain;
     }
 
     @Override
@@ -68,7 +75,12 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
             message(sender, LoginCommand.THROTTLED);
             return true;
         }
-        workers.execute(() -> changePassword(sender, player, ip, args[0], args[1]));
+        try {
+            workers.execute(() -> changePassword(sender, player, ip, args[0], args[1]));
+        } catch (RejectedExecutionException ex) {
+            // Pool is shutting down: keep the failure user-facing instead of throwing on the command thread.
+            message(sender, LoginCommand.SERVER_BUSY);
+        }
         return true;
     }
 
@@ -82,25 +94,25 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
         String name = player.getName();
         try {
             if ("PREMIUM".equalsIgnoreCase(storage.classification(name).get().orElse(null))) {
-                onMain(() -> message(sender, "<red>Premium accounts do not use passwords."));
+                onMain.accept(() -> message(sender, "<red>Premium accounts do not use passwords."));
                 return;
             }
             if (!authState.isAuthenticated(name)) {
-                onMain(() -> message(sender, "<red>Log in first: /login or /register."));
+                onMain.accept(() -> message(sender, "<red>Log in first: /login or /register."));
                 return;
             }
             if (storage.changePassword(name, oldPassword, newPassword).get()) {
                 failures.remove(normalize(name));
                 ipFailures.remove(ip);
-                onMain(() -> message(sender, "<green>Your password changed."));
+                onMain.accept(() -> message(sender, "<green>Your password changed."));
             } else if (tooManyFailures(normalize(name), ip)) {
-                onMain(() -> player.kick(miniMessage.deserialize(
+                onMain.accept(() -> player.kick(miniMessage.deserialize(
                     "<red>Too many failed password-change attempts. Reconnect and try again.")));
             } else {
-                onMain(() -> message(sender, "<red>Current password is incorrect."));
+                onMain.accept(() -> message(sender, "<red>Current password is incorrect."));
             }
         } catch (Exception ex) {
-            onMain(() -> message(sender, "<red>Password change failed: "
+            onMain.accept(() -> message(sender, "<red>Password change failed: "
                 + InputSanitizer.escapeMiniMessage(ex.getMessage())));
         }
     }
@@ -131,14 +143,6 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
 
     private static String normalize(String name) {
         return name.toLowerCase(Locale.ROOT);
-    }
-
-    private void onMain(Runnable action) {
-        if (!plugin.isEnabled()) {
-            action.run();
-            return;
-        }
-        Bukkit.getScheduler().runTask(plugin, action);
     }
 
     private void message(CommandSender sender, String text) {

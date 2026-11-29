@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class MojangClientTest {
@@ -220,6 +221,22 @@ public class MojangClientTest {
             callers.shutdownNow();
             server.stop(0);
         }
+    }
+
+    @Test
+    void inFlightEntryRemovedAfterLookupCompletes() throws Exception {
+        HttpServer server = createServer(200, "{\"name\":\"Notch\",\"id\":\"069a79f444e94726a5befca90e38a0e1\"}");
+        LookupCache cache = new LookupCache();
+        MojangClient client = new MojangClient(
+            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build(),
+            "http://localhost:" + server.getAddress().getPort() + "/lookup/%s",
+            null,
+            cache,
+            new RateBudget(100, Duration.ofMinutes(10), 10, Duration.ofMinutes(1)));
+
+        assertEquals(LookupResult.Type.PREMIUM, client.lookupName("Notch").type());
+
+        assertNull(cache.getInFlight("notch"));
     }
 
     @Test

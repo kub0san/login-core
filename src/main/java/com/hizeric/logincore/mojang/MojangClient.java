@@ -15,8 +15,11 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.LongAdder;
 
 public final class MojangClient {
@@ -26,6 +29,7 @@ public final class MojangClient {
     private static final Duration POSITIVE_TTL = Duration.ofMinutes(60);
     private static final Duration NEGATIVE_TTL = Duration.ofMinutes(10);
     private static final Duration UNKNOWN_TTL = Duration.ofSeconds(30);
+    private static final Duration DEFAULT_LEADER_TIMEOUT = Duration.ofSeconds(10);
 
     private final HttpClient httpClient;
     private final String primaryLookupUrl;
@@ -33,6 +37,7 @@ public final class MojangClient {
     private final String sessionUrl;
     private final LookupCache lookupCache;
     private final RateBudget rateBudget;
+    private final Duration leaderTimeout;
     private final LongAdder lookupCalls = new LongAdder();
     private final LongAdder cacheHits = new LongAdder();
     private final LongAdder httpRequests = new LongAdder();
@@ -53,17 +58,23 @@ public final class MojangClient {
 
     public MojangClient(HttpClient httpClient, String primaryLookupUrl, String fallbackLookupUrl, LookupCache lookupCache, RateBudget rateBudget) {
         this(httpClient, primaryLookupUrl, fallbackLookupUrl, "https://sessionserver.mojang.com/session/minecraft/hasJoined",
-            lookupCache, rateBudget);
+            lookupCache, rateBudget, DEFAULT_LEADER_TIMEOUT);
     }
 
     public MojangClient(HttpClient httpClient, String primaryLookupUrl, String fallbackLookupUrl, String sessionUrl,
                         LookupCache lookupCache, RateBudget rateBudget) {
+        this(httpClient, primaryLookupUrl, fallbackLookupUrl, sessionUrl, lookupCache, rateBudget, DEFAULT_LEADER_TIMEOUT);
+    }
+
+    public MojangClient(HttpClient httpClient, String primaryLookupUrl, String fallbackLookupUrl, String sessionUrl,
+                        LookupCache lookupCache, RateBudget rateBudget, Duration leaderTimeout) {
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient");
         this.primaryLookupUrl = Objects.requireNonNull(primaryLookupUrl, "primaryLookupUrl");
         this.fallbackLookupUrl = fallbackLookupUrl;
         this.sessionUrl = Objects.requireNonNull(sessionUrl, "sessionUrl");
         this.lookupCache = Objects.requireNonNull(lookupCache, "lookupCache");
         this.rateBudget = Objects.requireNonNull(rateBudget, "rateBudget");
+        this.leaderTimeout = leaderTimeout == null ? DEFAULT_LEADER_TIMEOUT : leaderTimeout;
     }
 
     public LookupResult lookupName(String inputName) {
@@ -94,25 +105,62 @@ public final class MojangClient {
             return other.join();
         }
 
+        // Bound the shared flight so followers can never join a future the leader abandoned.
+        inFlight.orTimeout(leaderTimeout.toMillis(), TimeUnit.MILLISECONDS)
+            .whenComplete((result, error) -> {
+                if (error instanceof TimeoutException) {
+                    lookupCache.removeInFlight(normalizedName, inFlight);
+                }
+            });
+
         try {
             String bucket = RateBudget.normalizeIp(remoteIp);
             if (!rateBudget.tryConsumeForIp(bucket)) {
-                LookupResult result = LookupResult.unknown("ip-budget-exhausted");
-                lookupCache.put(normalizedName, result, UNKNOWN_TTL);
-                inFlight.complete(result);
-                return result;
+                return completeAsLeader(normalizedName, inFlight,
+                    LookupResult.unknown("ip-budget-exhausted"), UNKNOWN_TTL);
             }
             LookupResult result = performLookup(normalizedName);
-            lookupCache.put(normalizedName, result, ttlFor(result));
-            inFlight.complete(result);
+            return completeAsLeader(normalizedName, inFlight, result, ttlFor(result));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            boolean timedOut = isTimedOut(inFlight);
+            inFlight.completeExceptionally(e);
+            if (timedOut) {
+                return LookupResult.unknown("lookup-timeout");
+            }
+            LookupResult result = LookupResult.unknown("interrupted");
+            lookupCache.put(normalizedName, result, UNKNOWN_TTL);
             return result;
         } catch (RuntimeException e) {
-            LookupResult result = LookupResult.unknown("lookup-error:" + e.getClass().getSimpleName());
-            lookupCache.put(normalizedName, result, UNKNOWN_TTL);
-            inFlight.complete(result);
-            return result;
+            return completeAsLeader(normalizedName, inFlight,
+                LookupResult.unknown("lookup-error:" + e.getClass().getSimpleName()), UNKNOWN_TTL);
         } finally {
-            lookupCache.removeInFlight(normalizedName);
+            // Safety net: no follower may be left joining an unfinished flight.
+            inFlight.complete(LookupResult.unknown("lookup-incomplete"));
+            lookupCache.removeInFlight(normalizedName, inFlight);
+        }
+    }
+
+    /** A timed-out flight is already exceptional; its late result must not overwrite a successor's cache entry. */
+    private LookupResult completeAsLeader(String normalizedName, CompletableFuture<LookupResult> inFlight,
+                                          LookupResult result, Duration ttl) {
+        if (isTimedOut(inFlight)) {
+            return LookupResult.unknown("lookup-timeout");
+        }
+        lookupCache.put(normalizedName, result, ttl);
+        inFlight.complete(result);
+        return result;
+    }
+
+    private static boolean isTimedOut(CompletableFuture<LookupResult> inFlight) {
+        if (!inFlight.isCompletedExceptionally()) {
+            return false;
+        }
+        try {
+            inFlight.getNow(null);
+            return false;
+        } catch (CompletionException e) {
+            return e.getCause() instanceof TimeoutException;
         }
     }
 
@@ -160,7 +208,7 @@ public final class MojangClient {
         }
     }
 
-    private LookupResult performLookup(String normalizedName) {
+    private LookupResult performLookup(String normalizedName) throws InterruptedException {
         LookupResult primaryResult = requestLookup(primaryLookupUrl, normalizedName);
         if (primaryResult.isPremium() || primaryResult.isNotPremium()) {
             return primaryResult;
@@ -171,7 +219,7 @@ public final class MojangClient {
         return requestLookup(fallbackLookupUrl, normalizedName);
     }
 
-    private LookupResult requestLookup(String template, String normalizedName) {
+    private LookupResult requestLookup(String template, String normalizedName) throws InterruptedException {
         if (!rateBudget.tryConsumeGlobal()) {
             return LookupResult.unknown("budget-exhausted");
         }
@@ -202,9 +250,6 @@ public final class MojangClient {
                 rateLimitedResponses.increment();
             }
             return LookupResult.unknown("http-status-" + statusCode);
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            return LookupResult.unknown("interrupted");
         } catch (IOException | IllegalArgumentException ex) {
             return LookupResult.unknown("lookup-request-failed");
         }

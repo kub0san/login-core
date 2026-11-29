@@ -21,10 +21,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 
 public final class AdminCommand implements CommandExecutor, TabCompleter {
 
     private static final List<String> ROOT_ARGUMENTS = List.of("status");
+    private static final String SERVER_BUSY = ChatColor.RED + "Server is busy. Please try again.";
 
     private final JavaPlugin plugin;
     private final Storage storage;
@@ -133,25 +135,30 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
         CompletableFuture<Boolean> registered = storage.isRegistered(name);
         CompletableFuture<Optional<String>> classification = storage.classification(name);
         CompletableFuture<Storage.AccountState> account = storage.account(name);
-        Executor executor = workers == null ? Runnable::run : workers;
-        // A renamed premium name has no link of its own; resolve its UUID to surface the stale link.
-        // shortcut: without a Mojang client (tests/offline builds) skip the UUID lookup instead of NPE.
-        CompletableFuture<Optional<Storage.Link>> uuidLink = mojang == null
-            ? CompletableFuture.completedFuture(Optional.empty())
-            : CompletableFuture.supplyAsync(() -> {
-                UUID uuid = mojang.lookupName(name).mojangUuid();
-                return uuid == null ? Optional.empty() : storage.linkByUuid(uuid.toString()).join();
-            }, executor);
-        CompletableFuture.allOf(account, registered, classification, uuidLink)
-            .thenApplyAsync(ignored -> statusLine(account.join(), registered.join(), classification.join(),
-                uuidLink.join()), executor)
-            .whenComplete((result, error) -> onMain(sender, () -> {
-                if (error != null) {
-                    reportError(sender, error);
-                } else {
-                    sender.sendMessage(ChatColor.GOLD + name + ChatColor.GRAY + " — " + result);
-                }
-            }));
+        try {
+            Executor executor = workers == null ? Runnable::run : workers;
+            // A renamed premium name has no link of its own; resolve its UUID to surface the stale link.
+            // shortcut: without a Mojang client (tests/offline builds) skip the UUID lookup instead of NPE.
+            CompletableFuture<Optional<Storage.Link>> uuidLink = mojang == null
+                ? CompletableFuture.completedFuture(Optional.empty())
+                : CompletableFuture.supplyAsync(() -> {
+                    UUID uuid = mojang.lookupName(name).mojangUuid();
+                    return uuid == null ? Optional.empty() : storage.linkByUuid(uuid.toString()).join();
+                }, executor);
+            CompletableFuture.allOf(account, registered, classification, uuidLink)
+                .thenApplyAsync(ignored -> statusLine(account.join(), registered.join(), classification.join(),
+                    uuidLink.join()), executor)
+                .whenComplete((result, error) -> onMain(sender, () -> {
+                    if (error != null) {
+                        reportError(sender, error);
+                    } else {
+                        sender.sendMessage(ChatColor.GOLD + name + ChatColor.GRAY + " — " + result);
+                    }
+                }));
+        } catch (RejectedExecutionException ex) {
+            // Pool is shutting down: keep the failure user-facing instead of throwing on the command thread.
+            sender.sendMessage(SERVER_BUSY);
+        }
     }
 
     /** Read-only status text; classification is reported, never written here. */
@@ -171,6 +178,9 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
 
     private void onMain(CommandSender sender, Runnable action) {
         if (plugin == null || !plugin.isEnabled()) {
+            if (plugin != null) {
+                plugin.getLogger().fine("Dropping admin status callback: login-core is disabled");
+            }
             return;
         }
         Bukkit.getScheduler().runTask(plugin, () -> {

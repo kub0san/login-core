@@ -145,7 +145,9 @@ public final class AuthMeLoginListener implements Listener {
     private static Consumer<Runnable> mainThreadExecutor(Plugin plugin) {
         return task -> {
             if (!plugin.isEnabled()) {
-                task.run();
+                // During disable Bukkit's scheduler/API may already be stopped; drop instead of
+                // touching it from a worker thread.
+                plugin.getLogger().fine("Dropping main-thread action: login-core is disabled");
                 return;
             }
             plugin.getServer().getScheduler().runTask(plugin, task);

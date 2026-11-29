@@ -37,6 +37,11 @@ public final class LookupCache {
         inFlight.remove(normalizedName);
     }
 
+    /** Removes only the caller's own flight, so a timed-out leader cannot evict its successor. */
+    public void removeInFlight(String normalizedName, CompletableFuture<LookupResult> future) {
+        inFlight.remove(normalizedName, future);
+    }
+
     public void put(String normalizedName, LookupResult result, Duration ttl) {
         if (normalizedName == null || normalizedName.isBlank()) {
             return;

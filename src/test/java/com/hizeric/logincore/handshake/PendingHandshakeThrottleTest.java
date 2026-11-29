@@ -47,6 +47,46 @@ class PendingHandshakeThrottleTest {
     }
 
     @Test
+    void repeatedReserveNeedsMatchingReleasesBeforeReAdmission() {
+        PendingHandshakeThrottle throttle = new PendingHandshakeThrottle();
+        String ip = "10.0.0.3";
+
+        assertTrue(throttle.reserve(ip, "alpha", 1));
+        assertTrue(throttle.reserve(ip, "alpha", 1), "re-reservation is idempotent");
+        assertEquals(1, throttle.count(ip), "two connections for one name occupy one slot");
+        assertFalse(throttle.reserve(ip, "beta", 1), "the distinct-name budget is full");
+
+        throttle.release(ip, "alpha");
+        assertEquals(1, throttle.count(ip), "one pending connection still holds the name");
+        assertFalse(throttle.reserve(ip, "beta", 1));
+
+        throttle.release(ip, "alpha");
+        assertEquals(0, throttle.count(ip));
+        assertEquals(0, throttle.size(), "the empty IP entry must be dropped");
+        assertTrue(throttle.reserve(ip, "beta", 1),
+            "a new name is admitted only after every reference is released");
+    }
+
+    @Test
+    void countTracksDistinctNamesNotConnections() {
+        PendingHandshakeThrottle throttle = new PendingHandshakeThrottle();
+        String ip = "10.0.0.4";
+
+        assertTrue(throttle.reserve(ip, "alpha", 2));
+        assertTrue(throttle.reserve(ip, "alpha", 2));
+        assertTrue(throttle.reserve(ip, "alpha", 2));
+        assertEquals(1, throttle.count(ip), "three connections for one name still count as one name");
+
+        assertTrue(throttle.reserve(ip, "beta", 2));
+        assertEquals(2, throttle.count(ip));
+        assertFalse(throttle.reserve(ip, "gamma", 2), "the limit is on distinct names, not connections");
+
+        assertTrue(throttle.reserve(ip, "alpha", 2),
+            "re-reservation does not re-check the limit when distinct-name count is unchanged");
+        assertEquals(2, throttle.count(ip));
+    }
+
+    @Test
     void concurrentReserveAndReleaseRespectPerIpLimit() throws Exception {
         int threads = 16;
         int limit = 4;

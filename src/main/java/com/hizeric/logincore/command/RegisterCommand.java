@@ -7,7 +7,6 @@ import com.hizeric.logincore.session.AccountCookie;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
 import net.kyori.adventure.text.minimessage.MiniMessage;
-import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -19,7 +18,9 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 
 public final class RegisterCommand implements CommandExecutor, TabCompleter {
 
@@ -31,11 +32,19 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
     private final String mode;
     private final BiFunction<String, String, LookupResult> nameLookup;
     private final RateBudget rateBudget;
+    private final Consumer<Runnable> onMain;
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
 
+    /** Test seam: runs main-thread callbacks inline; production wiring passes a scheduling seam. */
     public RegisterCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
                            String mode, BiFunction<String, String, LookupResult> nameLookup,
                            RateBudget rateBudget) {
+        this(plugin, workers, storage, authState, mode, nameLookup, rateBudget, Runnable::run);
+    }
+
+    public RegisterCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
+                           String mode, BiFunction<String, String, LookupResult> nameLookup,
+                           RateBudget rateBudget, Consumer<Runnable> onMain) {
         this.plugin = plugin;
         this.workers = workers;
         this.storage = storage;
@@ -44,6 +53,7 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
         this.mode = mode;
         this.nameLookup = nameLookup;
         this.rateBudget = rateBudget;
+        this.onMain = onMain;
     }
 
     @Override
@@ -73,7 +83,12 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
             message(sender, LoginCommand.THROTTLED);
             return true;
         }
-        workers.execute(() -> register(sender, player, args[0]));
+        try {
+            workers.execute(() -> register(sender, player, args[0]));
+        } catch (RejectedExecutionException ex) {
+            // Pool is shutting down: keep the failure user-facing instead of throwing on the command thread.
+            message(sender, LoginCommand.SERVER_BUSY);
+        }
         return true;
     }
 
@@ -87,7 +102,7 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
         try {
             String classification = storage.classification(name).get().orElse(null);
             if ("PREMIUM".equalsIgnoreCase(classification)) {
-                onMain(() -> message(sender, "<red>Premium accounts do not use passwords."));
+                onMain.accept(() -> message(sender, "<red>Premium accounts do not use passwords."));
                 return;
             }
             if ("ENFORCE".equalsIgnoreCase(mode) && !"OFFLINE".equalsIgnoreCase(classification)) {
@@ -96,24 +111,24 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
                     String denial = result != null && result.isPremium()
                         ? "<red>Premium accounts do not use passwords."
                         : "<red>Unable to verify your account name. Try again later.";
-                    onMain(() -> message(sender, denial));
+                    onMain.accept(() -> message(sender, denial));
                     return;
                 }
                 storage.setClassification(name, "OFFLINE").get();
             }
             if (!storage.registerPlayer(name, password).get()) {
-                onMain(() -> message(sender, "<red>That account is already registered. Use /login."));
+                onMain.accept(() -> message(sender, "<red>That account is already registered. Use /login."));
                 return;
             }
             storage.setLoggedIn(name).get();
             storeAccountCookie(player);
-            onMain(() -> {
+            onMain.accept(() -> {
                 authState.authenticate(name);
                 plugin.getServer().getPluginManager().callEvent(new RegisterEvent(player));
                 message(sender, "<green>Account registered. You are now logged in.");
             });
         } catch (Exception ex) {
-            onMain(() -> message(sender, "<red>Registration failed: "
+            onMain.accept(() -> message(sender, "<red>Registration failed: "
                 + InputSanitizer.escapeMiniMessage(ex.getMessage())));
         }
     }
@@ -136,7 +151,7 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
                 if (token == null || token.isBlank()) {
                     return;
                 }
-                onMain(() -> {
+                onMain.accept(() -> {
                     try {
                         accountCookie.store(player, token);
                     } catch (RuntimeException ex) {
@@ -156,14 +171,6 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
         }
         InetAddress inet = address.getAddress();
         return RateBudget.normalizeIp(inet == null ? address.getHostString() : inet.getHostAddress());
-    }
-
-    private void onMain(Runnable action) {
-        if (!plugin.isEnabled()) {
-            action.run();
-            return;
-        }
-        Bukkit.getScheduler().runTask(plugin, action);
     }
 
     private void message(CommandSender sender, String text) {

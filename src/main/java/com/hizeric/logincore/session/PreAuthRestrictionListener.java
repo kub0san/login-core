@@ -48,6 +48,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** Restricts players until they are authenticated or classified PREMIUM. */
@@ -73,19 +74,27 @@ public final class PreAuthRestrictionListener implements Listener {
     private final AccountCookie accountCookie;
     private final Executor workers;
     private final Supplier<Boolean> premiumAvailable;
+    private final Consumer<Runnable> onMain;
     private final ConcurrentMap<String, Long> joinedAt = new ConcurrentHashMap<>();
     private final Set<String> premiumNames = ConcurrentHashMap.newKeySet();
     private final Set<String> moveWarned = ConcurrentHashMap.newKeySet();
     private volatile BukkitTask timeoutTask;
 
+    /** Test seam: runs main-thread callbacks inline; production wiring passes a scheduling seam. */
     public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers,
                                       Supplier<Boolean> premiumAvailable) {
+        this(plugin, authState, storage, workers, premiumAvailable, Runnable::run);
+    }
+
+    public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers,
+                                      Supplier<Boolean> premiumAvailable, Consumer<Runnable> onMain) {
         this.plugin = plugin;
         this.authState = authState;
         this.storage = storage;
         this.accountCookie = new AccountCookie(plugin);
         this.workers = workers;
         this.premiumAvailable = premiumAvailable;
+        this.onMain = onMain;
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
@@ -103,7 +112,7 @@ public final class PreAuthRestrictionListener implements Listener {
         scheduleTimeoutCheck();
         // Fail closed until the lookup says PREMIUM; never block a server thread on storage.
         try {
-            storage.classification(name).whenCompleteAsync((result, error) -> onMain(() -> {
+            storage.classification(name).whenCompleteAsync((result, error) -> onMain.accept(() -> {
                 if (error != null || result == null || !joinedAt.containsKey(name)) {
                     return;
                 }
@@ -112,7 +121,7 @@ public final class PreAuthRestrictionListener implements Listener {
                         premiumNames.add(name);
                         authState.authenticate(name);
                     } else {
-                        onMain(() -> player.kick(UNAVAILABLE_KICK));
+                        onMain.accept(() -> player.kick(UNAVAILABLE_KICK));
                         authState.logout(name);
                     }
                 }
@@ -196,7 +205,7 @@ public final class PreAuthRestrictionListener implements Listener {
         if (!AccountDialogs.isSupported() || !AccountDialogs.canBuild() || !AccountDialogs.canShow()) {
             return;
         }
-        onMain(() -> {
+        onMain.accept(() -> {
             try {
                 if (!player.isOnline() || !joinedAt.containsKey(name) || authState.isAuthenticated(name)) {
                     return;
@@ -306,14 +315,6 @@ public final class PreAuthRestrictionListener implements Listener {
             timeoutTask.cancel();
             timeoutTask = null;
         }
-    }
-
-    private void onMain(Runnable action) {
-        if (!plugin.isEnabled()) {
-            action.run();
-            return;
-        }
-        Bukkit.getScheduler().runTask(plugin, action);
     }
 
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)

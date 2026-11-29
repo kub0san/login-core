@@ -17,6 +17,7 @@ import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.session.PreAuthRestrictionListener;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.storage.Storage;
+import org.bukkit.Bukkit;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.ByteArrayInputStream;
@@ -27,8 +28,13 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 public final class LoginCore extends JavaPlugin {
 
@@ -37,6 +43,38 @@ public final class LoginCore extends JavaPlugin {
     private Storage storage;
     private boolean migrationEnabled = true;
     private boolean cookieEnabled = true;
+
+    /** 1-based, monotonic worker names so dumps and stack traces distinguish pooled threads. */
+    static ThreadFactory workerThreadFactory(Logger logger) {
+        AtomicInteger sequence = new AtomicInteger(1);
+        return runnable -> {
+            Thread thread = new Thread(runnable, "login-core-worker-" + sequence.getAndIncrement());
+            thread.setDaemon(true);
+            thread.setPriority(Thread.NORM_PRIORITY);
+            thread.setUncaughtExceptionHandler((failed, ex) ->
+                logger.log(Level.SEVERE, "Uncaught exception in " + failed.getName(), ex));
+            return thread;
+        };
+    }
+
+    static ThreadPoolExecutor newWorkerPool(Logger logger) {
+        // CallerRunsPolicy: a saturated bounded queue pushes work back to the submitting
+        // thread; once the executor is shut down, tasks are silently discarded (not rejected).
+        return new ThreadPoolExecutor(2, 4, 30, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(256), workerThreadFactory(logger),
+            new ThreadPoolExecutor.CallerRunsPolicy());
+    }
+
+    /** Shared main-thread seam: schedule while enabled, log and drop once disabled. */
+    static Consumer<Runnable> mainThread(JavaPlugin plugin) {
+        return action -> {
+            if (!plugin.isEnabled()) {
+                plugin.getLogger().fine("Dropping main-thread action: login-core is disabled");
+                return;
+            }
+            Bukkit.getScheduler().runTask(plugin, action);
+        };
+    }
 
     @Override
     public void onEnable() {
@@ -69,12 +107,7 @@ public final class LoginCore extends JavaPlugin {
 
         try {
             storage = new Storage(getDataFolder().toPath().resolve("authme.db"));
-            workers = new ThreadPoolExecutor(2, 4, 30, TimeUnit.SECONDS,
-                new ArrayBlockingQueue<>(256), runnable -> {
-                    Thread thread = new Thread(runnable, "login-core-Worker");
-                    thread.setDaemon(true);
-                    return thread;
-                }, new ThreadPoolExecutor.AbortPolicy());
+            workers = newWorkerPool(getLogger());
 
             AuthState authState = new AuthState();
             VerifiedSessions verifiedSessions = new VerifiedSessions();
@@ -108,13 +141,14 @@ public final class LoginCore extends JavaPlugin {
             // cannot multiply the server-wide or per-IP attempt budget.
             RateBudget authBudget = new RateBudget(
                 1_000, Duration.ofMinutes(10), 20, Duration.ofMinutes(1));
+            Consumer<Runnable> onMain = mainThread(this);
             LoginCommand loginCommand = new LoginCommand(this, workers, storage, authState,
-                authListener::onPasswordLogin, authBudget);
+                authListener::onPasswordLogin, authBudget, onMain);
             RegisterCommand registerCommand = new RegisterCommand(this, workers, storage, authState,
                 getConfig().getString("mode", "ENFORCE"), (name, ip) -> mojang.lookupName(name, ip),
-                authBudget);
+                authBudget, onMain);
             ChangepasswordCommand changepasswordCommand =
-                new ChangepasswordCommand(this, workers, storage, authState, authBudget);
+                new ChangepasswordCommand(this, workers, storage, authState, authBudget, onMain);
             getCommand("login").setExecutor(loginCommand);
             getCommand("login").setTabCompleter(loginCommand);
             getCommand("register").setExecutor(registerCommand);
@@ -122,7 +156,7 @@ public final class LoginCore extends JavaPlugin {
             getCommand("changepassword").setExecutor(changepasswordCommand);
             getCommand("changepassword").setTabCompleter(changepasswordCommand);
             getServer().getPluginManager().registerEvents(
-                new PreAuthRestrictionListener(this, authState, storage, workers, premiumSupport::available), this);
+                new PreAuthRestrictionListener(this, authState, storage, workers, premiumSupport::available, onMain), this);
             getLogger().info("login-core login verification is active in " + getConfig().getString("mode") + " mode.");
         } catch (SQLException | IOException ex) {
             getLogger().severe("login-core could not initialize required storage or encryption: " + ex.getMessage());
