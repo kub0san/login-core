@@ -342,7 +342,7 @@ public final class Storage implements AutoCloseable {
         String hash = com.hizeric.logincore.authme.BCrypt.gensalt(12);
         String hashed = com.hizeric.logincore.authme.BCrypt.hashpw(password, hash);
         String normalized = normalize(name);
-        return submit(() -> {
+        return submit(() -> inTransaction(() -> {
             // Insert directly: the UNIQUE constraint is the only atomic existence check.
             try (PreparedStatement insert = connection.prepareStatement("""
                 INSERT INTO authme (username, password, regdate, regip, realname, playerUUID, account_token, isLogged, hasSession)
@@ -356,14 +356,32 @@ public final class Storage implements AutoCloseable {
                 insert.setString(6, offlineUuid(name));
                 insert.setString(7, UUID.randomUUID().toString());
                 insert.executeUpdate();
-                return true;
             } catch (SQLException ex) {
                 if (isUniqueViolation(ex)) {
+                    connection.rollback();
                     return false;
                 }
                 throw ex;
             }
-        });
+            // Imported legacy rows may hold a case-variant name under binary UNIQUE collation
+            // while every read uses NOCASE. Holding this transaction's write lock from the
+            // insert through the count keeps a concurrent duplicate from slipping in between.
+            int matches;
+            try (PreparedStatement count = connection.prepareStatement(
+                    "SELECT COUNT(*) FROM authme WHERE username = ? COLLATE NOCASE")) {
+                count.setString(1, normalized);
+                try (ResultSet result = count.executeQuery()) {
+                    matches = result.next() ? result.getInt(1) : 0;
+                }
+            }
+            if (matches > 1) {
+                // Rollback removes only our just-inserted row; the pre-existing one survives.
+                connection.rollback();
+                return false;
+            }
+            connection.commit();
+            return true;
+        }));
     }
 
     private static boolean isUniqueViolation(SQLException ex) {

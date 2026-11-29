@@ -588,6 +588,31 @@ class StorageTest {
     }
 
     @Test
+    void registerRejectsCaseVariantOfLegacyRow() throws Exception {
+        Path database = temporaryDirectory.resolve("mixedcase-legacy.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            // Legacy imports can keep the original case even though new inserts are normalized.
+            assertTrue(storage.registerPlayer("Seed", "legacy12").get());
+            try (Statement update = connection.createStatement()) {
+                assertEquals(1, update.executeUpdate(
+                    "UPDATE authme SET username = 'MixedCase' WHERE username = 'seed'"));
+            }
+
+            assertFalse(storage.registerPlayer("mixedcase", "hunter2").get(),
+                "a case-variant legacy row must block registration");
+            assertEquals(1, countAuthme(connection));
+            try (Statement query = connection.createStatement();
+                 ResultSet result = query.executeQuery("SELECT username FROM authme")) {
+                assertTrue(result.next());
+                assertEquals("MixedCase", result.getString(1), "the pre-existing row must survive");
+                assertFalse(result.next(), "the just-inserted duplicate must be gone");
+            }
+            assertFalse(storage.verifyPassword("mixedcase", "hunter2").get());
+            assertTrue(storage.verifyPassword("mixedcase", "legacy12").get());
+        }
+    }
+
+    @Test
     void authmePasswordIsCaseInsensitiveAndBlankSafe() throws Exception {
         try (Storage storage = new Storage(temporaryDirectory.resolve("authme-password.db"))) {
             assertTrue(storage.registerPlayer("NoTcH", "hunter2").get());
