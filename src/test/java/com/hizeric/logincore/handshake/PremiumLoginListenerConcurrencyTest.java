@@ -129,16 +129,12 @@ class PremiumLoginListenerConcurrencyTest {
         return (Boolean) method.invoke(listener, attempt);
     }
 
-    /** Mirrors the C2 guard in handleLoginStart: drop the different attempt stored under a channel id. */
+    /** Invoke the production C2 guard used by handleLoginStart, not a copy of it. */
     private static void invokeChannelReuseCleanup(PremiumLoginListener listener, Object attempt) throws Exception {
-        String channelId = (String) field(attempt, "channelId");
-        Object previous = attempts(listener).get(channelId);
-        if (previous != null && previous != attempt) {
-            Method method = PremiumLoginListener.class.getDeclaredMethod("removeAttempt",
-                Class.forName("com.hizeric.logincore.handshake.PremiumLoginListener$Attempt"), boolean.class);
-            method.setAccessible(true);
-            method.invoke(listener, previous, true);
-        }
+        Method method = PremiumLoginListener.class.getDeclaredMethod("cleanupReusedChannel",
+            Class.forName("com.hizeric.logincore.handshake.PremiumLoginListener$Attempt"));
+        method.setAccessible(true);
+        method.invoke(listener, attempt);
     }
 
     @SuppressWarnings("unchecked")

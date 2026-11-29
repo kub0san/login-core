@@ -109,10 +109,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         // Take ownership of the packet before capacity checks so a rejected login is never forwarded.
         event.setCancelled(true);
         // C2: a reused channel id must not leave the overwritten attempt's capacity or session behind.
-        Attempt previous = attempts.get(attempt.channelId);
-        if (previous != null && previous != attempt) {
-            removeAttempt(previous, true);
-        }
+        cleanupReusedChannel(attempt);
         // C1: gate entry to the async chain on name/IP capacity, not on a later handshake step.
         if (!reserveCapacity(attempt)) {
             return;
@@ -146,6 +143,14 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         } catch (RejectedExecutionException ex) {
             plugin.getLogger().warning("Login worker queue is full; rejecting connection for " + name);
             disconnect(attempt, "throttled");
+        }
+    }
+
+    /** Drop a different attempt already stored under this channel id before it is overwritten. */
+    private void cleanupReusedChannel(Attempt attempt) {
+        Attempt previous = attempts.get(attempt.channelId);
+        if (previous != null && previous != attempt) {
+            removeAttempt(previous, true);
         }
     }
 
