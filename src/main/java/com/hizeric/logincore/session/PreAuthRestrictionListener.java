@@ -24,6 +24,7 @@ import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerKickEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerPickupItemEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
@@ -34,7 +35,10 @@ import org.bukkit.scheduler.BukkitTask;
 
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
@@ -127,40 +131,59 @@ public final class PreAuthRestrictionListener implements Listener {
         }
     }
 
+    /** Chained restore: no blocking join on a worker, every stage re-checks the player's state. */
     private void restoreAndPrompt(Player player, String name) {
-        if (!player.isOnline() || !joinedAt.containsKey(name) || authState.isAuthenticated(name)) {
+        if (!restoreAllowed(player, name)) {
             return;
         }
         try {
-            accountCookie.read(player).whenCompleteAsync((token, error) -> {
-                if (!player.isOnline() || !joinedAt.containsKey(name) || authState.isAuthenticated(name)) {
-                    return;
-                }
-                if (error != null) {
-                    plugin.getLogger().warning("Could not read account cookie for " + name + ": " + error.getMessage());
-                    return;
-                }
-                try {
-                    String archivedToken = token == null || token.isBlank() ? null : token;
-                    if (archivedToken != null && storage.findEvicted(archivedToken).join().isPresent()) {
-                        Storage.RestoreResult result = storage.restoreEvicted(archivedToken, name).join();
-                        if (result == Storage.RestoreResult.RESTORED) {
-                            plugin.getLogger().info("restored evicted account for " + name);
-                        } else if (result == Storage.RestoreResult.COLLISION) {
-                            // Another account owns the name: keep the evicted row untouched.
-                            plugin.getLogger().warning("Account restore for " + name
-                                + " collided; the archived account was kept.");
-                        }
+            accountCookie.read(player)
+                .thenComposeAsync(token -> {
+                    if (!restoreAllowed(player, name) || token == null || token.isBlank()) {
+                        return CompletableFuture.completedFuture(Optional.<String>empty());
                     }
-                    boolean registered = Boolean.TRUE.equals(storage.isRegistered(name).join());
-                    showPrompt(player, name, registered);
-                } catch (RuntimeException ex) {
-                    plugin.getLogger().warning("Could not restore account for " + name + ": " + ex.getMessage());
-                }
-            }, workers);
+                    // Keep the raw token: storage verifies the hash and consumes it by raw value.
+                    return storage.findEvicted(token, name, player.getAddress())
+                        .thenApply(found -> found.isPresent()
+                            ? Optional.of(token) : Optional.<String>empty());
+                }, workers)
+                .thenComposeAsync(token -> {
+                    if (!restoreAllowed(player, name) || token.isEmpty()) {
+                        return CompletableFuture.completedFuture(Storage.RestoreResult.NOT_FOUND);
+                    }
+                    return storage.restoreEvicted(token.orElseThrow(), name, name, player.getAddress());
+                }, workers)
+                .thenComposeAsync(result -> {
+                    if (!restoreAllowed(player, name)) {
+                        return CompletableFuture.completedFuture(false);
+                    }
+                    if (result == Storage.RestoreResult.RESTORED) {
+                        plugin.getLogger().info("restored evicted account for " + name);
+                    } else if (result == Storage.RestoreResult.COLLISION) {
+                        // Another account owns the name: keep the evicted row untouched.
+                        plugin.getLogger().warning("Account restore for " + name
+                            + " collided; the archived account was kept.");
+                    }
+                    return storage.isRegistered(name);
+                }, workers)
+                .thenAcceptAsync(registered -> {
+                    if (restoreAllowed(player, name)) {
+                        showPrompt(player, name, Boolean.TRUE.equals(registered));
+                    }
+                }, workers)
+                .exceptionally(ex -> {
+                    Throwable cause = ex instanceof CompletionException && ex.getCause() != null
+                        ? ex.getCause() : ex;
+                    plugin.getLogger().warning("Could not restore account for " + name + ": " + cause.getMessage());
+                    return null;
+                });
         } catch (RuntimeException ex) {
             plugin.getLogger().warning("Could not read account cookie for " + name + ": " + ex.getMessage());
         }
+    }
+
+    private boolean restoreAllowed(Player player, String name) {
+        return player.isOnline() && joinedAt.containsKey(name) && !authState.isAuthenticated(name);
     }
 
     private void showPrompt(Player player, String name, boolean registered) {
@@ -188,10 +211,24 @@ public final class PreAuthRestrictionListener implements Listener {
     }
 
     void onQuit(Player player) {
-        if (player == null) {
-            return;
+        if (player != null) {
+            cleanup(normalize(player.getName()));
         }
-        String name = normalize(player.getName());
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onPlayerKick(PlayerKickEvent event) {
+        onKick(event.getPlayer());
+    }
+
+    void onKick(Player player) {
+        if (player != null) {
+            cleanup(normalize(player.getName()));
+        }
+    }
+
+    /** Shared quit/kick/timeout cleanup: a kicked pre-auth player must not stay authenticated. */
+    private void cleanup(String name) {
         joinedAt.remove(name);
         premiumNames.remove(name);
         moveWarned.remove(name);
@@ -254,10 +291,7 @@ public final class PreAuthRestrictionListener implements Listener {
                 continue;
             }
             Player player = Bukkit.getPlayer(name);
-            joinedAt.remove(name);
-            premiumNames.remove(name);
-            moveWarned.remove(name);
-            authState.logout(name);
+            cleanup(name);
             if (player != null && player.isOnline()) {
                 player.kick(TIMEOUT_KICK);
             }

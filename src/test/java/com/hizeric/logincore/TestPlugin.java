@@ -61,6 +61,12 @@ public final class TestPlugin extends JavaPlugin {
     }
 
     @Override
+    public String namespace() {
+        // Allocated without a constructor, so PluginBase#getPluginMeta() is unavailable for NamespacedKey.
+        return "logincore";
+    }
+
+    @Override
     public FileConfiguration getConfig() {
         if (config == null) {
             config = new YamlConfiguration();

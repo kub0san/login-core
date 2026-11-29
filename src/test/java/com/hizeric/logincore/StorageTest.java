@@ -196,7 +196,7 @@ class StorageTest {
     void newerSchemaVersionIsRejected() throws Exception {
         Path database = temporaryDirectory.resolve("newer-schema.db");
         try (Connection connection = open(database); Statement statement = connection.createStatement()) {
-            statement.execute("PRAGMA user_version = 4");
+            statement.execute("PRAGMA user_version = 5");
         }
 
         SQLException failure = assertThrows(SQLException.class, () -> new Storage(database));
@@ -204,7 +204,7 @@ class StorageTest {
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
             messages.append(cause.getMessage()).append('\n');
         }
-        assertTrue(messages.toString().contains("user_version 4"));
+        assertTrue(messages.toString().contains("user_version 5"));
         assertTrue(messages.toString().contains("newer login-core"));
     }
 
@@ -216,7 +216,7 @@ class StorageTest {
         try (Storage storage = new Storage(database)) {
             assertEquals("PREMIUM", storage.classification("notch").get().orElseThrow());
             assertFalse(hasColumn(database, "links", "classification"));
-            assertEquals(3, userVersion(database));
+            assertEquals(4, userVersion(database));
             assertEquals(1, backups(database).size(), "startup takes exactly one backup before the migration DDL");
         }
     }
@@ -228,7 +228,7 @@ class StorageTest {
             assertEquals(0, storage.summary().get().links());
         }
         assertTrue(backups(database).isEmpty(), "no pre-existing file means nothing to back up");
-        assertEquals(3, userVersion(database));
+        assertEquals(4, userVersion(database));
     }
 
     @Test
@@ -246,7 +246,7 @@ class StorageTest {
             assertEquals("PREMIUM", second.classification("notch").get().orElseThrow());
         }
         assertEquals(afterFirst, backups(database), "a second startup must not take another backup");
-        assertEquals(3, userVersion(database));
+        assertEquals(4, userVersion(database));
     }
 
     @Test
@@ -685,7 +685,7 @@ class StorageTest {
             assertTrue(token != null && !token.isBlank());
             assertEquals(token, java.util.UUID.fromString(token).toString(),
                 "the backfilled token must be a random UUID");
-            assertEquals(3, userVersion(database));
+            assertEquals(4, userVersion(database));
         }
         try (Storage second = new Storage(database); Connection connection = open(database)) {
             assertEquals(token, authmeString(connection, "oldguy", "account_token"),

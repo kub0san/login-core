@@ -5,10 +5,17 @@ import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.util.Base64;
+import java.util.HexFormat;
 import java.util.concurrent.CompletableFuture;
 
 /** Client-side account token cookie: a best-effort identity hint for post-join restore. */
 public final class AccountCookie {
+
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     private final Plugin plugin;
 
@@ -26,6 +33,26 @@ public final class AccountCookie {
 
     public CompletableFuture<String> read(Player player) {
         return player.retrieveCookie(key(plugin)).thenApply(AccountCookie::decode);
+    }
+
+    /** Fresh high-entropy token (32 random bytes, base64url); only its hash is stored server-side. */
+    public static String generate() {
+        byte[] bytes = new byte[32];
+        RANDOM.nextBytes(bytes);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    /** Hex SHA-256 digest of a token, as stored in restore_tokens. */
+    public static String hash(String token) {
+        if (token == null || token.isBlank()) {
+            return null;
+        }
+        try {
+            return HexFormat.of().formatHex(
+                MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 is unavailable", ex);
+        }
     }
 
     public static byte[] encode(String token) {

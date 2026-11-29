@@ -110,7 +110,7 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
             return;
         }
         try {
-            storage.authmeToken(player.getName()).whenComplete((found, error) -> {
+            storage.issueRestoreToken(player.getName(), player.getAddress()).whenComplete((found, error) -> {
                 if (error != null) {
                     plugin.getLogger().warning("Could not look up account token: " + error.getMessage());
                     return;

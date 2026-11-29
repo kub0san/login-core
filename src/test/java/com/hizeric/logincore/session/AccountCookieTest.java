@@ -6,7 +6,9 @@ import java.nio.charset.StandardCharsets;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AccountCookieTest {
 
@@ -26,6 +28,29 @@ class AccountCookieTest {
 
         assertArrayEquals(token.getBytes(StandardCharsets.UTF_8), encoded);
         assertEquals(token, AccountCookie.decode(encoded));
+    }
+
+    @Test
+    void generateMintsDistinctHighEntropyBase64UrlTokens() {
+        String first = AccountCookie.generate();
+        String second = AccountCookie.generate();
+
+        assertNotEquals(first, second);
+        assertTrue(first.matches("[A-Za-z0-9_-]+"), first);
+        assertTrue(java.util.Base64.getUrlDecoder().decode(first).length >= 32);
+    }
+
+    @Test
+    void hashIsAStableSha256HexDigest() {
+        String token = "raw-token";
+
+        String digest = AccountCookie.hash(token);
+
+        assertEquals(digest, AccountCookie.hash(token));
+        assertTrue(digest.matches("[0-9a-f]{64}"), digest);
+        assertNotEquals(token, digest);
+        assertNull(AccountCookie.hash(null));
+        assertNull(AccountCookie.hash(""));
     }
 
     @Test
