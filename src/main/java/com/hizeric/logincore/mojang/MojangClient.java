@@ -14,6 +14,7 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
@@ -147,8 +148,10 @@ public final class MojangClient {
         if (isTimedOut(inFlight)) {
             return LookupResult.unknown("lookup-timeout");
         }
+        if (!inFlight.complete(result)) {
+            return LookupResult.unknown("lookup-timeout");
+        }
         lookupCache.put(normalizedName, result, ttl);
-        inFlight.complete(result);
         return result;
     }
 
@@ -161,6 +164,8 @@ public final class MojangClient {
             return false;
         } catch (CompletionException e) {
             return e.getCause() instanceof TimeoutException;
+        } catch (CancellationException e) {
+            return true;
         }
     }
 

@@ -135,8 +135,10 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
                     return context;
                 }, workers)
                 .thenApplyAsync(context -> {
-                    // Skip the (possibly blocking) Mojang lookup once the attempt is no longer live.
-                    // The cancellation is picked up by handleLookupCompletion, which releases and returns.
+                    // This isCurrent() gate is the real stale-attempt guard: it skips the blocking
+                    // Mojang lookup, and handleLookupCompletion suppresses any disconnect afterwards.
+                    // storageFuture is the derived tail stage, so cancel(true) in removeAttempt is
+                    // cooperative/best-effort here, not a reliable cancellation of the root futures.
                     if (!isCurrent(attempt)) {
                         throw new CancellationException("stale login attempt");
                     }
