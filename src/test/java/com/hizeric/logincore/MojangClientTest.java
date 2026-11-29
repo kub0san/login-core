@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.UUID;
@@ -25,6 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -218,6 +220,54 @@ public class MojangClientTest {
             callers.shutdownNow();
             server.stop(0);
         }
+    }
+
+    @Test
+    void lookupNameEscapesReservedCharactersInRequestPath() throws Exception {
+        AtomicReference<String> rawPath = new AtomicReference<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.createContext("/lookup", exchange -> {
+            rawPath.set(exchange.getRequestURI().getRawPath());
+            byte[] payload = "{\"name\":\"x\",\"id\":\"069a79f444e94726a5befca90e38a0e1\"}"
+                .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream outputStream = exchange.getResponseBody()) {
+                outputStream.write(payload);
+            }
+        });
+        server.start();
+        servers.add(server);
+        MojangClient client = new MojangClient(
+            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build(),
+            "http://localhost:" + server.getAddress().getPort() + "/lookup/%s",
+            null,
+            new LookupCache(),
+            new RateBudget(100, Duration.ofMinutes(10), 10, Duration.ofMinutes(1)));
+
+        LookupResult result = client.lookupName("a/b?c d%e");
+
+        assertEquals(LookupResult.Type.PREMIUM, result.type());
+        assertEquals("/lookup/a%2Fb%3Fc%20d%25e", rawPath.get());
+    }
+
+    @Test
+    void nullAndBlankRemoteIpsShareTheUnknownRateBucket() throws Exception {
+        HttpServer server = createServer(404, "not found");
+        MojangClient client = new MojangClient(
+            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build(),
+            "http://localhost:" + server.getAddress().getPort() + "/lookup/%s",
+            null,
+            new LookupCache(),
+            new RateBudget(100, Duration.ofMinutes(10), 1, Duration.ofMinutes(1)));
+
+        assertEquals(LookupResult.Type.NOT_PREMIUM, client.lookupName("first-name", null).type());
+        LookupResult second = client.lookupName("second-name", "  ");
+
+        assertEquals(LookupResult.Type.UNKNOWN, second.type());
+        assertEquals("ip-budget-exhausted", second.reason());
+        assertEquals(1, client.metrics().httpRequests());
+        assertEquals(LookupResult.Type.NOT_PREMIUM,
+            client.lookupName("third-name", "127.0.0.1").type());
     }
 
     @Test

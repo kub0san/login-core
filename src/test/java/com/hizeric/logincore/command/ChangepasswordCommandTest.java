@@ -11,6 +11,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -98,6 +99,35 @@ class ChangepasswordCommandTest {
 
         assertTrue(storage.verifyPassword("PremiumGuy", "secret12").get());
         assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
+    }
+
+    @Test
+    void lowercasePremiumClassificationRejectsPasswordChange() throws Exception {
+        storage.registerPlayer("PremiumGuy", "secret12").get();
+        PasswordCommandTestSupport.storeRawClassification(
+            temporaryDirectory.resolve("changepassword.db"), "PremiumGuy", "premium");
+        assertEquals("premium", storage.classification("PremiumGuy").get().orElseThrow());
+        state.authenticate("PremiumGuy");
+        Recorder player = PasswordCommandTestSupport.player("PremiumGuy");
+
+        assertTrue(command.onCommand(player.player(), null, "changepassword",
+            new String[]{"secret12", "newsecret"}));
+
+        assertTrue(storage.verifyPassword("PremiumGuy", "secret12").get());
+        assertFalse(storage.verifyPassword("PremiumGuy", "newsecret").get());
+        assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
+    }
+
+    @Test
+    void controlCharactersInPasswordsAreRejectedBeforeWork() throws Exception {
+        state.authenticate("OfflineGuy");
+        Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
+
+        assertTrue(command.onCommand(player.player(), null, "changepassword",
+            new String[]{"secret12", "newsecret\n"}));
+
+        assertTrue(player.said("Invalid password"), player.transcript());
+        assertTrue(storage.verifyPassword("OfflineGuy", "secret12").get());
     }
 
     @Test

@@ -2,6 +2,7 @@ package com.hizeric.logincore.command;
 
 import com.hizeric.logincore.events.RegisterEvent;
 import com.hizeric.logincore.mojang.LookupResult;
+import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AccountCookie;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
@@ -52,6 +53,10 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
             message(sender, "<yellow>Usage: /register <password> <password>");
             return true;
         }
+        if (InputSanitizer.hasControlChars(args[0]) || InputSanitizer.hasControlChars(args[1])) {
+            message(sender, "<red>Invalid password.");
+            return true;
+        }
         if (!args[0].equals(args[1])) {
             message(sender, "<red>Passwords do not match.");
             return true;
@@ -100,7 +105,8 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
                 message(sender, "<green>Account registered. You are now logged in.");
             });
         } catch (Exception ex) {
-            onMain(() -> message(sender, "<red>Registration failed: " + ex.getMessage()));
+            onMain(() -> message(sender, "<red>Registration failed: "
+                + InputSanitizer.escapeMiniMessage(ex.getMessage())));
         }
     }
 
@@ -138,10 +144,10 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
     private static String remoteIp(Player player) {
         InetSocketAddress address = player.getAddress();
         if (address == null) {
-            return null;
+            return RateBudget.GLOBAL_IP_BUCKET;
         }
         InetAddress inet = address.getAddress();
-        return inet == null ? address.getHostString() : inet.getHostAddress();
+        return RateBudget.normalizeIp(inet == null ? address.getHostString() : inet.getHostAddress());
     }
 
     private void onMain(Runnable action) {

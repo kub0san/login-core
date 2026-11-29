@@ -39,6 +39,10 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
             message(sender, "<yellow>Usage: /changepassword <old> <new>");
             return true;
         }
+        if (InputSanitizer.hasControlChars(args[0]) || InputSanitizer.hasControlChars(args[1])) {
+            message(sender, "<red>Invalid password.");
+            return true;
+        }
         if (!PasswordPolicy.valid(args[1])) {
             message(sender, "<red>Password must be between 6 and 72 bytes.");
             return true;
@@ -54,7 +58,7 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
 
     private void changePassword(CommandSender sender, String name, String oldPassword, String newPassword) {
         try {
-            if ("PREMIUM".equals(storage.classification(name).get().orElse(null))) {
+            if ("PREMIUM".equalsIgnoreCase(storage.classification(name).get().orElse(null))) {
                 onMain(() -> message(sender, "<red>Premium accounts do not use passwords."));
                 return;
             }
@@ -68,7 +72,8 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
                 onMain(() -> message(sender, "<red>Current password is incorrect."));
             }
         } catch (Exception ex) {
-            onMain(() -> message(sender, "<red>Password change failed: " + ex.getMessage()));
+            onMain(() -> message(sender, "<red>Password change failed: "
+                + InputSanitizer.escapeMiniMessage(ex.getMessage())));
         }
     }
 

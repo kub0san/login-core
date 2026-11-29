@@ -3,6 +3,7 @@ package com.hizeric.logincore.command;
 import com.hizeric.logincore.TestPlugin;
 import com.hizeric.logincore.command.PasswordCommandTestSupport.Recorder;
 import com.hizeric.logincore.mojang.LookupResult;
+import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
 import org.junit.jupiter.api.AfterEach;
@@ -14,6 +15,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -209,6 +211,46 @@ class RegisterCommandTest {
         assertTrue(storage.verifyPassword("ShadowGuy", "secret12").get());
         assertTrue(storage.classification("ShadowGuy").get().isEmpty());
         assertTrue(state.isAuthenticated("shadowguy"));
+    }
+
+    @Test
+    void nullAddressUsesSentinelBucketAndStillLooksUp() throws Exception {
+        AtomicReference<String> seenIp = new AtomicReference<>();
+        command = commandWithLookup((name, ip) -> {
+            seenIp.set(ip);
+            return LookupResult.notPremium();
+        });
+        Recorder player = PasswordCommandTestSupport.player("NoAddressGuy");
+
+        assertTrue(command.onCommand(player.player(), null, "register", new String[]{"secret12", "secret12"}));
+
+        assertEquals(RateBudget.GLOBAL_IP_BUCKET, seenIp.get());
+        assertTrue(storage.verifyPassword("NOADDRESSGUY", "secret12").get());
+        assertTrue(state.isAuthenticated("noaddressguy"));
+    }
+
+    @Test
+    void lookupFailureTextIsMiniMessageEscaped() {
+        command = commandWithLookup((name, ip) -> {
+            throw new IllegalStateException("<red>INJECTED</red>");
+        });
+        Recorder player = PasswordCommandTestSupport.player("InjectionGuy");
+
+        assertTrue(command.onCommand(player.player(), null, "register", new String[]{"secret12", "secret12"}));
+
+        assertFalse(state.isAuthenticated("injectionguy"));
+        assertTrue(player.said("<red>INJECTED</red>"), player.transcript());
+    }
+
+    @Test
+    void controlCharactersInPasswordAreRejectedBeforeWork() throws Exception {
+        Recorder player = PasswordCommandTestSupport.player("ControlGuy");
+
+        assertTrue(command.onCommand(player.player(), null, "register",
+            new String[]{"secret\n12", "secret\n12"}));
+
+        assertTrue(player.said("Invalid password"), player.transcript());
+        assertFalse(storage.verifyPassword("ControlGuy", "secret\n12").get());
     }
 
     @Test

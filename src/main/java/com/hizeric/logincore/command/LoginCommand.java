@@ -52,6 +52,10 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
             message(sender, "<yellow>Usage: /login <password>");
             return true;
         }
+        if (InputSanitizer.hasControlChars(args[0])) {
+            message(sender, "<red>Invalid password.");
+            return true;
+        }
         workers.execute(() -> login(sender, player, normalize(player.getName()), args[0]));
         return true;
     }
@@ -63,7 +67,7 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
 
     private void login(CommandSender sender, Player player, String name, String password) {
         try {
-            if ("PREMIUM".equals(storage.classification(name).get().orElse(null))) {
+            if ("PREMIUM".equalsIgnoreCase(storage.classification(name).get().orElse(null))) {
                 onMain(() -> message(sender, "<red>Premium accounts do not use passwords."));
                 return;
             }
@@ -71,20 +75,25 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
                 storage.setLoggedIn(name).get();
                 // The hook may commit an identity and hash a password; run it off main, then use
                 // its result in the main callback.
-                boolean granted = onPasswordLogin.test(player);
-                onMain(() -> {
-                    if (!granted) {
-                        // The DB flag was set before the in-memory grant; undo it off the main thread.
-                        workers.execute(() -> {
-                            try {
-                                storage.setLoggedOut(name).join();
-                            } catch (RuntimeException ex) {
-                                plugin.getLogger().warning("Could not roll back login flag for "
-                                    + name + ": " + ex.getMessage());
-                            }
-                        });
-                        return;
+                boolean granted;
+                try {
+                    granted = onPasswordLogin.test(player);
+                } catch (Throwable ex) {
+                    // A throwing hook must undo the DB flag just like a rejected one.
+                    rollbackLoginFlag(name);
+                    if (ex instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
                     }
+                    plugin.getLogger().warning("Password login hook failed for " + name + ": " + ex);
+                    onMain(() -> message(sender, "<red>Login failed: "
+                        + InputSanitizer.escapeMiniMessage(ex.getMessage())));
+                    return;
+                }
+                if (!granted) {
+                    rollbackLoginFlag(name);
+                    return;
+                }
+                onMain(() -> {
                     failures.remove(name);
                     authState.authenticate(name);
                     message(sender, "<green>You are now logged in.");
@@ -106,8 +115,21 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
                 onMain(() -> message(sender, "<red>Incorrect password. " + remaining + " attempts remaining."));
             }
         } catch (Exception ex) {
-            onMain(() -> message(sender, "<red>Login failed: " + ex.getMessage()));
+            onMain(() -> message(sender, "<red>Login failed: "
+                + InputSanitizer.escapeMiniMessage(ex.getMessage())));
         }
+    }
+
+    /** Undo the DB flag set before the in-memory grant; failure must not leave the row logged in. */
+    private void rollbackLoginFlag(String name) {
+        workers.execute(() -> {
+            try {
+                storage.setLoggedOut(name).join();
+            } catch (RuntimeException ex) {
+                plugin.getLogger().warning("Could not roll back login flag for "
+                    + name + ": " + ex.getMessage());
+            }
+        });
     }
 
     private void onMain(Runnable action) {

@@ -95,7 +95,8 @@ public final class MojangClient {
         }
 
         try {
-            if (remoteIp != null && !rateBudget.tryConsumeForIp(remoteIp)) {
+            String bucket = RateBudget.normalizeIp(remoteIp);
+            if (!rateBudget.tryConsumeForIp(bucket)) {
                 LookupResult result = LookupResult.unknown("ip-budget-exhausted");
                 lookupCache.put(normalizedName, result, UNKNOWN_TTL);
                 inFlight.complete(result);
@@ -260,12 +261,12 @@ public final class MojangClient {
             + normalized.substring(12, 16) + "-" + normalized.substring(16, 20) + "-" + normalized.substring(20));
     }
 
-    private String encodePath(String value) {
-        return value.replace("%", "%25").replace(" ", "%20").replace("/", "%2F").replace("?", "%3F");
+    private static String encodePath(String value) {
+        return MojangEncoder.encodePath(value);
     }
 
-    private String encodeQuery(String value) {
-        return java.net.URLEncoder.encode(value, java.nio.charset.StandardCharsets.UTF_8);
+    private static String encodeQuery(String value) {
+        return MojangEncoder.encodeQuery(value);
     }
 
     public record SessionResult(SessionStatus status, UUID uuid, String canonicalName, String reason) {

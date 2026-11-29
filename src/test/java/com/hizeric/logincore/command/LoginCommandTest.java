@@ -72,6 +72,47 @@ class LoginCommandTest {
     }
 
     @Test
+    void throwingPasswordHookRollsBackFlagAndEscapesFailureText() throws Exception {
+        Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
+        LoginCommand hooked = new LoginCommand(TestPlugin.create(), Runnable::run, storage, state,
+            candidate -> {
+                throw new IllegalStateException("<red>INJECTED</red>");
+            });
+
+        assertTrue(hooked.onCommand(player.player(), null, "login", new String[]{"secret12"}));
+
+        assertFalse(state.isAuthenticated("offlineguy"));
+        assertEquals(0, loggedFlag("OfflineGuy"),
+            "a throwing password hook must not leave the authme row flagged as logged in");
+        assertTrue(player.said("<red>INJECTED</red>"), player.transcript());
+        assertFalse(player.said("You are now logged in"), player.transcript());
+    }
+
+    @Test
+    void lowercasePremiumClassificationRejectsPasswordLogin() throws Exception {
+        storage.registerPlayer("PremiumGuy", "secret12").get();
+        PasswordCommandTestSupport.storeRawClassification(
+            temporaryDirectory.resolve("login.db"), "PremiumGuy", "premium");
+        assertEquals("premium", storage.classification("PremiumGuy").get().orElseThrow());
+        Recorder player = PasswordCommandTestSupport.player("PremiumGuy");
+
+        assertTrue(command.onCommand(player.player(), null, "login", new String[]{"secret12"}));
+
+        assertFalse(state.isAuthenticated("premiumguy"));
+        assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
+    }
+
+    @Test
+    void controlCharactersInPasswordAreRejectedBeforeWork() {
+        Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
+
+        assertTrue(command.onCommand(player.player(), null, "login", new String[]{"secret\n12"}));
+
+        assertFalse(state.isAuthenticated("offlineguy"));
+        assertTrue(player.said("Invalid password"), player.transcript());
+    }
+
+    @Test
     void passwordHookIsInvokedOffMainThread() throws Exception {
         ExecutorService workers = Executors.newSingleThreadExecutor(task -> new Thread(task, "login-worker"));
         try {

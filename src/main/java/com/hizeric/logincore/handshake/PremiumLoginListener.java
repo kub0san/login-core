@@ -16,6 +16,7 @@ import net.kyori.adventure.text.minimessage.MiniMessage;
 import com.hizeric.logincore.decision.LoginDecisionEngine;
 import com.hizeric.logincore.mojang.LookupResult;
 import com.hizeric.logincore.mojang.MojangClient;
+import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.session.VerifiedSessions.VerifiedSession;
 import com.hizeric.logincore.storage.Storage;
@@ -101,7 +102,9 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         }
         User user = event.getUser();
         InetSocketAddress address = user.getAddress();
-        String remoteIp = address.getAddress() == null ? address.getHostString() : address.getAddress().getHostAddress();
+        String remoteIp = address == null ? RateBudget.GLOBAL_IP_BUCKET
+            : RateBudget.normalizeIp(address.getAddress() == null
+                ? address.getHostString() : address.getAddress().getHostAddress());
         String connectionId = channel.id().asLongText() + ":" + System.nanoTime();
         Attempt attempt = new Attempt(connectionId, channel.id().asLongText(), name, remoteIp,
             packet.getPlayerUUID().orElse(null), packet.getSignatureData().orElse(null),

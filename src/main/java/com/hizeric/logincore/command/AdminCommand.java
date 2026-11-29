@@ -19,6 +19,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 
 public final class AdminCommand implements CommandExecutor, TabCompleter {
@@ -50,6 +51,10 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
             if (args.length == 1) {
                 showSummary(sender);
             } else if (args.length == 2) {
+                if (!InputSanitizer.validName(args[1])) {
+                    sender.sendMessage(ChatColor.RED + "Invalid player name.");
+                    return true;
+                }
                 showPlayerStatus(sender, args[1]);
             } else {
                 usage(sender);
@@ -94,14 +99,23 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
     }
 
     private void showSummary(CommandSender sender) {
+        if (plugin == null) {
+            return;
+        }
         sender.sendMessage(ChatColor.GOLD + "login-core mode: " + plugin.getConfig().getString("mode"));
+        if (storage == null) {
+            sender.sendMessage(ChatColor.RED + "Storage is unavailable.");
+            return;
+        }
         storage.summary().whenComplete((summary, error) -> onMain(sender, () -> {
             if (error != null) {
                 reportError(sender, error);
                 return;
             }
-            MojangClient.Metrics lookups = mojang.metrics();
-            LoginMetrics.Snapshot handshakes = loginMetrics.snapshot();
+            MojangClient.Metrics lookups = mojang == null
+                ? new MojangClient.Metrics(0, 0, 0, 0) : mojang.metrics();
+            LoginMetrics.Snapshot handshakes = loginMetrics == null
+                ? new LoginMetrics.Snapshot(0, 0, 0) : loginMetrics.snapshot();
             sender.sendMessage(ChatColor.GRAY + "Links: " + summary.links());
             sender.sendMessage(ChatColor.GRAY + "Lookups: " + lookups.lookupCalls() + ", cache hits: "
                 + lookups.cacheHits() + ", HTTP requests: " + lookups.httpRequests() + ", HTTP 429s: "
@@ -112,17 +126,25 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
     }
 
     private void showPlayerStatus(CommandSender sender, String name) {
+        if (storage == null) {
+            sender.sendMessage(ChatColor.RED + "Storage is unavailable.");
+            return;
+        }
         CompletableFuture<Boolean> registered = storage.isRegistered(name);
         CompletableFuture<Optional<String>> classification = storage.classification(name);
         CompletableFuture<Storage.AccountState> account = storage.account(name);
+        Executor executor = workers == null ? Runnable::run : workers;
         // A renamed premium name has no link of its own; resolve its UUID to surface the stale link.
-        CompletableFuture<Optional<Storage.Link>> uuidLink = CompletableFuture.supplyAsync(() -> {
-            UUID uuid = mojang.lookupName(name).mojangUuid();
-            return uuid == null ? Optional.empty() : storage.linkByUuid(uuid.toString()).join();
-        }, workers);
+        // shortcut: without a Mojang client (tests/offline builds) skip the UUID lookup instead of NPE.
+        CompletableFuture<Optional<Storage.Link>> uuidLink = mojang == null
+            ? CompletableFuture.completedFuture(Optional.empty())
+            : CompletableFuture.supplyAsync(() -> {
+                UUID uuid = mojang.lookupName(name).mojangUuid();
+                return uuid == null ? Optional.empty() : storage.linkByUuid(uuid.toString()).join();
+            }, executor);
         CompletableFuture.allOf(account, registered, classification, uuidLink)
             .thenApplyAsync(ignored -> statusLine(account.join(), registered.join(), classification.join(),
-                uuidLink.join()), workers)
+                uuidLink.join()), executor)
             .whenComplete((result, error) -> onMain(sender, () -> {
                 if (error != null) {
                     reportError(sender, error);
@@ -148,7 +170,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
     }
 
     private void onMain(CommandSender sender, Runnable action) {
-        if (!plugin.isEnabled()) {
+        if (plugin == null || !plugin.isEnabled()) {
             return;
         }
         Bukkit.getScheduler().runTask(plugin, () -> {
@@ -163,7 +185,8 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
         Throwable cause = error instanceof CompletionException && error.getCause() != null
             ? error.getCause() : error;
         plugin.getLogger().warning("Admin command failed: " + cause.getMessage());
-        sender.sendMessage(ChatColor.RED + "Operation failed: " + cause.getMessage());
+        sender.sendMessage(ChatColor.RED + "Operation failed: "
+            + InputSanitizer.escapeMiniMessage(cause.getMessage()));
     }
 
     private void usage(CommandSender sender) {

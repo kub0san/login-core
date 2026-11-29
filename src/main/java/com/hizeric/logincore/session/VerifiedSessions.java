@@ -1,6 +1,7 @@
 package com.hizeric.logincore.session;
 
 import com.hizeric.logincore.mojang.MojangClient;
+import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.storage.Storage;
 
 import java.net.InetSocketAddress;
@@ -160,7 +161,7 @@ public final class VerifiedSessions {
 
     // shortcut: name@ip cannot distinguish two simultaneous connections from the same IP; fail closed instead. Upgrade to a channel-keyed handoff if Bukkit ever exposes one.
     private static String key(String name, String remoteIp) {
-        return name.toLowerCase(Locale.ROOT) + "@" + remoteIp;
+        return name.toLowerCase(Locale.ROOT) + "@" + RateBudget.normalizeIp(remoteIp);
     }
 
     private record Entry(VerifiedSession session, Instant expiresAt) {

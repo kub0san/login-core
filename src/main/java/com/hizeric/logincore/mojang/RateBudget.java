@@ -9,6 +9,9 @@ import java.util.Map;
 
 public final class RateBudget {
 
+    /** Shared bucket for null/blank IPs; all unknown-IP callers throttle together (conservative). */
+    public static final String GLOBAL_IP_BUCKET = "__unknown__";
+
     private static final int MAX_TRACKED_IPS = 10_000;
     private final int globalLimit;
     private final Duration globalWindow;
@@ -42,12 +45,15 @@ public final class RateBudget {
         }
     }
 
+    /** Collapses null/blank IPs onto {@link #GLOBAL_IP_BUCKET} so callers never bypass throttling. */
+    public static String normalizeIp(String ip) {
+        return ip == null || ip.isBlank() ? GLOBAL_IP_BUCKET : ip;
+    }
+
     public boolean tryConsumeForIp(String ip) {
-        if (ip == null || ip.isBlank()) {
-            return true;
-        }
+        String bucket = normalizeIp(ip);
         synchronized (lock) {
-            if (!perIpTimestamps.containsKey(ip) && perIpTimestamps.size() >= MAX_TRACKED_IPS) {
+            if (!perIpTimestamps.containsKey(bucket) && perIpTimestamps.size() >= MAX_TRACKED_IPS) {
                 perIpTimestamps.entrySet().removeIf(entry -> {
                     prune(entry.getValue(), perIpWindow);
                     return entry.getValue().isEmpty();
@@ -56,7 +62,7 @@ public final class RateBudget {
                     return false;
                 }
             }
-            Deque<Long> timestamps = perIpTimestamps.computeIfAbsent(ip, ignored -> new ArrayDeque<>());
+            Deque<Long> timestamps = perIpTimestamps.computeIfAbsent(bucket, ignored -> new ArrayDeque<>());
             prune(timestamps, perIpWindow);
             if (timestamps.size() >= perIpLimit) {
                 return false;

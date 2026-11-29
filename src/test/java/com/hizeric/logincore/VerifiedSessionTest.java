@@ -1,6 +1,7 @@
 package com.hizeric.logincore;
 
 import com.hizeric.logincore.mojang.MojangClient;
+import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.session.VerifiedSessions.VerifiedSession;
 import org.junit.jupiter.api.Test;
@@ -12,6 +13,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -48,6 +50,16 @@ class VerifiedSessionTest {
         assertFalse(sessions.put(second));
         assertEquals("connection-a", sessions.find("Notch", LOOPBACK).orElseThrow().connectionId());
         assertTrue(sessions.hasLiveAlias("Notch", first.remoteIp()));
+    }
+
+    @Test
+    void nullRemoteIpUsesSentinelInsteadOfThrowing() {
+        VerifiedSessions sessions = new VerifiedSessions();
+        VerifiedSession nullIp = new VerifiedSession("connection-null", "Notch", null,
+            verified(), Optional.empty(), false, false, false, false, "AUTO");
+
+        assertDoesNotThrow(() -> assertTrue(sessions.put(nullIp)));
+        assertTrue(sessions.hasLiveAlias("Notch", RateBudget.GLOBAL_IP_BUCKET));
     }
 
     @Test

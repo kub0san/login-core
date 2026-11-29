@@ -1,13 +1,17 @@
 package com.hizeric.logincore.command;
 
+import com.hizeric.logincore.TestPlugin;
 import com.hizeric.logincore.storage.Storage;
 import org.bukkit.command.CommandSender;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletionException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -16,6 +20,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AdminCommandTest {
 
     private static final String UUID_TEXT = "069a79f4-44e9-4726-a5be-fca90e38a0e1";
+
+    private static CommandSender permittedSender(List<String> messages) {
+        return (CommandSender) Proxy.newProxyInstance(CommandSender.class.getClassLoader(),
+            new Class<?>[]{CommandSender.class}, (proxy, method, args) -> switch (method.getName()) {
+                case "hasPermission" -> Boolean.TRUE;
+                case "sendMessage" -> {
+                    if (args[0] instanceof String text) {
+                        messages.add(text);
+                    }
+                    yield null;
+                }
+                default -> null;
+            });
+    }
 
     @TempDir
     Path temporaryDirectory;
@@ -62,6 +80,44 @@ class AdminCommandTest {
             assertEquals(UUID_TEXT, storage.link("old").get().orElseThrow().mojangUuid(),
                 "status display must not rewrite the link");
         }
+    }
+
+    @Test
+    void invalidNamesAreRejectedBeforeStorageOrMojang() {
+        AdminCommand command = new AdminCommand(null, null, null, null, null);
+        for (String invalid : List.of("", "x".repeat(17), "bad name", "tag<x>")) {
+            List<String> messages = new ArrayList<>();
+            assertTrue(command.onCommand(permittedSender(messages), null, "logincore",
+                new String[]{"status", invalid}));
+            assertTrue(messages.stream().anyMatch(message -> message.contains("Invalid player name")),
+                "expected rejection for [" + invalid + "]: " + messages);
+        }
+    }
+
+    @Test
+    void nullMojangStatusSkipsUuidLookupWithoutThrowing() throws Exception {
+        Path database = temporaryDirectory.resolve("null-mojang-status.db");
+        try (Storage storage = new Storage(database)) {
+            AdminCommand command = new AdminCommand(TestPlugin.create(), storage, null, null, null);
+
+            assertTrue(command.onCommand(permittedSender(new ArrayList<>()), null, "logincore",
+                new String[]{"status", "Notch"}));
+        }
+    }
+
+    @Test
+    void reportErrorEscapesExceptionText() throws Exception {
+        List<String> messages = new ArrayList<>();
+        AdminCommand command = new AdminCommand(TestPlugin.create(), null, null, null, null);
+        Method reportError = AdminCommand.class.getDeclaredMethod(
+            "reportError", CommandSender.class, Throwable.class);
+        reportError.setAccessible(true);
+
+        reportError.invoke(command, permittedSender(messages),
+            new CompletionException(new IllegalStateException("<red>INJECTED</red>")));
+
+        assertTrue(messages.stream().anyMatch(message -> message.contains("\\<red>INJECTED\\</red>")),
+            messages.toString());
     }
 
     @Test

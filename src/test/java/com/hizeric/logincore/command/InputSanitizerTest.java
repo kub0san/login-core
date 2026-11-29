@@ -1,0 +1,36 @@
+package com.hizeric.logincore.command;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class InputSanitizerTest {
+
+    @Test
+    void escapesMiniMessageMetacharactersWithoutTouchingPlainText() {
+        assertEquals("plain message", InputSanitizer.escapeMiniMessage("plain message"));
+        assertEquals("\\<red>INJECTED\\</red>", InputSanitizer.escapeMiniMessage("<red>INJECTED</red>"));
+        assertEquals("a\\\\b", InputSanitizer.escapeMiniMessage("a\\b"));
+        assertEquals("", InputSanitizer.escapeMiniMessage(null));
+    }
+
+    @Test
+    void detectsControlCharactersButAcceptsOrdinaryPasswords() {
+        assertTrue(InputSanitizer.hasControlChars("a\r\nb"));
+        assertTrue(InputSanitizer.hasControlChars("nul\0byte"));
+        assertFalse(InputSanitizer.hasControlChars("safe_pass-12"));
+        assertFalse(InputSanitizer.hasControlChars(null));
+    }
+
+    @Test
+    void acceptsOnlyShortMinecraftNames() {
+        assertTrue(InputSanitizer.validName("Notch_99"));
+        assertFalse(InputSanitizer.validName(""));
+        assertFalse(InputSanitizer.validName("x".repeat(17)));
+        assertFalse(InputSanitizer.validName("bad name"));
+        assertFalse(InputSanitizer.validName("tag<x>"));
+        assertFalse(InputSanitizer.validName(null));
+    }
+}

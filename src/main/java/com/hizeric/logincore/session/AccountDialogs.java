@@ -18,6 +18,12 @@ import java.util.List;
 /** In-memory vanilla dialogs for the post-join register/login prompts. */
 public final class AccountDialogs {
 
+    // shortcut: Paper substitutes $(password) verbatim; an input containing spaces splits into
+    // extra args and the /register (2) and /login (1) handlers reject the count, so injection fails
+    // closed. Command handlers additionally reject control characters in every argument.
+    static final String REGISTER_TEMPLATE = "register $(password) $(confirm)";
+    static final String LOGIN_TEMPLATE = "login $(password)";
+
     private static final boolean SUPPORTED = detectDialogApi();
     // Paper exposes Player#showDialog(DialogLike) only on newer Adventure builds; our 1.21.11
     // API jar predates it, so the call is bridged reflectively and falls back to plain commands.
@@ -58,7 +64,7 @@ public final class AccountDialogs {
             .canCloseWithEscape(false)
             .afterAction(DialogBase.DialogAfterAction.CLOSE)
             .build();
-        return create(base, "Register", "register $(password) $(confirm)");
+        return create(base, "Register", REGISTER_TEMPLATE);
     }
 
     public static Dialog buildLoginDialog() {
@@ -69,7 +75,7 @@ public final class AccountDialogs {
             .canCloseWithEscape(false)
             .afterAction(DialogBase.DialogAfterAction.CLOSE)
             .build();
-        return create(base, "Login", "login $(password)");
+        return create(base, "Login", LOGIN_TEMPLATE);
     }
 
     /** Best-effort show on the main thread; returns false when the runtime has no dialog API. */

@@ -5,7 +5,12 @@ import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.entity.Player;
 
 import java.lang.reflect.Proxy;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.Statement;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /** Proxy-based command seam, matching AdminCommandTest: no MockBukkit bootstrap. */
@@ -36,6 +41,18 @@ final class PasswordCommandTestSupport {
                 default -> defaultValue(method.getReturnType());
             });
         return new Recorder(proxy, messages, kicks);
+    }
+
+    /** Writes a raw classification, bypassing the schema CHECK, for case-variant regression tests. */
+    static void storeRawClassification(Path database, String name, String rawClassification) throws Exception {
+        Class.forName("org.sqlite.JDBC");
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database.toAbsolutePath());
+             Statement statement = connection.createStatement()) {
+            statement.execute("PRAGMA ignore_check_constraints = ON");
+            statement.executeUpdate("INSERT OR REPLACE INTO account_classification "
+                + "(name_lower, classification, set_at) VALUES ('"
+                + name.toLowerCase(Locale.ROOT) + "', '" + rawClassification + "', 0)");
+        }
     }
 
     private static String text(Object value) {
