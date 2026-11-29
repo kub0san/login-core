@@ -10,13 +10,35 @@ package com.hizeric.logincore.authme;
  */
 public final class AuthMePasswords {
 
+    private static final int MAX_ACCEPTED_ROUNDS = 15;
+
     private AuthMePasswords() {
     }
 
-    /** True only for a BCrypt hash login-core knows how to verify. */
+    /** True only for a well-formed BCrypt hash with rounds in [4, 15]. */
     public static boolean isSupported(String hash) {
-        return hash != null
-            && (hash.startsWith("$2a$") || hash.startsWith("$2b$") || hash.startsWith("$2y$"));
+        if (hash == null || hash.length() != 60) {
+            return false;
+        }
+        if (!hash.startsWith("$2a$") && !hash.startsWith("$2b$") && !hash.startsWith("$2y$")) {
+            return false;
+        }
+        if (!Character.isDigit(hash.charAt(4)) || !Character.isDigit(hash.charAt(5))) {
+            return false;
+        }
+        int rounds = roundsOf(hash);
+        if (rounds < 4 || rounds > MAX_ACCEPTED_ROUNDS) {
+            return false;
+        }
+        if (hash.charAt(6) != '$') {
+            return false;
+        }
+        for (int i = 7; i < hash.length(); i++) {
+            if (BCrypt.char64(hash.charAt(i)) < 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** True only when {@code plain} matches a supported BCrypt hash. */
@@ -24,11 +46,25 @@ public final class AuthMePasswords {
         if (plain == null || !isSupported(hash)) {
             return false;
         }
+        // Defense in depth: an over-limit hash must never reach BCrypt.checkpw,
+        // which would otherwise run 2^rounds iterations.
+        if (roundsOf(hash) > MAX_ACCEPTED_ROUNDS) {
+            return false;
+        }
         try {
             return BCrypt.checkpw(plain, hash);
         } catch (RuntimeException ex) {
             // A truncated or malformed hash must fail closed, not throw into the login flow.
             return false;
+        }
+    }
+
+    /** Parsed log2 rounds from a BCrypt hash, or -1 if they cannot be parsed. */
+    static int roundsOf(String hash) {
+        try {
+            return Integer.parseInt(hash.substring(4, 6));
+        } catch (RuntimeException ex) {
+            return -1;
         }
     }
 }

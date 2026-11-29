@@ -34,7 +34,7 @@ class AuthMeCompatTest {
 
         assertTrue(AuthMePasswords.isSupported(BCRYPT_2Y));
         assertTrue(AuthMePasswords.verify("password", BCRYPT_2Y));
-        assertTrue(AuthMePasswords.isSupported("$2b$10$0123456789012345678901234567890123456789012345678901"));
+        assertTrue(AuthMePasswords.isSupported("$2b$10$01234567890123456789012345678901234567890123456789012"));
     }
 
     @Test

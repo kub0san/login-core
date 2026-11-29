@@ -65,6 +65,11 @@ import java.security.SecureRandom;
  * The amount of work increases exponentially (2**log_rounds), so 
  * each increment is twice as much work. The default log_rounds is
  * 10, and the valid range is 4 to 30.
+ * <p>
+ * Note: BCrypt silently truncates passwords to 72 UTF-8 bytes. login-core's
+ * PasswordPolicy rejects longer passwords on registration/change, so no new
+ * password relies on bytes past that boundary; legacy hashes made from longer
+ * passwords still verify against their truncated prefix.
  *
  * @author Damien Miller
  * @version 0.4
@@ -432,8 +437,8 @@ public class BCrypt {
 	 * @param x	the base64-encoded value
 	 * @return	the decoded value of x
 	 */
-	private static byte char64(char x) {
-		if ((int)x < 0 || (int)x > index_64.length)
+	static byte char64(char x) {
+		if ((int)x < 0 || (int)x >= index_64.length)
 			return -1;
 		return index_64[(int)x];
 	}
@@ -769,20 +774,23 @@ public class BCrypt {
 	 * @return	true if the passwords match, false otherwise
 	 */
 	public static boolean checkpw(String plaintext, String hashed) {
-		byte hashed_bytes[];
-		byte try_bytes[];
 		try {
+			byte hashed_bytes[];
+			byte try_bytes[];
 			String try_pw = hashpw(plaintext, hashed);
 			hashed_bytes = hashed.getBytes("UTF-8");
 			try_bytes = try_pw.getBytes("UTF-8");
+			if (hashed_bytes.length != try_bytes.length)
+				return false;
+			byte ret = 0;
+			for (int i = 0; i < try_bytes.length; i++)
+				ret |= hashed_bytes[i] ^ try_bytes[i];
+			return ret == 0;
 		} catch (UnsupportedEncodingException uee) {
 			return false;
-		}
-		if (hashed_bytes.length != try_bytes.length)
+		} catch (RuntimeException ex) {
+			// Malformed or malicious hashes must fail closed, never throw into login.
 			return false;
-		byte ret = 0;
-		for (int i = 0; i < try_bytes.length; i++)
-			ret |= hashed_bytes[i] ^ try_bytes[i];
-		return ret == 0;
+		}
 	}
 }
