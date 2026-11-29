@@ -62,6 +62,37 @@ class PremiumSessionVerificationTest {
         }
     }
 
+    @Test
+    void caseVariantCanonicalNameIsRejected() throws Exception {
+        assertCanonicalNameMismatch(
+            MojangClient.SessionResult.verified(PREMIUM_UUID, NAME.toLowerCase(java.util.Locale.ROOT)));
+    }
+
+    @Test
+    void nullCanonicalNameIsRejected() throws Exception {
+        assertCanonicalNameMismatch(new MojangClient.SessionResult(
+            MojangClient.SessionStatus.VERIFIED, PREMIUM_UUID, null, null));
+    }
+
+    private void assertCanonicalNameMismatch(MojangClient.SessionResult result) throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("canonical-name.db"))) {
+            VerifiedSessions sessions = new VerifiedSessions();
+            PremiumLoginListener listener = new PremiumLoginListener(TestPlugin.create(), storage,
+                sessions, null, null, null, new LoginMetrics());
+            EmbeddedChannel channel = new EmbeddedChannel();
+            Object attempt = newAttempt("canonical:1", "canonical-channel", channel, PREMIUM_UUID);
+            setField(attempt, "phase", LoginFlowState.SESSION_CHECK_PENDING);
+            setField(attempt, "expectedUuid", PREMIUM_UUID);
+            attempts(listener).put("canonical-channel", attempt);
+
+            invokeCompleteSessionVerification(listener, attempt, result);
+
+            assertEquals(0, sessions.size(), "only Mojang's exact canonical name may be accepted");
+            assertTrue(attempts(listener).isEmpty());
+            assertEquals(LoginFlowState.DISCONNECTED, field(attempt, "phase"));
+        }
+    }
+
     private static Object newAttempt(String connectionId, String channelId, Channel channel, UUID uuidHint)
         throws Exception {
         Class<?> attemptType = Class.forName("com.hizeric.logincore.handshake.PremiumLoginListener$Attempt");

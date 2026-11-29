@@ -106,7 +106,17 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         Attempt attempt = new Attempt(connectionId, channel.id().asLongText(), name, remoteIp,
             packet.getPlayerUUID().orElse(null), packet.getSignatureData().orElse(null),
             user.getClientVersion(), user, channel);
+        // Take ownership of the packet before capacity checks so a rejected login is never forwarded.
         event.setCancelled(true);
+        // C2: a reused channel id must not leave the overwritten attempt's capacity or session behind.
+        Attempt previous = attempts.get(attempt.channelId);
+        if (previous != null && previous != attempt) {
+            removeAttempt(previous, true);
+        }
+        // C1: gate entry to the async chain on name/IP capacity, not on a later handshake step.
+        if (!reserveCapacity(attempt)) {
+            return;
+        }
         attempts.put(attempt.channelId, attempt);
         channel.closeFuture().addListener(ignored -> release(connectionId, true));
 
@@ -137,6 +147,22 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             plugin.getLogger().warning("Login worker queue is full; rejecting connection for " + name);
             disconnect(attempt, "throttled");
         }
+    }
+
+    /** Reserve name + per-IP capacity up front; the flags drive cleanup on every later exit path. */
+    private boolean reserveCapacity(Attempt attempt) {
+        if (!activeNames.add(attempt.normalizedName)) {
+            disconnect(attempt, "throttled");
+            return false;
+        }
+        attempt.nameReserved = true;
+        if (!pendingByIp.reserve(attempt.remoteIp, attempt.normalizedName,
+            getConfigInt("throttle.max-pending-handshakes-per-ip", 2))) {
+            disconnect(attempt, "throttled");
+            return false;
+        }
+        attempt.ipCounted = true;
+        return true;
     }
 
     private void decide(Attempt attempt, AccountContext context) {
@@ -191,17 +217,6 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
     }
 
     private void beginHandshake(Attempt attempt, AccountContext context, Optional<Storage.Link> link) {
-        if (!activeNames.add(attempt.normalizedName)) {
-            disconnect(attempt, "throttled");
-            return;
-        }
-        attempt.nameReserved = true;
-        if (!pendingByIp.reserve(attempt.remoteIp, attempt.normalizedName,
-            getConfigInt("throttle.max-pending-handshakes-per-ip", 2))) {
-            disconnect(attempt, "throttled");
-            return;
-        }
-        attempt.ipCounted = true;
         attempt.lookupResult = context.lookupResult;
         attempt.link = link;
         attempt.linkedUuid = link.map(value -> parseUuid(value.mojangUuid(), attempt)).orElse(null);
@@ -293,7 +308,8 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             return;
         }
         if (result.status() != MojangClient.SessionStatus.VERIFIED
-            || !attempt.name.equalsIgnoreCase(result.canonicalName())
+            || result.canonicalName() == null
+            || !attempt.name.equals(result.canonicalName())
             || !attempt.expectedUuid.equals(result.uuid())) {
             disconnect(attempt, "verify-failed");
             return;
