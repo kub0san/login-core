@@ -7,7 +7,7 @@ api-version: '1.21.11'
 load: POSTWORLD
 softdepend: [packetevents]
 libraries:
-  - org.xerial:sqlite-jdbc:3.50.3.0
+  - org.xerial:sqlite-jdbc:3.54.1.0
 commands:
   logincore:
     description: login-core administration

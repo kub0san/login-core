@@ -21,16 +21,16 @@ dependencies {
     compileOnly("io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT")
     compileOnly("com.github.retrooper:packetevents-spigot:2.14.0")
 
-    testImplementation(platform("org.junit:junit-bom:5.10.2"))
-    testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
+    testImplementation(platform("org.junit:junit-bom:6.1.3"))
+    testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
     testImplementation("io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT")
     testImplementation("com.github.retrooper:packetevents-spigot:2.14.0")
     testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v1.21:4.116.3")
-    testImplementation("io.netty:netty-transport:4.1.72.Final")
-    testImplementation("io.netty:netty-codec:4.1.72.Final")
-    testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.10.2")
-    testRuntimeOnly("com.google.code.gson:gson:2.11.0")
-    testRuntimeOnly("org.xerial:sqlite-jdbc:3.50.3.0")
+    testImplementation("io.netty:netty-transport:4.1.141.Final")
+    testImplementation("io.netty:netty-codec:4.1.141.Final")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.1.3")
+    testRuntimeOnly("com.google.code.gson:gson:2.15.0")
+    testRuntimeOnly("org.xerial:sqlite-jdbc:3.54.1.0")
 }
 
 java {
