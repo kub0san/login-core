@@ -70,6 +70,8 @@ public final class LegacyAuthMeImport {
                 if (Files.exists(authmeDb)) {
                     logger.info("authme.db already exists; legacy " + legacyDb.getFileName() + " was not copied.");
                 } else {
+                    Path authmeWal = authmeDb.resolveSibling(authmeDb.getFileName() + "-wal");
+                    Path authmeShm = authmeDb.resolveSibling(authmeDb.getFileName() + "-shm");
                     try {
                         Files.copy(legacyDb, authmeDb);
                         copySibling(legacyDb, authmeDb, "-wal");
@@ -77,6 +79,9 @@ public final class LegacyAuthMeImport {
                         databaseCopied = true;
                         logger.info("Imported legacy SQLite database " + legacyDb.getFileName() + " as authme.db.");
                     } catch (IOException ex) {
+                        Files.deleteIfExists(authmeDb);
+                        Files.deleteIfExists(authmeWal);
+                        Files.deleteIfExists(authmeShm);
                         logger.severe("Could not copy " + legacyDb + " to " + authmeDb
                             + "; leaving config.yml untouched for retry: " + ex.getMessage());
                         throw ex;

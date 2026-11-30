@@ -105,7 +105,9 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
                 onMain.accept(() -> message(sender, "<red>Premium accounts do not use passwords."));
                 return;
             }
-            if ("ENFORCE".equalsIgnoreCase(mode) && !"OFFLINE".equalsIgnoreCase(classification)) {
+            boolean needsOfflineClassification = "ENFORCE".equalsIgnoreCase(mode)
+                && !"OFFLINE".equalsIgnoreCase(classification);
+            if (needsOfflineClassification) {
                 LookupResult result = nameLookup.apply(name, remoteIp(player));
                 if (result == null || !result.isNotPremium()) {
                     String denial = result != null && result.isPremium()
@@ -114,9 +116,11 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
                     onMain.accept(() -> message(sender, denial));
                     return;
                 }
-                storage.setClassification(name, "OFFLINE").get();
             }
-            if (!storage.registerPlayer(name, password).get()) {
+            boolean registered = needsOfflineClassification
+                ? storage.registerOffline(name, password).get()
+                : storage.registerPlayer(name, password).get();
+            if (!registered) {
                 onMain.accept(() -> message(sender, "<red>That account is already registered. Use /login."));
                 return;
             }

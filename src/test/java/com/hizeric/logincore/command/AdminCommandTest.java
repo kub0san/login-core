@@ -106,7 +106,7 @@ class AdminCommandTest {
     }
 
     @Test
-    void reportErrorEscapesExceptionText() throws Exception {
+    void reportErrorDoesNotLeakExceptionText() throws Exception {
         List<String> messages = new ArrayList<>();
         AdminCommand command = new AdminCommand(TestPlugin.create(), null, null, null, null);
         Method reportError = AdminCommand.class.getDeclaredMethod(
@@ -116,7 +116,9 @@ class AdminCommandTest {
         reportError.invoke(command, permittedSender(messages),
             new CompletionException(new IllegalStateException("<red>INJECTED</red>")));
 
-        assertTrue(messages.stream().anyMatch(message -> message.contains("\\<red>INJECTED\\</red>")),
+        assertTrue(messages.stream().anyMatch(message -> message.contains("Operation failed. Check server logs for details.")),
+            messages.toString());
+        assertTrue(messages.stream().noneMatch(message -> message.contains("INJECTED")),
             messages.toString());
     }
 

@@ -57,7 +57,14 @@ public final class CipherInstaller {
             byte[] encrypted = new byte[message.readableBytes()];
             message.readBytes(encrypted);
             byte[] decrypted = cipher.update(encrypted);
-            if (decrypted != null && decrypted.length > 0) {
+            if (decrypted == null) {
+                throw new IllegalStateException("Cipher update returned no output");
+            }
+            if (decrypted.length != encrypted.length) {
+                throw new IllegalStateException("Unexpected cipher output length: " + decrypted.length
+                    + " for input " + encrypted.length);
+            }
+            if (decrypted.length > 0) {
                 output.add(context.alloc().buffer(decrypted.length).writeBytes(decrypted));
             }
         }
@@ -76,7 +83,14 @@ public final class CipherInstaller {
             byte[] plaintext = new byte[message.readableBytes()];
             message.readBytes(plaintext);
             byte[] encrypted = cipher.update(plaintext);
-            if (encrypted != null && encrypted.length > 0) {
+            if (encrypted == null) {
+                throw new IllegalStateException("Cipher update returned no output");
+            }
+            if (encrypted.length != plaintext.length) {
+                throw new IllegalStateException("Unexpected cipher output length: " + encrypted.length
+                    + " for input " + plaintext.length);
+            }
+            if (encrypted.length > 0) {
                 output.add(context.alloc().buffer(encrypted.length).writeBytes(encrypted));
             }
         }

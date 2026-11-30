@@ -195,8 +195,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
         Throwable cause = error instanceof CompletionException && error.getCause() != null
             ? error.getCause() : error;
         plugin.getLogger().warning("Admin command failed: " + cause.getMessage());
-        sender.sendMessage(ChatColor.RED + "Operation failed: "
-            + InputSanitizer.escapeMiniMessage(cause.getMessage()));
+        sender.sendMessage(ChatColor.RED + "Operation failed. Check server logs for details.");
     }
 
     private void usage(CommandSender sender) {

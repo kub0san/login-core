@@ -362,7 +362,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             attempt.registeredBeforeLogin,
             attempt.linkedUuid,
             LoginDecisionEngine.ExistingAccountPolicy.valueOf(
-                getConfigBoolean("existing-account-policy", "REQUIRE_PASSWORD_ONCE").toUpperCase(Locale.ROOT)),
+                getConfigString("existing-account-policy", "REQUIRE_PASSWORD_ONCE").toUpperCase(Locale.ROOT)),
             attempt.storedClassification
         );
         // Premium rename migration is owned by AuthMeLoginListener.commitIdentity; a genuine
@@ -621,10 +621,10 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
     }
 
     private boolean isShadowMode() {
-        return getConfigBoolean("mode", "ENFORCE").equalsIgnoreCase("SHADOW");
+        return getConfigString("mode", "ENFORCE").equalsIgnoreCase("SHADOW");
     }
 
-    private String getConfigBoolean(String key, String fallback) {
+    private String getConfigString(String key, String fallback) {
         return plugin.getConfig().getString(key, fallback);
     }
 

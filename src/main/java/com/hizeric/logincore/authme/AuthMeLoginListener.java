@@ -452,6 +452,10 @@ public final class AuthMeLoginListener implements Listener {
         return miniMessage.deserialize(text);
     }
 
+    // shortcut: premium auto-registration mints a 32-byte random password no user knows; if
+    // premium verification later fails the account is unrecoverable via password and must be
+    // reset by an administrator or re-verified through the premium handshake. Upgrade to a
+    // documented recovery flow (admin reset / premium re-verify) when product scope allows.
     private String randomPassword() {
         byte[] bytes = new byte[32];
         secureRandom.nextBytes(bytes);

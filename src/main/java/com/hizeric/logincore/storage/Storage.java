@@ -438,49 +438,77 @@ public final class Storage implements AutoCloseable {
         if (name == null || name.isBlank() || password == null || password.isBlank()) {
             return CompletableFuture.completedFuture(false);
         }
-        String hash = com.hizeric.logincore.authme.BCrypt.gensalt(12);
-        String hashed = com.hizeric.logincore.authme.BCrypt.hashpw(password, hash);
+        String hashed = hashPassword(password);
         String normalized = normalize(name);
         return submit(() -> inTransaction(() -> {
-            // Insert directly: the UNIQUE constraint is the only atomic existence check.
-            try (PreparedStatement insert = connection.prepareStatement("""
-                INSERT INTO authme (username, password, regdate, regip, realname, playerUUID, account_token, isLogged, hasSession)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)
-                """)) {
-                insert.setString(1, normalized);
-                insert.setString(2, hashed);
-                insert.setLong(3, Instant.now().toEpochMilli());
-                insert.setString(4, "127.0.0.1");
-                insert.setString(5, name);
-                insert.setString(6, offlineUuid(name));
-                insert.setString(7, UUID.randomUUID().toString());
-                insert.executeUpdate();
-            } catch (SQLException ex) {
-                if (isUniqueViolation(ex)) {
-                    connection.rollback();
-                    return false;
-                }
-                throw ex;
-            }
-            // Imported legacy rows may hold a case-variant name under binary UNIQUE collation
-            // while every read uses NOCASE. Holding this transaction's write lock from the
-            // insert through the count keeps a concurrent duplicate from slipping in between.
-            int matches;
-            try (PreparedStatement count = connection.prepareStatement(
-                    "SELECT COUNT(*) FROM authme WHERE username = ? COLLATE NOCASE")) {
-                count.setString(1, normalized);
-                try (ResultSet result = count.executeQuery()) {
-                    matches = result.next() ? result.getInt(1) : 0;
-                }
-            }
-            if (matches > 1) {
-                // Rollback removes only our just-inserted row; the pre-existing one survives.
+            if (!insertAuthmeRow(normalized, name, hashed)) {
                 connection.rollback();
                 return false;
             }
             connection.commit();
             return true;
         }));
+    }
+
+    /**
+     * Atomically classifies the name as OFFLINE and registers it. Returns false when the name is
+     * already registered or its classification conflicts with OFFLINE.
+     */
+    public CompletableFuture<Boolean> registerOffline(String name, String password) {
+        if (name == null || name.isBlank() || password == null || password.isBlank()) {
+            return CompletableFuture.completedFuture(false);
+        }
+        String hashed = hashPassword(password);
+        String normalized = classificationKey(name);
+        return submit(() -> inTransaction(() -> {
+            int inserted = insertClassification(normalized, "OFFLINE");
+            if (inserted == 0 && !"OFFLINE".equals(storedClassification(normalized))) {
+                connection.rollback();
+                return false;
+            }
+            if (!insertAuthmeRow(normalized, name, hashed)) {
+                connection.rollback();
+                return false;
+            }
+            connection.commit();
+            return true;
+        }));
+    }
+
+    private static String hashPassword(String password) {
+        String salt = com.hizeric.logincore.authme.BCrypt.gensalt(12);
+        return com.hizeric.logincore.authme.BCrypt.hashpw(password, salt);
+    }
+
+    /** Inserts an authme row; returns false on a unique/NOCASE collision (caller rolls back). */
+    private boolean insertAuthmeRow(String normalized, String name, String hashedPassword) throws SQLException {
+        try (PreparedStatement insert = connection.prepareStatement("""
+            INSERT INTO authme (username, password, regdate, regip, realname, playerUUID, account_token, isLogged, hasSession)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)
+            """)) {
+            insert.setString(1, normalized);
+            insert.setString(2, hashedPassword);
+            insert.setLong(3, Instant.now().toEpochMilli());
+            insert.setString(4, "127.0.0.1");
+            insert.setString(5, name);
+            insert.setString(6, offlineUuid(name));
+            insert.setString(7, UUID.randomUUID().toString());
+            insert.executeUpdate();
+        } catch (SQLException ex) {
+            if (isUniqueViolation(ex)) {
+                return false;
+            }
+            throw ex;
+        }
+        int matches;
+        try (PreparedStatement count = connection.prepareStatement(
+                "SELECT COUNT(*) FROM authme WHERE username = ? COLLATE NOCASE")) {
+            count.setString(1, normalized);
+            try (ResultSet result = count.executeQuery()) {
+                matches = result.next() ? result.getInt(1) : 0;
+            }
+        }
+        return matches <= 1;
     }
 
     private static boolean isUniqueViolation(SQLException ex) {
