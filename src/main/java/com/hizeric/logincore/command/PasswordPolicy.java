@@ -12,7 +12,7 @@ final class PasswordPolicy {
     }
 
     static boolean valid(String password) {
-        if (password == null) {
+        if (password == null || password.isBlank()) {
             return false;
         }
         int length = password.getBytes(StandardCharsets.UTF_8).length;

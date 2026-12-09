@@ -22,12 +22,15 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
+import java.util.logging.Level;
 
 public final class ChangepasswordCommand implements CommandExecutor, TabCompleter {
 
     private static final int MAX_FAILURES = 5;
     private static final Duration WINDOW = Duration.ofSeconds(60);
+    private static final int FAILURES_SWEEP_THRESHOLD = 128;
 
+    private final JavaPlugin plugin;
     private final RateBudget rateBudget;
     private final Executor workers;
     private final Storage storage;
@@ -45,6 +48,7 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
 
     public ChangepasswordCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
                                  RateBudget rateBudget, Consumer<Runnable> onMain) {
+        this.plugin = plugin;
         this.workers = workers;
         this.storage = storage;
         this.authState = authState;
@@ -70,8 +74,12 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
             message(sender, "<red>Password must be between 6 and 72 bytes.");
             return true;
         }
+        if (args[0].equals(args[1])) {
+            message(sender, "<red>New password must be different from your current password.");
+            return true;
+        }
         String ip = remoteIp(player);
-        if (!rateBudget.tryConsumeForIp(ip) || !rateBudget.tryConsumeGlobal()) {
+        if (!rateBudget.tryConsumeGlobal() || !rateBudget.tryConsumeForIp(ip)) {
             message(sender, LoginCommand.THROTTLED);
             return true;
         }
@@ -112,17 +120,30 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
                 onMain.accept(() -> message(sender, "<red>Current password is incorrect."));
             }
         } catch (Exception ex) {
-            onMain.accept(() -> message(sender, "<red>Password change failed: "
-                + InputSanitizer.escapeMiniMessage(ex.getMessage())));
+            if (plugin != null) {
+                plugin.getLogger().log(Level.WARNING, "Password change failed for " + name, ex);
+            }
+            onMain.accept(() -> message(sender, "<red>Password change failed. Please try again."));
         }
     }
 
     /** Wrong old passwords count per name and per IP; either budget reaching five locks the caller out. */
     private boolean tooManyFailures(String name, String ip) {
         Instant now = Instant.now();
+        evictExpiredFailures(now);
         int nameCount = failures.compute(name, (key, previous) -> extend(previous, now)).count();
         int ipCount = ipFailures.compute(ip, (key, previous) -> extend(previous, now)).count();
         return nameCount >= MAX_FAILURES || ipCount >= MAX_FAILURES;
+    }
+
+    /** Bound both failure maps without a scheduler: sweep expired windows once they grow large. */
+    private void evictExpiredFailures(Instant now) {
+        if (failures.size() > FAILURES_SWEEP_THRESHOLD) {
+            failures.entrySet().removeIf(entry -> !entry.getValue().firstAt().plus(WINDOW).isAfter(now));
+        }
+        if (ipFailures.size() > FAILURES_SWEEP_THRESHOLD) {
+            ipFailures.entrySet().removeIf(entry -> !entry.getValue().firstAt().plus(WINDOW).isAfter(now));
+        }
     }
 
     private static Failures extend(Failures previous, Instant now) {

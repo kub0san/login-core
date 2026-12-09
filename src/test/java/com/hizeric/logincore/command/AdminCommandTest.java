@@ -123,6 +123,36 @@ class AdminCommandTest {
     }
 
     @Test
+    void bareLogincoreShowsSummary() {
+        AdminCommand command = new AdminCommand(TestPlugin.create(), null, null, null, null);
+        List<String> messages = new ArrayList<>();
+
+        assertTrue(command.onCommand(permittedSender(messages), null, "logincore", new String[0]));
+
+        assertTrue(messages.stream().anyMatch(message -> message.contains("login-core mode:")),
+            messages.toString());
+        assertTrue(messages.stream().noneMatch(message -> message.contains("/logincore status")),
+            "bare /logincore must show the summary, not usage: " + messages);
+    }
+
+    @Test
+    void reportErrorWithNullPluginDoesNotThrowAndStillMessagesSender() throws Exception {
+        List<String> messages = new ArrayList<>();
+        AdminCommand command = new AdminCommand(null, null, null, null, null);
+        Method reportError = AdminCommand.class.getDeclaredMethod(
+            "reportError", CommandSender.class, Throwable.class);
+        reportError.setAccessible(true);
+
+        reportError.invoke(command, permittedSender(messages),
+            new CompletionException(new IllegalStateException("<red>INJECTED</red>")));
+
+        assertTrue(messages.stream().anyMatch(message -> message.contains("Operation failed. Check server logs for details.")),
+            messages.toString());
+        assertTrue(messages.stream().noneMatch(message -> message.contains("INJECTED")),
+            messages.toString());
+    }
+
+    @Test
     void statusReportsUnclassifiedWhenNoRowExists() throws Exception {
         Path database = temporaryDirectory.resolve("unclassified.db");
         try (Storage storage = new Storage(database)) {

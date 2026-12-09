@@ -50,7 +50,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
             return true;
         }
         if (args.length == 0 || "status".equalsIgnoreCase(args[0])) {
-            if (args.length == 1) {
+            if (args.length <= 1) {
                 showSummary(sender);
             } else if (args.length == 2) {
                 if (!InputSanitizer.validName(args[1])) {
@@ -194,7 +194,9 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
     private void reportError(CommandSender sender, Throwable error) {
         Throwable cause = error instanceof CompletionException && error.getCause() != null
             ? error.getCause() : error;
-        plugin.getLogger().warning("Admin command failed: " + cause.getMessage());
+        if (plugin != null) {
+            plugin.getLogger().warning("Admin command failed: " + cause.getMessage());
+        }
         sender.sendMessage(ChatColor.RED + "Operation failed. Check server logs for details.");
     }
 

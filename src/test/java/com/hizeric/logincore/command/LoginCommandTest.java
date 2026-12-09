@@ -11,12 +11,15 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.time.Duration;
+import java.time.Instant;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -64,11 +67,17 @@ class LoginCommandTest {
     @Test
     void rejectedPasswordHookSkipsGrantAndSuccessMessage() throws Exception {
         Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
+        AtomicReference<Integer> flagDuringHook = new AtomicReference<>();
         LoginCommand hooked = new LoginCommand(TestPlugin.create(), Runnable::run, storage, state,
-            candidate -> false, PasswordCommandTestSupport.permissiveBudget());
+            candidate -> {
+                flagDuringHook.set(captureLoggedFlag(candidate.getName()));
+                return false;
+            }, PasswordCommandTestSupport.permissiveBudget());
 
         assertTrue(hooked.onCommand(player.player(), null, "login", new String[]{"secret12"}));
 
+        assertEquals(0, flagDuringHook.get(),
+            "setLoggedIn must not run before the hook grants access (no transient flag)");
         assertFalse(state.isAuthenticated(TestUuids.of("offlineguy")));
         assertTrue(player.transcript().isEmpty(), player.transcript());
         assertEquals(0, loggedFlag("OfflineGuy"),
@@ -76,20 +85,53 @@ class LoginCommandTest {
     }
 
     @Test
-    void throwingPasswordHookRollsBackFlagAndEscapesFailureText() throws Exception {
+    void loggedInFlagIsPersistedOnlyAfterSuccessfulHook() throws Exception {
         Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
+        AtomicReference<Integer> flagDuringHook = new AtomicReference<>();
         LoginCommand hooked = new LoginCommand(TestPlugin.create(), Runnable::run, storage, state,
             candidate -> {
+                flagDuringHook.set(captureLoggedFlag(candidate.getName()));
+                return true;
+            }, PasswordCommandTestSupport.permissiveBudget());
+
+        assertTrue(hooked.onCommand(player.player(), null, "login", new String[]{"secret12"}));
+
+        assertEquals(0, flagDuringHook.get(),
+            "the logged-in flag must still be unset while the hook runs");
+        assertEquals(1, loggedFlag("OfflineGuy"),
+            "a successful hook persists the logged-in flag");
+        assertTrue(state.isAuthenticated(TestUuids.of("offlineguy")));
+        assertTrue(player.said("You are now logged in"), player.transcript());
+    }
+
+    @Test
+    void throwingPasswordHookLeavesNoLoggedInFlagAndSendsGenericError() throws Exception {
+        Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
+        AtomicReference<Integer> flagDuringHook = new AtomicReference<>();
+        LoginCommand hooked = new LoginCommand(TestPlugin.create(), Runnable::run, storage, state,
+            candidate -> {
+                flagDuringHook.set(captureLoggedFlag(candidate.getName()));
                 throw new IllegalStateException("<red>INJECTED</red>");
             }, PasswordCommandTestSupport.permissiveBudget());
 
         assertTrue(hooked.onCommand(player.player(), null, "login", new String[]{"secret12"}));
 
+        assertEquals(0, flagDuringHook.get(),
+            "a throwing hook must not have set the logged-in flag first (no transient call to roll back)");
         assertFalse(state.isAuthenticated(TestUuids.of("offlineguy")));
         assertEquals(0, loggedFlag("OfflineGuy"),
             "a throwing password hook must not leave the authme row flagged as logged in");
-        assertTrue(player.said("<red>INJECTED</red>"), player.transcript());
+        assertTrue(player.said("Login failed. Please try again."), player.transcript());
+        assertFalse(player.said("INJECTED"), player.transcript());
         assertFalse(player.said("You are now logged in"), player.transcript());
+    }
+
+    private Integer captureLoggedFlag(String name) {
+        try {
+            return loggedFlag(name);
+        } catch (Exception ex) {
+            throw new IllegalStateException(ex);
+        }
     }
 
     @Test
@@ -261,5 +303,83 @@ class LoginCommandTest {
         assertTrue(second.said("Too many attempts"), second.transcript());
         assertFalse(state.isAuthenticated(TestUuids.of("otherguy")));
         assertFalse(second.said("logged in"), second.transcript());
+    }
+
+    @Test
+    void alreadyAuthenticatedPlayerShortCircuitsBeforeRateBudget() throws Exception {
+        storage.registerPlayer("OtherGuy", "secret12").get();
+        RateBudget budget = new RateBudget(1, Duration.ofMinutes(10), 100, Duration.ofMinutes(1));
+        LoginCommand limited = new LoginCommand(TestPlugin.create(), Runnable::run, storage, state,
+            candidate -> true, budget);
+        state.authenticate(TestUuids.of("offlineguy"));
+        Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
+
+        assertTrue(limited.onCommand(player.player(), null, "login", new String[]{"secret12"}));
+
+        assertTrue(player.said("already logged in"), player.transcript());
+        assertFalse(player.said("You are now logged in"), player.transcript());
+
+        // The single global token must be untouched: another player can still spend it.
+        Recorder other = PasswordCommandTestSupport.player("OtherGuy");
+        assertTrue(limited.onCommand(other.player(), null, "login", new String[]{"secret12"}));
+        assertTrue(state.isAuthenticated(TestUuids.of("otherguy")), other.transcript());
+        assertTrue(other.said("You are now logged in"), other.transcript());
+    }
+
+    @Test
+    void globalRejectionLeavesIpBudgetUnspent() throws Exception {
+        storage.registerPlayer("OtherGuy", "secret12").get();
+        // Short global window, long IP window: after the global window lapses, a retry from
+        // the rejected IP passes only if the global rejection did not spend its IP token.
+        RateBudget budget = new RateBudget(1, Duration.ofSeconds(2), 1, Duration.ofMinutes(10));
+        LoginCommand limited = new LoginCommand(TestPlugin.create(), Runnable::run, storage, state,
+            candidate -> true, budget);
+        Recorder first = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
+        Recorder second = PasswordCommandTestSupport.player("OtherGuy", "203.0.113.2");
+
+        assertTrue(limited.onCommand(first.player(), null, "login", new String[]{"wrongpass"}));
+        assertTrue(first.said("attempts remaining"), first.transcript());
+        assertTrue(limited.onCommand(second.player(), null, "login", new String[]{"secret12"}));
+        assertTrue(second.said("Too many attempts"), second.transcript());
+        assertFalse(state.isAuthenticated(TestUuids.of("otherguy")));
+
+        Thread.sleep(2100);
+
+        assertTrue(limited.onCommand(second.player(), null, "login", new String[]{"secret12"}));
+        assertTrue(state.isAuthenticated(TestUuids.of("otherguy")), second.transcript());
+        assertTrue(second.said("You are now logged in"), second.transcript());
+    }
+
+    @Test
+    void expiredFailuresAreSweptOnceMapGrowsPastThreshold() throws Exception {
+        ConcurrentMap<String, Object> failures = failuresOf(command);
+        Instant expired = Instant.now().minus(Duration.ofSeconds(120));
+        for (int index = 0; index <= 128; index++) {
+            failures.put("expired" + index, failureEntry(expired));
+        }
+        failures.put("freshguy", failureEntry(Instant.now()));
+        Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
+
+        assertTrue(command.onCommand(player.player(), null, "login", new String[]{"wrongpass"}));
+
+        assertFalse(failures.containsKey("expired0"));
+        assertFalse(failures.containsKey("expired128"));
+        assertTrue(failures.containsKey("freshguy"), "unexpired entries survive the sweep");
+        assertTrue(failures.containsKey("offlineguy"), "the triggering failure is recorded");
+        assertEquals(2, failures.size(), failures.keySet().toString());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ConcurrentMap<String, Object> failuresOf(LoginCommand target) throws Exception {
+        Field field = LoginCommand.class.getDeclaredField("failures");
+        field.setAccessible(true);
+        return (ConcurrentMap<String, Object>) field.get(target);
+    }
+
+    private static Object failureEntry(Instant firstAt) throws Exception {
+        Class<?> type = Class.forName(LoginCommand.class.getName() + "$Failures");
+        var constructor = type.getDeclaredConstructor(int.class, Instant.class);
+        constructor.setAccessible(true);
+        return constructor.newInstance(1, firstAt);
     }
 }

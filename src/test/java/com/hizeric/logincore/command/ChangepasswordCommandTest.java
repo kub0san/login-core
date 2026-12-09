@@ -11,8 +11,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.concurrent.ConcurrentMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -216,5 +219,100 @@ class ChangepasswordCommandTest {
 
         assertTrue(second.said("Too many attempts"), second.transcript());
         assertFalse(second.said("incorrect"), second.transcript());
+    }
+
+    @Test
+    void sameOldAndNewPasswordIsRejectedWithoutChangingThePassword() throws Exception {
+        state.authenticate(TestUuids.of("OfflineGuy"));
+        Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
+
+        assertTrue(command.onCommand(player.player(), null, "changepassword",
+            new String[]{"secret12", "secret12"}));
+
+        assertTrue(player.said("must be different"), player.transcript());
+        assertFalse(player.said("password changed"), player.transcript());
+        assertTrue(storage.verifyPassword("OfflineGuy", "secret12").get());
+
+        // Rejected before storage: an equal-but-wrong pair must not report an incorrect current password.
+        Recorder second = PasswordCommandTestSupport.player("OfflineGuy");
+        assertTrue(command.onCommand(second.player(), null, "changepassword",
+            new String[]{"wrongold", "wrongold"}));
+        assertTrue(second.said("must be different"), second.transcript());
+        assertFalse(second.said("incorrect"), second.transcript());
+        assertTrue(storage.verifyPassword("OfflineGuy", "secret12").get());
+    }
+
+    @Test
+    void globalRejectionLeavesIpBudgetUnspent() throws Exception {
+        storage.registerPlayer("OtherGuy", "secret12").get();
+        // Short global window, long IP window: after the global window lapses, a retry from
+        // the rejected IP passes only if the global rejection did not spend its IP token.
+        RateBudget budget = new RateBudget(1, Duration.ofSeconds(2), 1, Duration.ofMinutes(10));
+        ChangepasswordCommand limited =
+            new ChangepasswordCommand(TestPlugin.create(), Runnable::run, storage, state, budget);
+        state.authenticate(TestUuids.of("OfflineGuy"));
+        state.authenticate(TestUuids.of("OtherGuy"));
+        Recorder first = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
+        Recorder second = PasswordCommandTestSupport.player("OtherGuy", "203.0.113.2");
+
+        assertTrue(limited.onCommand(first.player(), null, "changepassword",
+            new String[]{"wrongold", "newsecret"}));
+        assertTrue(first.said("incorrect"), first.transcript());
+        assertTrue(limited.onCommand(second.player(), null, "changepassword",
+            new String[]{"secret12", "newsecret"}));
+        assertTrue(second.said("Too many attempts"), second.transcript());
+        assertTrue(storage.verifyPassword("OtherGuy", "secret12").get());
+        assertFalse(storage.verifyPassword("OtherGuy", "newsecret").get());
+
+        Thread.sleep(2100);
+
+        assertTrue(limited.onCommand(second.player(), null, "changepassword",
+            new String[]{"secret12", "newsecret"}));
+        assertTrue(second.said("password changed"), second.transcript());
+        assertTrue(storage.verifyPassword("OtherGuy", "newsecret").get());
+    }
+
+    @Test
+    void expiredFailuresAndIpFailuresAreSweptOnceMapsGrowPastThreshold() throws Exception {
+        state.authenticate(TestUuids.of("OfflineGuy"));
+        ConcurrentMap<String, Object> failures = failuresOf(command, "failures");
+        ConcurrentMap<String, Object> ipFailures = failuresOf(command, "ipFailures");
+        Instant expired = Instant.now().minus(Duration.ofSeconds(120));
+        for (int index = 0; index <= 128; index++) {
+            failures.put("expired" + index, failureEntry(expired));
+            ipFailures.put("198.51.100." + index, failureEntry(expired));
+        }
+        failures.put("freshguy", failureEntry(Instant.now()));
+        ipFailures.put("203.0.113.99", failureEntry(Instant.now()));
+        Recorder player = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
+
+        assertTrue(command.onCommand(player.player(), null, "changepassword",
+            new String[]{"wrongold", "newsecret"}));
+
+        assertFalse(failures.containsKey("expired0"));
+        assertFalse(failures.containsKey("expired128"));
+        assertFalse(ipFailures.containsKey("198.51.100.0"));
+        assertFalse(ipFailures.containsKey("198.51.100.128"));
+        assertTrue(failures.containsKey("freshguy"), "unexpired entries survive the sweep");
+        assertTrue(ipFailures.containsKey("203.0.113.99"), "unexpired entries survive the sweep");
+        assertTrue(failures.containsKey("offlineguy"), "the triggering failure is recorded");
+        assertTrue(ipFailures.containsKey("203.0.113.1"), "the triggering failure is recorded");
+        assertEquals(2, failures.size(), failures.keySet().toString());
+        assertEquals(2, ipFailures.size(), ipFailures.keySet().toString());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ConcurrentMap<String, Object> failuresOf(ChangepasswordCommand target, String fieldName)
+            throws Exception {
+        Field field = ChangepasswordCommand.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        return (ConcurrentMap<String, Object>) field.get(target);
+    }
+
+    private static Object failureEntry(Instant firstAt) throws Exception {
+        Class<?> type = Class.forName(ChangepasswordCommand.class.getName() + "$Failures");
+        var constructor = type.getDeclaredConstructor(int.class, Instant.class);
+        constructor.setAccessible(true);
+        return constructor.newInstance(1, firstAt);
     }
 }

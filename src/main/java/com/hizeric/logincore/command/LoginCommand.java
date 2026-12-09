@@ -23,13 +23,16 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.logging.Level;
 
 public final class LoginCommand implements CommandExecutor, TabCompleter {
 
     private static final int MAX_FAILURES = 5;
     private static final Duration WINDOW = Duration.ofSeconds(60);
+    private static final int FAILURES_SWEEP_THRESHOLD = 128;
     static final String THROTTLED = "<red>Too many attempts. Please wait a moment.";
     static final String SERVER_BUSY = "<red>Server is busy. Please try again.";
+    static final String LOGIN_FAILED = "<red>Login failed. Please try again.";
 
     private final RateBudget rateBudget;
     private final JavaPlugin plugin;
@@ -65,6 +68,10 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
             message(sender, "<red>Players only.");
             return true;
         }
+        if (authState.isAuthenticated(player.getUniqueId())) {
+            message(sender, "<green>You are already logged in.");
+            return true;
+        }
         if (args.length != 1) {
             message(sender, "<yellow>Usage: /login <password>");
             return true;
@@ -74,7 +81,7 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
             return true;
         }
         // Consume before scheduling work so a rotated username cannot bypass the IP budget.
-        if (!rateBudget.tryConsumeForIp(remoteIp(player)) || !rateBudget.tryConsumeGlobal()) {
+        if (!rateBudget.tryConsumeGlobal() || !rateBudget.tryConsumeForIp(remoteIp(player))) {
             message(sender, THROTTLED);
             return true;
         }
@@ -99,27 +106,24 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
                 return;
             }
             if (storage.verifyPassword(name, password).get()) {
-                storage.setLoggedIn(name).get();
                 // The hook may commit an identity and hash a password; run it off main, then use
-                // its result in the main callback.
+                // its result in the main callback. Persist the logged-in flag only after it grants,
+                // so a rejected or throwing hook never leaves the row flagged.
                 boolean granted;
                 try {
                     granted = onPasswordLogin.test(player);
                 } catch (Throwable ex) {
-                    // A throwing hook must undo the DB flag just like a rejected one.
-                    rollbackLoginFlag(name);
                     if (ex instanceof InterruptedException) {
                         Thread.currentThread().interrupt();
                     }
-                    plugin.getLogger().warning("Password login hook failed for " + name + ": " + ex);
-                    onMain.accept(() -> message(sender, "<red>Login failed: "
-                        + InputSanitizer.escapeMiniMessage(ex.getMessage())));
+                    plugin.getLogger().log(Level.WARNING, "Password login hook failed for " + name, ex);
+                    onMain.accept(() -> message(sender, LOGIN_FAILED));
                     return;
                 }
                 if (!granted) {
-                    rollbackLoginFlag(name);
                     return;
                 }
+                storage.setLoggedIn(name).get();
                 onMain.accept(() -> {
                     failures.remove(name);
                     authState.authenticate(player.getUniqueId());
@@ -127,6 +131,7 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
                 });
                 return;
             }
+            evictExpiredFailures();
             Failures updated = failures.compute(name, (key, previous) -> {
                 Instant now = Instant.now();
                 if (previous == null || !previous.firstAt().plus(WINDOW).isAfter(now)) {
@@ -142,24 +147,16 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
                 onMain.accept(() -> message(sender, "<red>Incorrect password. " + remaining + " attempts remaining."));
             }
         } catch (Exception ex) {
-            onMain.accept(() -> message(sender, "<red>Login failed: "
-                + InputSanitizer.escapeMiniMessage(ex.getMessage())));
+            plugin.getLogger().log(Level.WARNING, "Login failed for " + name, ex);
+            onMain.accept(() -> message(sender, LOGIN_FAILED));
         }
     }
 
-    /** Undo the DB flag set before the in-memory grant; failure must not leave the row logged in. */
-    private void rollbackLoginFlag(String name) {
-        try {
-            workers.execute(() -> {
-                try {
-                    storage.setLoggedOut(name).join();
-                } catch (RuntimeException ex) {
-                    plugin.getLogger().warning("Could not roll back login flag for "
-                        + name + ": " + ex.getMessage());
-                }
-            });
-        } catch (RejectedExecutionException ex) {
-            plugin.getLogger().fine("Could not roll back login flag for " + name + ": pool is shut down");
+    /** Bound the failure map without a scheduler: sweep expired windows once it grows large. */
+    private void evictExpiredFailures() {
+        if (failures.size() > FAILURES_SWEEP_THRESHOLD) {
+            Instant now = Instant.now();
+            failures.entrySet().removeIf(entry -> !entry.getValue().firstAt().plus(WINDOW).isAfter(now));
         }
     }
 
