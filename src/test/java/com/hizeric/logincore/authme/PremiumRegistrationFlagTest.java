@@ -140,10 +140,10 @@ class PremiumRegistrationFlagTest {
         Class.forName("org.sqlite.JDBC");
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database.toAbsolutePath());
              PreparedStatement statement = connection.prepareStatement(
-                 "SELECT isLogged FROM authme WHERE username = ? COLLATE NOCASE")) {
+                 "SELECT isLogged FROM accounts WHERE username = ? COLLATE NOCASE")) {
             statement.setString(1, NAME);
             try (ResultSet result = statement.executeQuery()) {
-                assertTrue(result.next(), "the premium registration must create an authme row");
+                assertTrue(result.next(), "the premium registration must create an account row");
                 return result.getInt("isLogged");
             }
         }

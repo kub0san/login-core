@@ -48,14 +48,14 @@ class AuthMeCompatTest {
     }
 
     @Test
-    void authmeTableIsCreatedIdempotently() throws Exception {
+    void accountsTableIsCreatedIdempotently() throws Exception {
         Path database = temporaryDirectory.resolve("compat.db");
         try (Storage first = new Storage(database);
              Storage second = new Storage(database);
              Connection connection = open(database);
              Statement statement = connection.createStatement();
              ResultSet result = statement.executeQuery(
-                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'authme'")) {
+                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'accounts'")) {
             assertTrue(result.next());
             assertEquals(1, result.getInt(1));
             assertTrue(first.authmePassword("UnknownPlayer").get().isEmpty());
@@ -64,11 +64,11 @@ class AuthMeCompatTest {
     }
 
     @Test
-    void existingAuthMeRowIsReadable() throws Exception {
+    void existingAccountRowIsReadable() throws Exception {
         Path database = temporaryDirectory.resolve("existing-row.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {
             try (PreparedStatement insert = connection.prepareStatement("""
-                INSERT INTO authme (username, password, regdate, isLogged, lastlogin)
+                INSERT INTO accounts (username, password, regdate, isLogged, lastlogin)
                 VALUES (?, ?, 0, 0, 0)
                 """)) {
                 insert.setString(1, "Notch");
@@ -82,7 +82,7 @@ class AuthMeCompatTest {
             storage.setLoggedIn("nOtCh").get();
             try (Statement statement = connection.createStatement();
                  ResultSet result = statement.executeQuery(
-                     "SELECT isLogged, lastlogin FROM authme WHERE username = 'notch' COLLATE NOCASE")) {
+                     "SELECT isLogged, lastlogin FROM accounts WHERE username = 'notch' COLLATE NOCASE")) {
                 assertTrue(result.next());
                 assertEquals(1, result.getInt("isLogged"));
                 assertTrue(result.getLong("lastlogin") > 0);

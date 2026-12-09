@@ -66,8 +66,8 @@ class RestoreTokenTest {
         assertTrue(storage.findEvicted(raw, "owner", ADDRESS).get().isEmpty(), "the token is one-shot");
         assertEquals(Storage.RestoreResult.NOT_FOUND,
             storage.restoreEvicted(raw, "owner", "owner", ADDRESS).get(), "replay returns NOT_FOUND");
-        assertEquals(AccountCookie.hash(raw), scalar("SELECT account_token FROM authme WHERE username = 'owner'"));
-        assertEquals(0, count("SELECT COUNT(*) FROM authme WHERE account_token = '" + raw + "'"),
+        assertEquals(AccountCookie.hash(raw), scalar("SELECT account_token FROM accounts WHERE username = 'owner'"));
+        assertEquals(0, count("SELECT COUNT(*) FROM accounts WHERE account_token = '" + raw + "'"),
             "only the hash, never the raw token, is stored server-side");
     }
 
@@ -117,7 +117,7 @@ class RestoreTokenTest {
             storage.restoreEvicted(first, "owner", "owner", ADDRESS).get());
         assertFalse(second.isBlank());
         assertEquals(AccountCookie.hash(second),
-            scalar("SELECT account_token FROM authme WHERE username = 'owner'"));
+            scalar("SELECT account_token FROM accounts WHERE username = 'owner'"));
     }
 
     @Test
@@ -139,7 +139,7 @@ class RestoreTokenTest {
         try (PreparedStatement statement = connection.prepareStatement("""
             INSERT INTO evicted_accounts (token, old_username, password, regdate, realname, evicted_at, reason)
             SELECT ?, username, password, regdate, realname, ?, 'test'
-            FROM authme WHERE username = 'owner' COLLATE NOCASE
+            FROM accounts WHERE username = 'owner' COLLATE NOCASE
             """)) {
             statement.setString(1, hash);
             statement.setLong(2, System.currentTimeMillis());
@@ -165,15 +165,15 @@ class RestoreTokenTest {
     void legacyRawTokenIsRejected() throws Exception {
         try (Statement statement = connection.createStatement()) {
             statement.executeUpdate("""
-                INSERT INTO authme (username, password, regdate, realname, account_token)
+                INSERT INTO accounts (username, password, regdate, realname, account_token)
                 VALUES ('legacy', 'hash', 1, 'Legacy', 'legacy-token')
                 """);
             statement.executeUpdate("""
                 INSERT INTO evicted_accounts (token, old_username, password, regdate, realname, evicted_at, reason)
                 SELECT 'legacy-token', username, password, regdate, realname, 0, 'test'
-                FROM authme WHERE username = 'legacy'
+                FROM accounts WHERE username = 'legacy'
                 """);
-            statement.executeUpdate("DELETE FROM authme WHERE username = 'legacy'");
+            statement.executeUpdate("DELETE FROM accounts WHERE username = 'legacy'");
         }
 
         assertTrue(storage.findEvicted("legacy-token", "legacy", ADDRESS).get().isEmpty(),
@@ -193,7 +193,7 @@ class RestoreTokenTest {
         try (PreparedStatement statement = connection.prepareStatement("""
             INSERT INTO evicted_accounts (token, old_username, password, regdate, realname, evicted_at, reason)
             SELECT ?, username, password, regdate, realname, ?, 'test'
-            FROM authme WHERE username = ? COLLATE NOCASE
+            FROM accounts WHERE username = ? COLLATE NOCASE
             """)) {
             statement.setString(1, hash);
             statement.setLong(2, System.currentTimeMillis());
@@ -201,7 +201,7 @@ class RestoreTokenTest {
             statement.executeUpdate();
         }
         try (Statement statement = connection.createStatement()) {
-            statement.executeUpdate("DELETE FROM authme WHERE username = '"
+            statement.executeUpdate("DELETE FROM accounts WHERE username = '"
                 + name.toLowerCase(Locale.ROOT) + "'");
         }
         return raw;

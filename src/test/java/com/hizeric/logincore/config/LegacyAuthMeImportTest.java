@@ -64,13 +64,13 @@ class LegacyAuthMeImportTest {
         Files.createDirectories(folder);
         Files.writeString(folder.resolve("config.yml"), LEGACY_CONFIG, StandardCharsets.UTF_8);
         byte[] existing = "existing-db".getBytes(StandardCharsets.UTF_8);
-        Files.write(folder.resolve("authme.db"), existing);
+        Files.write(folder.resolve("logincore.db"), existing);
 
         LegacyAuthMeImport.ImportResult result = importIfNeeded(folder);
 
         assertTrue(result.imported());
         assertFalse(result.databaseCopied());
-        assertArrayEquals(existing, Files.readAllBytes(folder.resolve("authme.db")));
+        assertArrayEquals(existing, Files.readAllBytes(folder.resolve("logincore.db")));
         assertNotNull(result.backup());
         assertTrue(Files.exists(result.backup()));
         assertEquals(LEGACY_CONFIG, Files.readString(result.backup(), StandardCharsets.UTF_8));
@@ -85,7 +85,7 @@ class LegacyAuthMeImportTest {
         Path absent = temporaryDirectory.resolve("absent-target");
         Files.createDirectories(absent);
         byte[] payload = "legacy-data".getBytes(StandardCharsets.UTF_8);
-        Files.write(absent.resolve("authme.db"), "should-not-be-touched".getBytes(StandardCharsets.UTF_8));
+        Files.write(absent.resolve("logincore.db"), "should-not-be-touched".getBytes(StandardCharsets.UTF_8));
         Files.write(absent.resolve("custom.db"), payload);
         Files.write(absent.resolve("custom.db-wal"), "wal".getBytes(StandardCharsets.UTF_8));
         Files.write(absent.resolve("custom.db-shm"), "shm".getBytes(StandardCharsets.UTF_8));
@@ -96,9 +96,9 @@ class LegacyAuthMeImportTest {
         LegacyAuthMeImport.ImportResult first = importIfNeeded(absent);
 
         assertTrue(first.imported());
-        assertFalse(first.databaseCopied(), "authme.db already exists, so no handoff");
+        assertFalse(first.databaseCopied(), "logincore.db already exists, so no handoff");
         assertArrayEquals("should-not-be-touched".getBytes(StandardCharsets.UTF_8),
-            Files.readAllBytes(absent.resolve("authme.db")));
+            Files.readAllBytes(absent.resolve("logincore.db")));
 
         Path fresh = temporaryDirectory.resolve("fresh-target");
         Files.createDirectories(fresh);
@@ -111,9 +111,9 @@ class LegacyAuthMeImportTest {
 
         assertTrue(second.imported());
         assertTrue(second.databaseCopied());
-        assertArrayEquals(payload, Files.readAllBytes(fresh.resolve("authme.db")));
-        assertArrayEquals("wal".getBytes(StandardCharsets.UTF_8), Files.readAllBytes(fresh.resolve("authme.db-wal")));
-        assertArrayEquals("shm".getBytes(StandardCharsets.UTF_8), Files.readAllBytes(fresh.resolve("authme.db-shm")));
+        assertArrayEquals(payload, Files.readAllBytes(fresh.resolve("logincore.db")));
+        assertArrayEquals("wal".getBytes(StandardCharsets.UTF_8), Files.readAllBytes(fresh.resolve("logincore.db-wal")));
+        assertArrayEquals("shm".getBytes(StandardCharsets.UTF_8), Files.readAllBytes(fresh.resolve("logincore.db-shm")));
         assertTrue(Files.exists(fresh.resolve("custom.db")), "the legacy file is never deleted");
     }
 
@@ -130,7 +130,7 @@ class LegacyAuthMeImportTest {
         assertTrue(failure.getMessage().contains("Invalid legacy database name"));
         assertArrayEquals(traversalConfig.getBytes(StandardCharsets.UTF_8),
             Files.readAllBytes(folder.resolve("config.yml")), "config must stay untouched for retry");
-        assertFalse(Files.exists(folder.resolve("authme.db")));
+        assertFalse(Files.exists(folder.resolve("logincore.db")));
         assertFalse(Files.exists(folder.resolve("../../evil.db")), "nothing may be written outside the data folder");
         assertEquals(0, filesMatching(folder, ".legacy-"));
     }

@@ -81,7 +81,7 @@ class LoginCommandTest {
         assertFalse(state.isAuthenticated(TestUuids.of("offlineguy")));
         assertTrue(player.transcript().isEmpty(), player.transcript());
         assertEquals(0, loggedFlag("OfflineGuy"),
-            "a rejected password hook must not leave the authme row flagged as logged in");
+            "a rejected password hook must not leave the account row flagged as logged in");
     }
 
     @Test
@@ -120,7 +120,7 @@ class LoginCommandTest {
             "a throwing hook must not have set the logged-in flag first (no transient call to roll back)");
         assertFalse(state.isAuthenticated(TestUuids.of("offlineguy")));
         assertEquals(0, loggedFlag("OfflineGuy"),
-            "a throwing password hook must not leave the authme row flagged as logged in");
+            "a throwing password hook must not leave the account row flagged as logged in");
         assertTrue(player.said("Login failed. Please try again."), player.transcript());
         assertFalse(player.said("INJECTED"), player.transcript());
         assertFalse(player.said("You are now logged in"), player.transcript());
@@ -184,10 +184,10 @@ class LoginCommandTest {
         try (Connection connection = DriverManager.getConnection(
                 "jdbc:sqlite:" + temporaryDirectory.resolve("login.db").toAbsolutePath());
              PreparedStatement statement = connection.prepareStatement(
-                 "SELECT isLogged FROM authme WHERE username = ? COLLATE NOCASE")) {
+                 "SELECT isLogged FROM accounts WHERE username = ? COLLATE NOCASE")) {
             statement.setString(1, name);
             try (ResultSet result = statement.executeQuery()) {
-                assertTrue(result.next(), "authme row must exist for " + name);
+                assertTrue(result.next(), "account row must exist for " + name);
                 return result.getInt("isLogged");
             }
         }

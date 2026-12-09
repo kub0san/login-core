@@ -24,8 +24,11 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.http.HttpClient;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -87,8 +90,69 @@ public final class LoginCore extends JavaPlugin {
         };
     }
 
+    /**
+     * One-time, fail-safe move of the legacy {@code plugins/AuthMe} data folder into the current
+     * data folder, then rename of {@code authme.db} to {@code logincore.db}. Files whose target
+     * already exists are left in place (never overwritten or deleted), so a retry resumes safely.
+     */
+    static void migrateLegacyDataFolder(Path dataFolder, Logger logger) throws IOException {
+        Path current = dataFolder.toAbsolutePath().normalize();
+        Path parent = current.getParent();
+        if (parent == null) {
+            return;
+        }
+        Path legacy = parent.resolve("AuthMe");
+        if (Files.isDirectory(legacy) && !legacy.toAbsolutePath().normalize().equals(current)) {
+            Files.createDirectories(current);
+            List<Path> files;
+            try (var stream = Files.walk(legacy)) {
+                files = stream.filter(Files::isRegularFile).sorted().toList();
+            }
+            for (Path file : files) {
+                Path target = current.resolve(legacy.relativize(file));
+                if (Files.exists(target)) {
+                    continue;
+                }
+                Files.createDirectories(target.getParent());
+                Files.move(file, target);
+                if (logger != null) {
+                    logger.info("Migrated legacy AuthMe data file " + legacy.relativize(file)
+                        + " into the LoginCore data folder.");
+                }
+            }
+        }
+        renameLegacyDatabase(current, logger);
+    }
+
+    private static void renameLegacyDatabase(Path dataFolder, Logger logger) throws IOException {
+        Path legacyDb = dataFolder.resolve("authme.db");
+        Path currentDb = dataFolder.resolve("logincore.db");
+        if (!Files.exists(legacyDb) || Files.exists(currentDb)) {
+            return;
+        }
+        // Siblings first: the main file is the commit marker, so a failure stays retryable.
+        for (String suffix : List.of("-wal", "-shm")) {
+            Path source = dataFolder.resolve("authme.db" + suffix);
+            Path target = dataFolder.resolve("logincore.db" + suffix);
+            if (Files.exists(source) && !Files.exists(target)) {
+                Files.move(source, target);
+            }
+        }
+        Files.move(legacyDb, currentDb);
+        if (logger != null) {
+            logger.info("Renamed legacy database authme.db to logincore.db.");
+        }
+    }
+
     @Override
     public void onEnable() {
+        try {
+            migrateLegacyDataFolder(getDataFolder().toPath(), getLogger());
+        } catch (IOException | RuntimeException ex) {
+            getLogger().severe("login-core could not migrate legacy AuthMe data: " + ex.getMessage());
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
         saveDefaultConfig();
         try {
             prepareConfiguration();
@@ -117,7 +181,7 @@ public final class LoginCore extends JavaPlugin {
         }
 
         try {
-            storage = new Storage(getDataFolder().toPath().resolve("authme.db"),
+            storage = new Storage(getDataFolder().toPath().resolve("logincore.db"),
                 Duration.ofDays(7), storageWorkers());
             workers = newWorkerPool(getLogger());
 

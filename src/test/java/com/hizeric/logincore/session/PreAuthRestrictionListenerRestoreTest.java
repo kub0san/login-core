@@ -51,7 +51,7 @@ class PreAuthRestrictionListenerRestoreTest {
         storage.putLink("OldName", UUID, "OldName", "AUTO").get();
         storage.setClassification("OldName", "PREMIUM").get();
         try (PreparedStatement statement = connection.prepareStatement("""
-            INSERT INTO authme (username, password, regdate, realname, account_token)
+            INSERT INTO accounts (username, password, regdate, realname, account_token)
             VALUES ('squatter', 'squatter-hash', 77, 'Squatter', 'squatter-token')
             """)) {
             statement.executeUpdate();

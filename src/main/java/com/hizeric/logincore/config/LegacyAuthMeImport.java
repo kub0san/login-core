@@ -56,7 +56,7 @@ public final class LegacyAuthMeImport {
             throw new IOException("Invalid legacy database name: " + databaseName);
         }
 
-        Path authmeDb = dataFolder.resolve("authme.db");
+        Path logincoreDb = dataFolder.resolve("logincore.db");
         boolean databaseCopied = false;
         if ("SQLITE".equalsIgnoreCase(backend)) {
             Path legacyDb = dataFolder.resolve(databaseName + ".db");
@@ -65,24 +65,24 @@ public final class LegacyAuthMeImport {
                 logger.severe("Legacy database path escapes the data folder: " + databaseName);
                 throw new IOException("Invalid legacy database name: " + databaseName);
             }
-            if (!legacyDb.toAbsolutePath().normalize().equals(authmeDb.toAbsolutePath().normalize())
+            if (!legacyDb.toAbsolutePath().normalize().equals(logincoreDb.toAbsolutePath().normalize())
                 && Files.exists(legacyDb)) {
-                if (Files.exists(authmeDb)) {
-                    logger.info("authme.db already exists; legacy " + legacyDb.getFileName() + " was not copied.");
+                if (Files.exists(logincoreDb)) {
+                    logger.info("logincore.db already exists; legacy " + legacyDb.getFileName() + " was not copied.");
                 } else {
-                    Path authmeWal = authmeDb.resolveSibling(authmeDb.getFileName() + "-wal");
-                    Path authmeShm = authmeDb.resolveSibling(authmeDb.getFileName() + "-shm");
+                    Path logincoreWal = logincoreDb.resolveSibling(logincoreDb.getFileName() + "-wal");
+                    Path logincoreShm = logincoreDb.resolveSibling(logincoreDb.getFileName() + "-shm");
                     try {
-                        Files.copy(legacyDb, authmeDb);
-                        copySibling(legacyDb, authmeDb, "-wal");
-                        copySibling(legacyDb, authmeDb, "-shm");
+                        Files.copy(legacyDb, logincoreDb);
+                        copySibling(legacyDb, logincoreDb, "-wal");
+                        copySibling(legacyDb, logincoreDb, "-shm");
                         databaseCopied = true;
-                        logger.info("Imported legacy SQLite database " + legacyDb.getFileName() + " as authme.db.");
+                        logger.info("Imported legacy SQLite database " + legacyDb.getFileName() + " as logincore.db.");
                     } catch (IOException ex) {
-                        Files.deleteIfExists(authmeDb);
-                        Files.deleteIfExists(authmeWal);
-                        Files.deleteIfExists(authmeShm);
-                        logger.severe("Could not copy " + legacyDb + " to " + authmeDb
+                        Files.deleteIfExists(logincoreDb);
+                        Files.deleteIfExists(logincoreWal);
+                        Files.deleteIfExists(logincoreShm);
+                        logger.severe("Could not copy " + legacyDb + " to " + logincoreDb
                             + "; leaving config.yml untouched for retry: " + ex.getMessage());
                         throw ex;
                     }
@@ -100,10 +100,10 @@ public final class LegacyAuthMeImport {
         return new ImportResult(true, dropped, databaseCopied, backup);
     }
 
-    private static void copySibling(Path legacyDb, Path authmeDb, String suffix) throws IOException {
+    private static void copySibling(Path legacyDb, Path logincoreDb, String suffix) throws IOException {
         Path source = legacyDb.resolveSibling(legacyDb.getFileName() + suffix);
         if (Files.exists(source)) {
-            Files.copy(source, authmeDb.resolveSibling(authmeDb.getFileName() + suffix));
+            Files.copy(source, logincoreDb.resolveSibling(logincoreDb.getFileName() + suffix));
         }
     }
 

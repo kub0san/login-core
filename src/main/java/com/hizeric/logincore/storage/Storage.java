@@ -32,7 +32,7 @@ import java.util.logging.Logger;
 
 public final class Storage implements AutoCloseable {
 
-    private static final int CURRENT_SCHEMA_VERSION = 4;
+    private static final int CURRENT_SCHEMA_VERSION = 5;
     private static final Duration DEFAULT_RESTORE_TTL = Duration.ofDays(7);
     private static final Logger LOGGER = Logger.getLogger(Storage.class.getName());
 
@@ -93,6 +93,12 @@ public final class Storage implements AutoCloseable {
                     backupDatabase();
                 }
 
+                // v5: rename the legacy authme table before any CREATE; the backup above
+                // (taken for every existing database needing migration) covers this DDL.
+                if (tableExists(statement, "authme") && !tableExists(statement, "accounts")) {
+                    statement.executeUpdate("ALTER TABLE authme RENAME TO accounts");
+                }
+
                 statement.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS links (
                         name_lower TEXT PRIMARY KEY,
@@ -103,10 +109,9 @@ public final class Storage implements AutoCloseable {
                         source TEXT NOT NULL
                     )
                     """);
-                // AuthMe schema compatibility (upstream sql-initialize.sql:3-25). Only
-                // AUTO_INCREMENT is adapted to SQLite's AUTOINCREMENT spelling.
+                // Account columns keep the legacy AuthMe layout so imported rows slot in unchanged.
                 statement.executeUpdate("""
-                    CREATE TABLE IF NOT EXISTS authme (
+                    CREATE TABLE IF NOT EXISTS accounts (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         username VARCHAR(255) NOT NULL UNIQUE,
                         password VARCHAR(255) NOT NULL,
@@ -192,9 +197,9 @@ public final class Storage implements AutoCloseable {
                                 SELECT RAISE(ABORT, 'classification is immutable');
                             END
                             """);
-                        // v3: stable account token on authme + archive for evicted cracked accounts.
+                        // v3: stable account token on accounts + archive for evicted cracked accounts.
                         boolean hasAccountToken = false;
-                        try (ResultSet result = statement.executeQuery("PRAGMA table_info(authme)")) {
+                        try (ResultSet result = statement.executeQuery("PRAGMA table_info(accounts)")) {
                             while (result.next()) {
                                 if ("account_token".equals(result.getString("name"))) {
                                     hasAccountToken = true;
@@ -203,17 +208,17 @@ public final class Storage implements AutoCloseable {
                             }
                         }
                         if (!hasAccountToken) {
-                            statement.executeUpdate("ALTER TABLE authme ADD COLUMN account_token VARCHAR(36)");
+                            statement.executeUpdate("ALTER TABLE accounts ADD COLUMN account_token VARCHAR(36)");
                         }
                         List<Long> missingTokens = new ArrayList<>();
                         try (ResultSet result = statement.executeQuery(
-                            "SELECT id FROM authme WHERE account_token IS NULL")) {
+                            "SELECT id FROM accounts WHERE account_token IS NULL")) {
                             while (result.next()) {
                                 missingTokens.add(result.getLong(1));
                             }
                         }
                         try (PreparedStatement update = connection.prepareStatement(
-                            "UPDATE authme SET account_token = ? WHERE id = ?")) {
+                            "UPDATE accounts SET account_token = ? WHERE id = ?")) {
                             for (long id : missingTokens) {
                                 update.setString(1, UUID.randomUUID().toString());
                                 update.setLong(2, id);
@@ -286,14 +291,14 @@ public final class Storage implements AutoCloseable {
         return submit(() -> findLinkByUuid(mojangUuid));
     }
 
-    /** Reads the stored AuthMe password hash; empty when the name has no authme row. */
+    /** Reads the stored account password hash; empty when the name has no account row. */
     public CompletableFuture<Optional<String>> authmePassword(String name) {
         if (name == null || name.isBlank()) {
             return CompletableFuture.completedFuture(Optional.empty());
         }
         return submit(() -> {
             try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT password FROM authme WHERE username = ? COLLATE NOCASE")) {
+                "SELECT password FROM accounts WHERE username = ? COLLATE NOCASE")) {
                 statement.setString(1, normalize(name));
                 try (ResultSet result = statement.executeQuery()) {
                     return result.next() ? Optional.ofNullable(result.getString(1)) : Optional.empty();
@@ -309,7 +314,7 @@ public final class Storage implements AutoCloseable {
         }
         return submit(() -> {
             try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT account_token FROM authme WHERE username = ? COLLATE NOCASE")) {
+                "SELECT account_token FROM accounts WHERE username = ? COLLATE NOCASE")) {
                 statement.setString(1, normalize(name));
                 try (ResultSet result = statement.executeQuery()) {
                     return result.next() ? Optional.ofNullable(result.getString(1)) : Optional.empty();
@@ -336,7 +341,7 @@ public final class Storage implements AutoCloseable {
         return submit(() -> inTransaction(() -> {
             // No local account means there is nothing to restore; match authmeToken's empty result.
             try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT 1 FROM authme WHERE username = ? COLLATE NOCASE")) {
+                "SELECT 1 FROM accounts WHERE username = ? COLLATE NOCASE")) {
                 statement.setString(1, normalized);
                 try (ResultSet result = statement.executeQuery()) {
                     if (!result.next()) {
@@ -366,7 +371,7 @@ public final class Storage implements AutoCloseable {
             }
             // A later premium-rename eviction archives this hash as evicted_accounts.token.
             try (PreparedStatement statement = connection.prepareStatement(
-                "UPDATE authme SET account_token = ? WHERE username = ? COLLATE NOCASE")) {
+                "UPDATE accounts SET account_token = ? WHERE username = ? COLLATE NOCASE")) {
                 statement.setString(1, hash);
                 statement.setString(2, normalized);
                 statement.executeUpdate();
@@ -384,14 +389,14 @@ public final class Storage implements AutoCloseable {
             ? address.getHostString() : address.getAddress().getHostAddress();
     }
 
-    /** True when an authme row exists for the name, case-insensitively. */
+    /** True when an account row exists for the name, case-insensitively. */
     public CompletableFuture<Boolean> isRegistered(String name) {
         if (name == null || name.isBlank()) {
             return CompletableFuture.completedFuture(false);
         }
         return submit(() -> {
             try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT 1 FROM authme WHERE username = ? COLLATE NOCASE")) {
+                "SELECT 1 FROM accounts WHERE username = ? COLLATE NOCASE")) {
                 statement.setString(1, normalize(name));
                 try (ResultSet result = statement.executeQuery()) {
                     return result.next();
@@ -400,12 +405,12 @@ public final class Storage implements AutoCloseable {
         });
     }
 
-    /** All registered authme names, ordered case-insensitively. */
+    /** All registered account names, ordered case-insensitively. */
     public CompletableFuture<List<String>> registeredNames() {
         return submit(() -> {
             List<String> names = new ArrayList<>();
             try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT username FROM authme ORDER BY username COLLATE NOCASE");
+                "SELECT username FROM accounts ORDER BY username COLLATE NOCASE");
                  ResultSet result = statement.executeQuery()) {
                 while (result.next()) {
                     names.add(result.getString(1));
@@ -415,14 +420,14 @@ public final class Storage implements AutoCloseable {
         });
     }
 
-    /** Local projection of an authme row; empty when the name is not registered. */
+    /** Local projection of an account row; empty when the name is not registered. */
     public CompletableFuture<Optional<PlayerInfo>> playerInfo(String name) {
         if (name == null || name.isBlank()) {
             return CompletableFuture.completedFuture(Optional.empty());
         }
         return submit(() -> {
             try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT lastlogin, ip, regdate FROM authme WHERE username = ? COLLATE NOCASE")) {
+                "SELECT lastlogin, ip, regdate FROM accounts WHERE username = ? COLLATE NOCASE")) {
                 statement.setString(1, normalize(name));
                 try (ResultSet result = statement.executeQuery()) {
                     if (!result.next()) {
@@ -449,7 +454,7 @@ public final class Storage implements AutoCloseable {
         String hashed = hashPassword(password);
         String normalized = normalize(name);
         return submit(() -> inTransaction(() -> {
-            if (!insertAuthmeRow(normalized, name, hashed)) {
+            if (!insertAccountRow(normalized, name, hashed)) {
                 connection.rollback();
                 return false;
             }
@@ -474,7 +479,7 @@ public final class Storage implements AutoCloseable {
                 connection.rollback();
                 return false;
             }
-            if (!insertAuthmeRow(normalized, name, hashed)) {
+            if (!insertAccountRow(normalized, name, hashed)) {
                 connection.rollback();
                 return false;
             }
@@ -488,10 +493,10 @@ public final class Storage implements AutoCloseable {
         return com.hizeric.logincore.authme.BCrypt.hashpw(password, salt);
     }
 
-    /** Inserts an authme row; returns false on a unique/NOCASE collision (caller rolls back). */
-    private boolean insertAuthmeRow(String normalized, String name, String hashedPassword) throws SQLException {
+    /** Inserts an account row; returns false on a unique/NOCASE collision (caller rolls back). */
+    private boolean insertAccountRow(String normalized, String name, String hashedPassword) throws SQLException {
         try (PreparedStatement insert = connection.prepareStatement("""
-            INSERT INTO authme (username, password, regdate, regip, realname, playerUUID, account_token, isLogged, hasSession)
+            INSERT INTO accounts (username, password, regdate, regip, realname, playerUUID, account_token, isLogged, hasSession)
             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)
             """)) {
             insert.setString(1, normalized);
@@ -510,7 +515,7 @@ public final class Storage implements AutoCloseable {
         }
         int matches;
         try (PreparedStatement count = connection.prepareStatement(
-                "SELECT COUNT(*) FROM authme WHERE username = ? COLLATE NOCASE")) {
+                "SELECT COUNT(*) FROM accounts WHERE username = ? COLLATE NOCASE")) {
             count.setString(1, normalized);
             try (ResultSet result = count.executeQuery()) {
                 matches = result.next() ? result.getInt(1) : 0;
@@ -533,7 +538,7 @@ public final class Storage implements AutoCloseable {
         }
         return submit(() -> {
             try (PreparedStatement statement = connection.prepareStatement(
-                    "SELECT password FROM authme WHERE username = ? COLLATE NOCASE")) {
+                    "SELECT password FROM accounts WHERE username = ? COLLATE NOCASE")) {
                 statement.setString(1, normalize(name));
                 try (ResultSet result = statement.executeQuery()) {
                     return result.next() ? result.getString(1) : null;
@@ -547,7 +552,7 @@ public final class Storage implements AutoCloseable {
     public CompletableFuture<Void> setLoggedIn(String name) {
         return submit(() -> {
             try (PreparedStatement statement = connection.prepareStatement(
-                    "UPDATE authme SET isLogged = 1, lastlogin = ? WHERE username = ? COLLATE NOCASE")) {
+                    "UPDATE accounts SET isLogged = 1, lastlogin = ? WHERE username = ? COLLATE NOCASE")) {
                 statement.setLong(1, Instant.now().toEpochMilli());
                 statement.setString(2, normalize(name));
                 statement.executeUpdate();
@@ -560,7 +565,7 @@ public final class Storage implements AutoCloseable {
     public CompletableFuture<Void> setLoggedOut(String name) {
         return submit(() -> {
             try (PreparedStatement statement = connection.prepareStatement(
-                    "UPDATE authme SET isLogged = 0 WHERE username = ? COLLATE NOCASE")) {
+                    "UPDATE accounts SET isLogged = 0 WHERE username = ? COLLATE NOCASE")) {
                 statement.setString(1, normalize(name));
                 statement.executeUpdate();
                 return null;
@@ -587,7 +592,7 @@ public final class Storage implements AutoCloseable {
                     long now = Instant.now().toEpochMilli();
                     int updated;
                     try (PreparedStatement statement = connection.prepareStatement(
-                            "UPDATE authme SET password = ?, account_token = NULL "
+                            "UPDATE accounts SET password = ?, account_token = NULL "
                                 + "WHERE username = ? COLLATE NOCASE")) {
                         statement.setString(1, hashed);
                         statement.setString(2, normalize(name));
@@ -651,6 +656,16 @@ public final class Storage implements AutoCloseable {
         return backup;
     }
 
+    private static boolean tableExists(Statement statement, String table) throws SQLException {
+        try (PreparedStatement query = statement.getConnection().prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")) {
+            query.setString(1, table);
+            try (ResultSet result = query.executeQuery()) {
+                return result.next();
+            }
+        }
+    }
+
     private static int schemaVersion(Statement statement) throws SQLException {
         try (ResultSet result = statement.executeQuery("PRAGMA user_version")) {
             return result.next() ? result.getInt(1) : 0;
@@ -695,7 +710,7 @@ public final class Storage implements AutoCloseable {
     /**
      * Moves a premium identity to a new name in one transaction: releases the old name,
      * archives any cracked squatter holding the new name, then writes the premium link,
-     * classification and authme row. Conflicts roll the whole migration back.
+     * classification and account row. Conflicts roll the whole migration back.
      */
     public CompletableFuture<RenameMigrationResult> migratePremiumRename(String oldName, String newName,
                                                                           String mojangUuid, String newToken) {
@@ -715,7 +730,7 @@ public final class Storage implements AutoCloseable {
                 statement.executeUpdate();
             }
             try (PreparedStatement statement = connection.prepareStatement(
-                "DELETE FROM authme WHERE username = ? COLLATE NOCASE")) {
+                "DELETE FROM accounts WHERE username = ? COLLATE NOCASE")) {
                 statement.setString(1, oldKey);
                 statement.executeUpdate();
             }
@@ -727,7 +742,7 @@ public final class Storage implements AutoCloseable {
                 INSERT INTO evicted_accounts
                     (token, old_username, password, regdate, realname, evicted_at, reason)
                 SELECT account_token, username, password, regdate, realname, ?, 'premium-rename'
-                FROM authme WHERE username = ? COLLATE NOCASE
+                FROM accounts WHERE username = ? COLLATE NOCASE
                 """)) {
                 statement.setLong(1, now);
                 statement.setString(2, newKey);
@@ -735,7 +750,7 @@ public final class Storage implements AutoCloseable {
             }
             if (archived > 0) {
                 try (PreparedStatement statement = connection.prepareStatement(
-                    "DELETE FROM authme WHERE username = ? COLLATE NOCASE")) {
+                    "DELETE FROM accounts WHERE username = ? COLLATE NOCASE")) {
                     statement.setString(1, newKey);
                     statement.executeUpdate();
                 }
@@ -757,7 +772,7 @@ public final class Storage implements AutoCloseable {
                 return RenameMigrationResult.CONFLICT;
             }
             try (PreparedStatement statement = connection.prepareStatement("""
-                INSERT INTO authme
+                INSERT INTO accounts
                     (username, password, regdate, realname, playerUUID, account_token, isLogged, hasSession)
                 VALUES (?, ?, ?, ?, ?, ?, 0, 0)
                 """)) {
@@ -893,13 +908,13 @@ public final class Storage implements AutoCloseable {
                 connection.rollback();
                 return RestoreResult.NOT_FOUND;
             }
-            if ("PREMIUM".equals(storedClassification(normalized)) || hasAuthme(normalized)) {
+            if ("PREMIUM".equals(storedClassification(normalized)) || hasAccount(normalized)) {
                 connection.rollback();
                 return RestoreResult.COLLISION;
             }
             EvictedAccount row = archived.orElseThrow();
             try (PreparedStatement statement = connection.prepareStatement("""
-                INSERT INTO authme
+                INSERT INTO accounts
                     (username, password, regdate, realname, playerUUID, account_token, isLogged, hasSession)
                 VALUES (?, ?, ?, ?, ?, ?, 0, 0)
                 """)) {
@@ -911,7 +926,7 @@ public final class Storage implements AutoCloseable {
                 statement.setString(6, row.token());
                 statement.executeUpdate();
             }
-            // A pre-existing classification without an authme row still means the name is taken.
+            // A pre-existing classification without an account row still means the name is taken.
             if (insertClassification(normalized, "OFFLINE") == 0) {
                 connection.rollback();
                 return RestoreResult.COLLISION;
@@ -937,9 +952,9 @@ public final class Storage implements AutoCloseable {
 
     private enum TokenState { MANAGED, REJECTED }
 
-    private boolean hasAuthme(String normalizedName) throws SQLException {
+    private boolean hasAccount(String normalizedName) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-            "SELECT 1 FROM authme WHERE username = ? COLLATE NOCASE")) {
+            "SELECT 1 FROM accounts WHERE username = ? COLLATE NOCASE")) {
             statement.setString(1, normalizedName);
             try (ResultSet result = statement.executeQuery()) {
                 return result.next();
