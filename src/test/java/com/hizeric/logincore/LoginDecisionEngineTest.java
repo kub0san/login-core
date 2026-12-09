@@ -31,7 +31,7 @@ class LoginDecisionEngineTest {
             null
         );
 
-        assertEquals(LoginDecisionEngine.Decision.PASS_THROUGH, LoginDecisionEngine.decide(input));
+        assertEquals(LoginDecisionEngine.Decision.DISCONNECT_NAME_RESERVED, LoginDecisionEngine.decide(input));
     }
 
     @Test

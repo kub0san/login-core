@@ -22,6 +22,7 @@ throttle:
   per-ip-new-names-per-minute: 5
   max-pending-handshakes-per-ip: 2
 messages:
+  invalid-name: "<red>That username is invalid.\n<gray>Please use a name with 3-16 letters, numbers or underscores, then reconnect."
   name-reserved: "<red>This username belongs to a premium Minecraft account.\n<gray>If it's yours, sign in with your official account and reconnect.\nOtherwise, please choose a different username."
   verify-failed: "<red>Couldn't verify your Minecraft session.\n<gray>Restart your launcher, make sure you're signed in, and try again."
   lookup-unavailable: "<red>Authentication services are temporarily unavailable.\n<gray>Please try again in a minute."

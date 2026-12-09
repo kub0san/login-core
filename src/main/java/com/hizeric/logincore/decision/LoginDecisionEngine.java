@@ -51,7 +51,7 @@ public final class LoginDecisionEngine {
         }
 
         if (!input.validName()) {
-            return Decision.PASS_THROUGH;
+            return Decision.DISCONNECT_NAME_RESERVED;
         }
         // An OFFLINE classification no longer blocks a premium name: a verified premium
         // renaming into a squatted name must reach the handshake so migration can run.

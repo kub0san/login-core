@@ -96,6 +96,9 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         WrapperLoginClientLoginStart packet = new WrapperLoginClientLoginStart(event);
         String name = packet.getUsername();
         if (name == null || !VALID_NAME.matcher(name).matches()) {
+            // Never forward an invalid name: cancel it here and disconnect without reserving capacity.
+            event.setCancelled(true);
+            disconnectInvalidName(event);
             return;
         }
         Channel channel = channel(event.getChannel());
@@ -282,17 +285,62 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         }
     }
 
+    /** Disconnect a rejected LOGIN_START before any attempt or capacity exists for it. */
+    private void disconnectInvalidName(PacketReceiveEvent event) {
+        Channel channel = channel(event.getChannel());
+        User user = event.getUser();
+        boolean sent = false;
+        if (user != null) {
+            try {
+                user.sendPacket(new WrapperLoginServerDisconnect(message("invalid-name")));
+                sent = true;
+            } catch (RuntimeException ex) {
+                plugin.getLogger().warning("Could not send login disconnect for an invalid name: " + ex.getMessage());
+            }
+        }
+        if (channel != null) {
+            try {
+                if (sent) {
+                    channel.eventLoop().schedule(() -> channel.close(), 250, TimeUnit.MILLISECONDS);
+                } else {
+                    channel.close();
+                }
+            } catch (RuntimeException ex) {
+                plugin.getLogger().warning("Could not close the connection for an invalid name: " + ex.getMessage());
+            }
+        }
+    }
+
     private void handleEncryptionResponse(PacketReceiveEvent event) {
+        // An encryption response is never forwarded: cancel every path before anything else.
+        event.setCancelled(true);
         Channel channel = channel(event.getChannel());
         if (channel == null) {
             return;
         }
         Attempt attempt = attempts.get(channel.id().asLongText());
-        if (attempt == null || attempt.phase != LoginFlowState.HANDSHAKE_PENDING) {
+        if (attempt == null) {
             return;
         }
-        event.setCancelled(true);
-        Runnable responseHandler = () -> verifyEncryptionResponse(attempt, event);
+        if (attempt.phase != LoginFlowState.HANDSHAKE_PENDING) {
+            disconnect(attempt, "verify-failed");
+            return;
+        }
+        // Read the encrypted bytes now, while the event (and its ByteBuf) is still valid;
+        // only the extracted arrays may cross onto the event loop.
+        byte[] encryptedSharedSecret;
+        byte[] encryptedVerifyToken;
+        try {
+            WrapperLoginClientEncryptionResponse response = new WrapperLoginClientEncryptionResponse(event);
+            encryptedSharedSecret = response.getEncryptedSharedSecret();
+            encryptedVerifyToken = response.getEncryptedVerifyToken().orElse(null);
+        } catch (RuntimeException ex) {
+            plugin.getLogger().warning("Login encryption response could not be read for "
+                + attempt.name + ": " + ex.getMessage());
+            disconnect(attempt, "verify-failed");
+            return;
+        }
+        Runnable responseHandler = () -> verifyEncryptionResponse(attempt, encryptedSharedSecret, encryptedVerifyToken);
         if (channel.eventLoop().inEventLoop()) {
             responseHandler.run();
         } else {
@@ -300,18 +348,16 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         }
     }
 
-    private void verifyEncryptionResponse(Attempt attempt, PacketReceiveEvent event) {
+    private void verifyEncryptionResponse(Attempt attempt, byte[] encryptedSharedSecret, byte[] encryptedToken) {
         if (!isCurrent(attempt)) {
             return;
         }
-        WrapperLoginClientEncryptionResponse response = new WrapperLoginClientEncryptionResponse(event);
-        byte[] encryptedToken = response.getEncryptedVerifyToken().orElse(null);
         if (encryptedToken == null) {
             disconnect(attempt, "verify-failed");
             return;
         }
         try {
-            byte[] sharedSecret = encryptionKeys.decrypt(response.getEncryptedSharedSecret());
+            byte[] sharedSecret = encryptionKeys.decrypt(encryptedSharedSecret);
             byte[] verifyToken = encryptionKeys.decrypt(encryptedToken);
             if (sharedSecret.length != 16 || !MessageDigest.isEqual(attempt.token, verifyToken)) {
                 disconnect(attempt, "verify-failed");
@@ -351,7 +397,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         }
         if (result.status() != MojangClient.SessionStatus.VERIFIED
             || result.canonicalName() == null
-            || !attempt.name.equals(result.canonicalName())
+            || !attempt.name.equalsIgnoreCase(result.canonicalName())
             || !attempt.expectedUuid.equals(result.uuid())) {
             disconnect(attempt, "verify-failed");
             return;
@@ -361,8 +407,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             result.uuid(),
             attempt.registeredBeforeLogin,
             attempt.linkedUuid,
-            LoginDecisionEngine.ExistingAccountPolicy.valueOf(
-                getConfigString("existing-account-policy", "REQUIRE_PASSWORD_ONCE").toUpperCase(Locale.ROOT)),
+            existingAccountPolicy(),
             attempt.storedClassification
         );
         // Premium rename migration is owned by AuthMeLoginListener.commitIdentity; a genuine
@@ -406,6 +451,18 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         ));
         if (getConfigBoolean("debug", false)) {
             plugin.getLogger().info("Verified premium session for " + attempt.name + " (UUID " + result.uuid() + ")");
+        }
+    }
+
+    /** An unrecognised existing-account-policy warns and falls back to REQUIRE_PASSWORD_ONCE. */
+    private LoginDecisionEngine.ExistingAccountPolicy existingAccountPolicy() {
+        String configured = getConfigString("existing-account-policy", "REQUIRE_PASSWORD_ONCE");
+        try {
+            return LoginDecisionEngine.ExistingAccountPolicy.valueOf(configured.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException ex) {
+            plugin.getLogger().warning("Invalid existing-account-policy '" + configured
+                + "'; falling back to REQUIRE_PASSWORD_ONCE.");
+            return LoginDecisionEngine.ExistingAccountPolicy.REQUIRE_PASSWORD_ONCE;
         }
     }
 

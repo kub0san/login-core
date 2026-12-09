@@ -3,12 +3,15 @@ package com.hizeric.logincore.handshake;
 import com.github.retrooper.packetevents.protocol.player.ClientVersion;
 import com.github.retrooper.packetevents.protocol.player.User;
 import com.github.retrooper.packetevents.util.crypto.SignatureData;
+import com.github.retrooper.packetevents.wrapper.login.client.WrapperLoginClientLoginStart;
 import com.hizeric.logincore.TestPlugin;
 import com.hizeric.logincore.mojang.MojangClient;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.storage.Storage;
 import io.netty.channel.Channel;
 import io.netty.channel.embedded.EmbeddedChannel;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -17,10 +20,17 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** A spoofed UUID hint cannot claim a premium name when the session server says NOT_VERIFIED. */
@@ -29,6 +39,18 @@ class PremiumSessionVerificationTest {
     private static final String IP = "127.0.0.1";
     private static final String NAME = "PremiumGuy";
     private static final UUID PREMIUM_UUID = UUID.fromString("069a79f4-44e9-4726-a5be-fca90e38a0e1");
+
+    private static PacketEventsTestSupport.FakeApi fakeApi;
+
+    @BeforeAll
+    static void installFakePacketEventsApi() {
+        fakeApi = PacketEventsTestSupport.install();
+    }
+
+    @AfterAll
+    static void removeFakePacketEventsApi() {
+        PacketEventsTestSupport.uninstall(fakeApi);
+    }
 
     @TempDir
     Path temporaryDirectory;
@@ -63,9 +85,89 @@ class PremiumSessionVerificationTest {
     }
 
     @Test
-    void caseVariantCanonicalNameIsRejected() throws Exception {
-        assertCanonicalNameMismatch(
-            MojangClient.SessionResult.verified(PREMIUM_UUID, NAME.toLowerCase(java.util.Locale.ROOT)));
+    void caseVariantCanonicalNameIsAccepted() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("canonical-case.db"))) {
+            VerifiedSessions sessions = new VerifiedSessions();
+            PremiumLoginListener listener = new PremiumLoginListener(TestPlugin.create(), storage,
+                sessions, null, null, null, new LoginMetrics());
+            EmbeddedChannel channel = new EmbeddedChannel();
+            Object attempt = newAttempt("canonical-case:1", "canonical-case-channel", channel, PREMIUM_UUID);
+            setField(attempt, "phase", LoginFlowState.SESSION_CHECK_PENDING);
+            setField(attempt, "expectedUuid", PREMIUM_UUID);
+            setField(attempt, "user",
+                PacketEventsTestSupport.fakeUser(channel, ClientVersion.V_1_21_11));
+            attempts(listener).put("canonical-case-channel", attempt);
+
+            String canonical = NAME.toLowerCase(Locale.ROOT);
+            invokeCompleteSessionVerification(listener, attempt,
+                MojangClient.SessionResult.verified(PREMIUM_UUID, canonical));
+
+            assertEquals(1, sessions.size(), "a case-variant canonical name must be accepted");
+            assertTrue(sessions.find(NAME, new InetSocketAddress(IP, 25565)).isPresent());
+            assertEquals(LoginFlowState.REINJECTED, field(attempt, "phase"));
+            assertTrue(attempts(listener).containsKey("canonical-case-channel"),
+                "an accepted attempt stays pending until auth consumes it");
+            WrapperLoginClientLoginStart reinjected = fakeApi.receivedPackets.stream()
+                .filter(WrapperLoginClientLoginStart.class::isInstance)
+                .map(WrapperLoginClientLoginStart.class::cast)
+                .reduce((first, second) -> second)
+                .orElseThrow(() -> new AssertionError("the verified login is reinjected with the canonical name"));
+            assertEquals(canonical, reinjected.getUsername());
+        }
+    }
+
+    @Test
+    void invalidExistingAccountPolicyFallsBackToRequirePasswordOnce() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("policy-fallback.db"))) {
+            TestPlugin plugin = TestPlugin.create();
+            plugin.getConfig().set("existing-account-policy", "BOGUS_VALUE");
+            VerifiedSessions sessions = new VerifiedSessions();
+            PremiumLoginListener listener = new PremiumLoginListener(plugin, storage,
+                sessions, null, null, null, new LoginMetrics());
+            EmbeddedChannel channel = new EmbeddedChannel();
+            Object attempt = newAttempt("policy:1", "policy-channel", channel, PREMIUM_UUID);
+            setField(attempt, "phase", LoginFlowState.SESSION_CHECK_PENDING);
+            setField(attempt, "expectedUuid", PREMIUM_UUID);
+            setField(attempt, "registeredBeforeLogin", true);
+            setField(attempt, "user",
+                PacketEventsTestSupport.fakeUser(channel, ClientVersion.V_1_21_11));
+            attempts(listener).put("policy-channel", attempt);
+
+            List<String> warnings = new CopyOnWriteArrayList<>();
+            Handler capture = new Handler() {
+                @Override
+                public void publish(LogRecord record) {
+                    if (record.getLevel() == Level.WARNING) {
+                        warnings.add(record.getMessage());
+                    }
+                }
+
+                @Override
+                public void flush() {
+                }
+
+                @Override
+                public void close() {
+                }
+            };
+            plugin.getLogger().addHandler(capture);
+            try {
+                invokeCompleteSessionVerification(listener, attempt,
+                    MojangClient.SessionResult.verified(PREMIUM_UUID, NAME));
+            } finally {
+                plugin.getLogger().removeHandler(capture);
+            }
+
+            VerifiedSessions.VerifiedSession session = sessions
+                .find(NAME, new InetSocketAddress(IP, 25565))
+                .orElseThrow(() -> new AssertionError("the verified session is stored"));
+            assertTrue(session.requiresPasswordOnce(),
+                "an invalid policy falls back to REQUIRE_PASSWORD_ONCE");
+            assertFalse(session.autoLogin());
+            assertEquals("PASSWORD_ONCE", session.linkSource());
+            assertTrue(warnings.stream().anyMatch(message -> message.contains("existing-account-policy")),
+                "the invalid policy warns: " + warnings);
+        }
     }
 
     @Test
@@ -87,7 +189,7 @@ class PremiumSessionVerificationTest {
 
             invokeCompleteSessionVerification(listener, attempt, result);
 
-            assertEquals(0, sessions.size(), "only Mojang's exact canonical name may be accepted");
+            assertEquals(0, sessions.size(), "a missing canonical name may not be accepted");
             assertTrue(attempts(listener).isEmpty());
             assertEquals(LoginFlowState.DISCONNECTED, field(attempt, "phase"));
         }
