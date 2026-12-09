@@ -25,10 +25,16 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -733,6 +739,40 @@ class StorageTest {
             assertTrue(threads.stream().noneMatch("login-core-SQLite"::equals),
                 "BCrypt must not run on the SQLite thread: " + threads);
             assertTrue(storage.verifyPassword("ThreadGuy", "newsecret").get());
+        }
+    }
+
+    @Test
+    void concurrentBlockingPasswordChecksCompleteWithoutDeadlock() throws Exception {
+        // Regression: command handlers occupy the worker pool's core threads and block on Storage
+        // futures. Storage BCrypt must not run on that same pool, or both BCrypt tasks queue behind
+        // the blocked threads forever (bounded pool never spawns threads 3-4 below 256 queued tasks).
+        ThreadPoolExecutor commandPool =
+            LoginCore.newWorkerPool(Logger.getLogger("storage-deadlock-test"));
+        try (Storage storage = new Storage(temporaryDirectory.resolve("blocking-callers.db"),
+             Duration.ofDays(7), LoginCore.storageWorkers())) {
+            assertTrue(storage.registerPlayer("GuyA", "hunter2a").get());
+            assertTrue(storage.registerPlayer("GuyB", "hunter2b").get());
+
+            CountDownLatch bothInside = new CountDownLatch(2);
+            Callable<Boolean> verify = () -> {
+                bothInside.countDown();
+                assertTrue(bothInside.await(5, TimeUnit.SECONDS), "both handlers must be inside");
+                return storage.verifyPassword("GuyA", "hunter2a").get();
+            };
+            Callable<Boolean> change = () -> {
+                bothInside.countDown();
+                assertTrue(bothInside.await(5, TimeUnit.SECONDS), "both handlers must be inside");
+                return storage.changePassword("GuyB", "hunter2b", "newsecret").get();
+            };
+            Future<Boolean> verified = commandPool.submit(verify);
+            Future<Boolean> changed = commandPool.submit(change);
+
+            assertTrue(verified.get(10, TimeUnit.SECONDS), "concurrent verify must complete");
+            assertTrue(changed.get(10, TimeUnit.SECONDS), "concurrent password change must complete");
+            assertTrue(storage.verifyPassword("GuyB", "newsecret").get());
+        } finally {
+            commandPool.shutdownNow(); // interrupts any handler still blocked on a deadlocked future
         }
     }
 

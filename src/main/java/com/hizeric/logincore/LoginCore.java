@@ -27,7 +27,9 @@ import java.net.http.HttpClient;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -55,6 +57,15 @@ public final class LoginCore extends JavaPlugin {
                 logger.log(Level.SEVERE, "Uncaught exception in " + failed.getName(), ex));
             return thread;
         };
+    }
+
+    /**
+     * Executor for Storage BCrypt work. Must stay separate from the command worker pool: command
+     * handlers run there and block on Storage futures, so sharing the bounded pool lets two
+     * concurrent logins occupy both core threads waiting on BCrypt tasks queued behind them.
+     */
+    static Executor storageWorkers() {
+        return ForkJoinPool.commonPool();
     }
 
     static ThreadPoolExecutor newWorkerPool(Logger logger) {
@@ -106,9 +117,9 @@ public final class LoginCore extends JavaPlugin {
         }
 
         try {
-            workers = newWorkerPool(getLogger());
             storage = new Storage(getDataFolder().toPath().resolve("authme.db"),
-                Duration.ofDays(7), workers);
+                Duration.ofDays(7), storageWorkers());
+            workers = newWorkerPool(getLogger());
 
             AuthState authState = new AuthState();
             VerifiedSessions verifiedSessions = new VerifiedSessions();
