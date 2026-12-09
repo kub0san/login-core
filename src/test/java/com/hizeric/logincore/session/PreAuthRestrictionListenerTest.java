@@ -37,7 +37,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -57,7 +56,7 @@ class PreAuthRestrictionListenerTest {
     void setUp() throws Exception {
         storage = new Storage(temporaryDirectory.resolve("restrictions.db"));
         state = new AuthState();
-        listener = new PreAuthRestrictionListener(TestPlugin.create(), state, storage, Runnable::run, () -> true);
+        listener = new PreAuthRestrictionListener(TestPlugin.create(), state, storage, Runnable::run);
     }
 
     @AfterEach
@@ -83,53 +82,36 @@ class PreAuthRestrictionListenerTest {
     @Test
     void unclassifiedAndOfflineNamesFailClosed() throws Exception {
         listener.onJoin(player("UnknownGuy"));
-        assertTrue(listener.shouldRestrict(player("UnknownGuy")));
+        assertTrue(listener.isRestricted(player("UnknownGuy")));
 
         storage.setClassification("OfflineGuy", "OFFLINE").get();
         listener.onJoin(player("OfflineGuy"));
-        assertTrue(listener.shouldRestrict(player("OfflineGuy")));
+        assertTrue(listener.isRestricted(player("OfflineGuy")));
 
         state.authenticate(TestUuids.of("offlineguy"));
-        assertFalse(listener.shouldRestrict(player("OfflineGuy")));
+        assertFalse(listener.isRestricted(player("OfflineGuy")));
     }
 
     @Test
-    void premiumClassificationBypassesRestrictions() throws Exception {
-        storage.setClassification("PremiumGuy", "PREMIUM").get();
-
-        listener.onJoin(player("PremiumGuy"));
-        await(() -> state.isAuthenticated(TestUuids.of("premiumguy")));
-
-        assertTrue(state.isAuthenticated(TestUuids.of("premiumguy")));
-        assertFalse(listener.shouldRestrict(player("PREMIUMGUY")));
-    }
-
-    @Test
-    void storedPremiumIsKickedWhenPremiumSupportUnavailable() throws Exception {
-        listener = new PreAuthRestrictionListener(TestPlugin.create(), state, storage, Runnable::run, () -> false);
+    void premiumClassificationAloneDoesNotGrant() throws Exception {
         storage.setClassification("PremiumGuy", "PREMIUM").get();
         List<String> kicks = new CopyOnWriteArrayList<>();
 
         listener.onJoin(player("PremiumGuy", kicks));
-        await(() -> !kicks.isEmpty());
 
-        assertFalse(kicks.isEmpty(), "stored PREMIUM must be kicked when premium support is unavailable");
-        assertTrue(kicks.get(0).toLowerCase().contains("unavailable"), kicks.toString());
         assertFalse(state.isAuthenticated(TestUuids.of("premiumguy")));
-        assertTrue(listener.shouldRestrict(player("PremiumGuy")));
+        assertTrue(listener.isRestricted(player("PREMIUMGUY")));
+        assertTrue(kicks.isEmpty(), kicks.toString());
     }
 
     @Test
-    void storedPremiumBypassesWhenPremiumSupportAvailable() throws Exception {
+    void verifiedAuthStateGrantsAccess() throws Exception {
         storage.setClassification("PremiumGuy", "PREMIUM").get();
-        List<String> kicks = new CopyOnWriteArrayList<>();
+        listener.onJoin(player("PremiumGuy"));
 
-        listener.onJoin(player("PremiumGuy", kicks));
-        await(() -> state.isAuthenticated(TestUuids.of("premiumguy")));
+        state.authenticate(TestUuids.of("premiumguy"));
 
-        assertTrue(state.isAuthenticated(TestUuids.of("premiumguy")));
-        assertFalse(listener.shouldRestrict(player("PREMIUMGUY")));
-        assertTrue(kicks.isEmpty(), kicks.toString());
+        assertFalse(listener.isRestricted(player("PREMIUMGUY")));
     }
 
     @Test
@@ -139,7 +121,7 @@ class PreAuthRestrictionListenerTest {
         listener.onJoin(player("UnknownGuy"));
 
         assertFalse(state.isAuthenticated(TestUuids.of("unknownguy")));
-        assertTrue(listener.shouldRestrict(player("UnknownGuy")));
+        assertTrue(listener.isRestricted(player("UnknownGuy")));
     }
 
     @Test
@@ -150,18 +132,18 @@ class PreAuthRestrictionListenerTest {
     }
 
     @Test
-    void quitClearsPendingLoginPremiumCacheAndAuthState() throws Exception {
+    void quitClearsPendingLoginAndAuthStateForStoredPremium() throws Exception {
         storage.setClassification("PremiumGuy", "PREMIUM").get();
         listener.onJoin(player("PremiumGuy"));
         assertTrue(listener.hasPendingLogin("PremiumGuy"));
-        await(() -> state.isAuthenticated(TestUuids.of("premiumguy")));
+        state.authenticate(TestUuids.of("premiumguy"));
         assertTrue(state.isAuthenticated(TestUuids.of("premiumguy")));
 
         listener.onQuit(player("PremiumGuy"));
 
         assertFalse(listener.hasPendingLogin("premiumguy"));
         assertFalse(state.isAuthenticated(TestUuids.of("PremiumGuy")));
-        assertTrue(listener.shouldRestrict(player("PremiumGuy")));
+        assertTrue(listener.isRestricted(player("PremiumGuy")));
     }
 
     @Test
@@ -186,8 +168,10 @@ class PreAuthRestrictionListenerTest {
     @Test
     void allPreAuthHandlersAreRegistered() {
         Set<String> required = Set.of("onBlockBreak", "onBlockPlace", "onSwapHandItems",
-            "onVehicleEnter", "onAttemptPickupItem", "onProjectileDamage", "onTeleport",
-            "onBucketEmpty", "onBucketFill", "onBedEnter", "onFish", "onHangingBreakByEntity");
+            "onVehicleEnter", "onAttemptPickupItem", "onTeleport",
+            "onBucketEmpty", "onBucketFill", "onBedEnter", "onFish", "onHangingBreakByEntity",
+            "onCommandSend", "onEditBook", "onItemConsume", "onFoodLevelChange", "onPortal",
+            "onGameModeChange", "onSignChange", "onArmorStandManipulate", "onEntityMount");
         Set<String> found = new HashSet<>();
         for (Method method : PreAuthRestrictionListener.class.getDeclaredMethods()) {
             EventHandler annotation = method.getAnnotation(EventHandler.class);
@@ -195,10 +179,48 @@ class PreAuthRestrictionListenerTest {
                 continue;
             }
             found.add(method.getName());
-            assertEquals(EventPriority.LOWEST, annotation.priority(), method.getName());
-            assertTrue(annotation.ignoreCancelled(), method.getName());
+            assertEquals(EventPriority.HIGHEST, annotation.priority(), method.getName());
+            assertFalse(annotation.ignoreCancelled(), method.getName());
         }
         assertEquals(required, found);
+    }
+
+    @Test
+    void chatHandlerUsesPaperAsyncChatEvent() throws Exception {
+        var method = PreAuthRestrictionListener.class.getMethod("onChat", io.papermc.paper.event.player.AsyncChatEvent.class);
+        var annotation = method.getAnnotation(EventHandler.class);
+        assertEquals(EventPriority.HIGHEST, annotation.priority());
+        assertFalse(annotation.ignoreCancelled());
+    }
+
+    @Test
+    void quitHandlerRunsAtMonitorPriority() throws Exception {
+        var annotation = PreAuthRestrictionListener.class
+            .getMethod("onPlayerQuit", org.bukkit.event.player.PlayerQuitEvent.class)
+            .getAnnotation(EventHandler.class);
+        assertEquals(EventPriority.MONITOR, annotation.priority());
+    }
+
+    @Test
+    void commandSendFiltersToAllowlistForRestrictedPlayersOnly() {
+        Player restricted = player("RestrictedGuy");
+        var restrictedEvent = new org.bukkit.event.player.PlayerCommandSendEvent(restricted,
+            new java.util.ArrayList<>(List.of("login", "minecraft:register", "HOME", "LogInCore",
+                "spawn", "minecraft:home")));
+
+        listener.onCommandSend(restrictedEvent);
+
+        assertEquals(Set.of("login", "minecraft:register", "LogInCore"),
+            new HashSet<>(restrictedEvent.getCommands()));
+
+        state.authenticate(TestUuids.of("AuthGuy"));
+        Player authenticated = player("AuthGuy");
+        var authenticatedEvent = new org.bukkit.event.player.PlayerCommandSendEvent(authenticated,
+            new java.util.ArrayList<>(List.of("login", "home", "spawn")));
+
+        listener.onCommandSend(authenticatedEvent);
+
+        assertEquals(Set.of("login", "home", "spawn"), new HashSet<>(authenticatedEvent.getCommands()));
     }
 
     @Test
@@ -211,7 +233,7 @@ class PreAuthRestrictionListenerTest {
         EntityDamageByEntityEvent event =
             new EntityDamageByEntityEvent(projectile, victim, DamageCause.PROJECTILE, null, 1.0D);
 
-        listener.onProjectileDamage(event);
+        listener.onEntityDamageByEntity(event);
 
         assertTrue(event.isCancelled());
     }
@@ -325,13 +347,6 @@ class PreAuthRestrictionListenerTest {
             return PlainTextComponentSerializer.plainText().serialize(component);
         }
         return String.valueOf(value);
-    }
-
-    private static void await(BooleanSupplier condition) throws InterruptedException {
-        long deadline = System.currentTimeMillis() + 2_000L;
-        while (!condition.getAsBoolean() && System.currentTimeMillis() < deadline) {
-            Thread.sleep(10L);
-        }
     }
 
     private static Player player(String name) {

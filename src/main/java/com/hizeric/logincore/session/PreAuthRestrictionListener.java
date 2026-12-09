@@ -1,6 +1,7 @@
 package com.hizeric.logincore.session;
 
 import com.hizeric.logincore.storage.Storage;
+import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Bukkit;
@@ -12,26 +13,34 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityMountEvent;
+import org.bukkit.event.entity.FoodLevelChangeEvent;
 import org.bukkit.event.hanging.HangingBreakByEntityEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
-import org.bukkit.event.player.AsyncPlayerChatEvent;
+import org.bukkit.event.player.PlayerArmorStandManipulateEvent;
 import org.bukkit.event.player.PlayerAttemptPickupItemEvent;
 import org.bukkit.event.player.PlayerBedEnterEvent;
 import org.bukkit.event.player.PlayerBucketEmptyEvent;
 import org.bukkit.event.player.PlayerBucketFillEvent;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
+import org.bukkit.event.player.PlayerCommandSendEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
+import org.bukkit.event.player.PlayerEditBookEvent;
 import org.bukkit.event.player.PlayerFishEvent;
+import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerItemConsumeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerKickEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerPickupItemEvent;
+import org.bukkit.event.player.PlayerPortalEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
@@ -50,9 +59,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
 
-/** Restricts players until they are authenticated or classified PREMIUM. */
+/** Restricts players until they are authenticated. */
 public final class PreAuthRestrictionListener implements Listener {
 
     private static final Set<String> ALLOWED_COMMANDS =
@@ -66,35 +74,30 @@ public final class PreAuthRestrictionListener implements Listener {
         MINI_MESSAGE.deserialize("<yellow>Log in to move.");
     private static final Component TIMEOUT_KICK =
         MINI_MESSAGE.deserialize("<red>Login timed out. Reconnect and log in.");
-    private static final Component UNAVAILABLE_KICK =
-        MINI_MESSAGE.deserialize("<red>Premium login is unavailable. Please try again later.");
 
     private final JavaPlugin plugin;
     private final AuthState authState;
     private final Storage storage;
     private final AccountCookie accountCookie;
     private final Executor workers;
-    private final Supplier<Boolean> premiumAvailable;
     private final Consumer<Runnable> onMain;
     private final ConcurrentMap<String, Long> joinedAt = new ConcurrentHashMap<>();
-    private final Set<String> premiumNames = ConcurrentHashMap.newKeySet();
+    private final ConcurrentMap<String, UUID> joinedUuids = new ConcurrentHashMap<>();
     private final Set<String> moveWarned = ConcurrentHashMap.newKeySet();
     private volatile BukkitTask timeoutTask;
 
     /** Test seam: runs main-thread callbacks inline; production wiring passes a scheduling seam. */
-    public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers,
-                                      Supplier<Boolean> premiumAvailable) {
-        this(plugin, authState, storage, workers, premiumAvailable, Runnable::run);
+    public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers) {
+        this(plugin, authState, storage, workers, Runnable::run);
     }
 
     public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers,
-                                      Supplier<Boolean> premiumAvailable, Consumer<Runnable> onMain) {
+                                      Consumer<Runnable> onMain) {
         this.plugin = plugin;
         this.authState = authState;
         this.storage = storage;
         this.accountCookie = new AccountCookie(plugin);
         this.workers = workers;
-        this.premiumAvailable = premiumAvailable;
         this.onMain = onMain;
     }
 
@@ -109,27 +112,9 @@ public final class PreAuthRestrictionListener implements Listener {
         }
         String name = normalize(player.getName());
         joinedAt.put(name, System.currentTimeMillis());
+        joinedUuids.put(name, player.getUniqueId());
         moveWarned.remove(name);
         scheduleTimeoutCheck();
-        // Fail closed until the lookup says PREMIUM; never block a server thread on storage.
-        try {
-            storage.classification(name).whenCompleteAsync((result, error) -> onMain.accept(() -> {
-                if (error != null || result == null || !joinedAt.containsKey(name)) {
-                    return;
-                }
-                if ("PREMIUM".equalsIgnoreCase(result.orElse(null))) {
-                    if (Boolean.TRUE.equals(premiumAvailable.get())) {
-                        premiumNames.add(name);
-                        authState.authenticate(player.getUniqueId());
-                    } else {
-                        onMain.accept(() -> player.kick(UNAVAILABLE_KICK));
-                        authState.logout(player.getUniqueId());
-                    }
-                }
-            }), workers);
-        } catch (RuntimeException ex) {
-            // Storage unavailable during shutdown: the player stays restricted.
-        }
         scheduleRestorePrompt(player, name);
     }
 
@@ -199,7 +184,7 @@ public final class PreAuthRestrictionListener implements Listener {
     }
 
     private boolean restoreAllowed(Player player, String name) {
-        return player.isOnline() && joinedAt.containsKey(name) && !authState.isAuthenticated(player.getUniqueId());
+        return player.isOnline() && joinedAt.containsKey(name) && isRestricted(player);
     }
 
     private void showPrompt(Player player, String name, boolean registered) {
@@ -208,7 +193,7 @@ public final class PreAuthRestrictionListener implements Listener {
         }
         onMain.accept(() -> {
             try {
-                if (!player.isOnline() || !joinedAt.containsKey(name) || authState.isAuthenticated(player.getUniqueId())) {
+                if (!player.isOnline() || !joinedAt.containsKey(name) || !isRestricted(player)) {
                     return;
                 }
                 var dialog = registered
@@ -221,7 +206,7 @@ public final class PreAuthRestrictionListener implements Listener {
         });
     }
 
-    @EventHandler(priority = EventPriority.LOWEST)
+    @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerQuit(PlayerQuitEvent event) {
         onQuit(event.getPlayer());
     }
@@ -246,7 +231,7 @@ public final class PreAuthRestrictionListener implements Listener {
     /** Shared quit/kick/timeout cleanup: a kicked pre-auth player must not stay authenticated. */
     private void cleanup(String name, UUID uuid) {
         joinedAt.remove(name);
-        premiumNames.remove(name);
+        joinedUuids.remove(name);
         moveWarned.remove(name);
         authState.logout(uuid);
         if (joinedAt.isEmpty() && timeoutTask != null) {
@@ -255,16 +240,12 @@ public final class PreAuthRestrictionListener implements Listener {
         }
     }
 
-    boolean shouldRestrict(Player player) {
-        if (player == null) {
-            return true;
-        }
-        String key = normalize(player.getName());
-        return !authState.isAuthenticated(player.getUniqueId()) && !premiumNames.contains(key);
+    boolean isRestricted(Player player) {
+        return player == null || !authState.isAuthenticated(player.getUniqueId());
     }
 
     boolean cancelIfRestricted(Player player, Cancellable event) {
-        if (player == null || !shouldRestrict(player)) {
+        if (player == null || !isRestricted(player)) {
             return false;
         }
         event.setCancelled(true);
@@ -307,10 +288,10 @@ public final class PreAuthRestrictionListener implements Listener {
                 continue;
             }
             Player player = Bukkit.getPlayer(name);
-            if (!shouldRestrict(player)) {
+            if (!isRestricted(player)) {
                 continue;
             }
-            cleanup(name, player == null ? null : player.getUniqueId());
+            cleanup(name, player != null ? player.getUniqueId() : joinedUuids.get(name));
             if (player != null && player.isOnline()) {
                 player.kick(TIMEOUT_KICK);
             }
@@ -321,14 +302,14 @@ public final class PreAuthRestrictionListener implements Listener {
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
-    public void onChat(AsyncPlayerChatEvent event) {
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onChat(AsyncChatEvent event) {
         if (cancelIfRestricted(event.getPlayer(), event)) {
             event.getPlayer().sendMessage(COMMAND_DENIED);
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onCommand(PlayerCommandPreprocessEvent event) {
         if (isCommandAllowed(event.getMessage())) {
             return;
@@ -338,7 +319,7 @@ public final class PreAuthRestrictionListener implements Listener {
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onMove(PlayerMoveEvent event) {
         Player player = event.getPlayer();
         if (!cancelIfRestricted(player, event)) {
@@ -350,128 +331,179 @@ public final class PreAuthRestrictionListener implements Listener {
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onInventoryClick(InventoryClickEvent event) {
         if (event.getWhoClicked() instanceof Player player) {
             cancelIfRestricted(player, event);
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onInventoryDrag(InventoryDragEvent event) {
         if (event.getWhoClicked() instanceof Player player) {
             cancelIfRestricted(player, event);
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onInventoryOpen(InventoryOpenEvent event) {
         if (event.getPlayer() instanceof Player player) {
             cancelIfRestricted(player, event);
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onInteract(PlayerInteractEvent event) {
         cancelIfRestricted(event.getPlayer(), event);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onInteractEntity(PlayerInteractEntityEvent event) {
         cancelIfRestricted(event.getPlayer(), event);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onEntityDamage(EntityDamageEvent event) {
         if (event.getEntity() instanceof Player player) {
             cancelIfRestricted(player, event);
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onEntityDamageByEntity(EntityDamageByEntityEvent event) {
         if (event.getDamager() instanceof Player player) {
             cancelIfRestricted(player, event);
+        } else if (event.getDamager() instanceof Projectile proj
+            && proj.getShooter() instanceof Player shooter && isRestricted(shooter)) {
+            event.setCancelled(true);
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onDropItem(PlayerDropItemEvent event) {
         cancelIfRestricted(event.getPlayer(), event);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onPickupItem(PlayerPickupItemEvent event) {
         cancelIfRestricted(event.getPlayer(), event);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onBlockBreak(BlockBreakEvent event) {
         cancelIfRestricted(event.getPlayer(), event);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onBlockPlace(BlockPlaceEvent event) {
         cancelIfRestricted(event.getPlayer(), event);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onSwapHandItems(PlayerSwapHandItemsEvent event) {
         cancelIfRestricted(event.getPlayer(), event);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onVehicleEnter(VehicleEnterEvent event) {
         if (event.getEntered() instanceof Player player) {
             cancelIfRestricted(player, event);
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onAttemptPickupItem(PlayerAttemptPickupItemEvent event) {
         cancelIfRestricted(event.getPlayer(), event);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onTeleport(PlayerTeleportEvent event) {
         cancelIfRestricted(event.getPlayer(), event);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onBucketEmpty(PlayerBucketEmptyEvent event) {
         cancelIfRestricted(event.getPlayer(), event);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onBucketFill(PlayerBucketFillEvent event) {
         cancelIfRestricted(event.getPlayer(), event);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onBedEnter(PlayerBedEnterEvent event) {
         cancelIfRestricted(event.getPlayer(), event);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onFish(PlayerFishEvent event) {
         cancelIfRestricted(event.getPlayer(), event);
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onHangingBreakByEntity(HangingBreakByEntityEvent event) {
         if (event.getRemover() instanceof Player player) {
             cancelIfRestricted(player, event);
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
-    public void onProjectileDamage(EntityDamageByEntityEvent event) {
-        if (event.getDamager() instanceof Player player && cancelIfRestricted(player, event)) {
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onCommandSend(PlayerCommandSendEvent event) {
+        if (!isRestricted(event.getPlayer())) {
             return;
         }
-        if (event.getDamager() instanceof Projectile projectile
-            && projectile.getShooter() instanceof Player shooter) {
-            cancelIfRestricted(shooter, event);
+        event.getCommands().removeIf(command -> {
+            String label = command;
+            int colon = label.indexOf(':');
+            if (colon >= 0) {
+                label = label.substring(colon + 1);
+            }
+            return !ALLOWED_COMMANDS.contains(label.toLowerCase(Locale.ROOT));
+        });
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onEditBook(PlayerEditBookEvent event) {
+        cancelIfRestricted(event.getPlayer(), event);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onItemConsume(PlayerItemConsumeEvent event) {
+        cancelIfRestricted(event.getPlayer(), event);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onFoodLevelChange(FoodLevelChangeEvent event) {
+        if (event.getEntity() instanceof Player player) {
+            cancelIfRestricted(player, event);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onPortal(PlayerPortalEvent event) {
+        cancelIfRestricted(event.getPlayer(), event);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onGameModeChange(PlayerGameModeChangeEvent event) {
+        cancelIfRestricted(event.getPlayer(), event);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onSignChange(SignChangeEvent event) {
+        cancelIfRestricted(event.getPlayer(), event);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onArmorStandManipulate(PlayerArmorStandManipulateEvent event) {
+        cancelIfRestricted(event.getPlayer(), event);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onEntityMount(EntityMountEvent event) {
+        if (event.getEntity() instanceof Player player) {
+            cancelIfRestricted(player, event);
         }
     }
 

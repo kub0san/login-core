@@ -45,7 +45,7 @@ class PreAuthRestrictionListenerRestoreTest {
         Class.forName("org.sqlite.JDBC");
         connection = DriverManager.getConnection("jdbc:sqlite:" + database.toAbsolutePath());
         state = new AuthState();
-        listener = new PreAuthRestrictionListener(TestPlugin.create(), state, storage, Runnable::run, () -> true);
+        listener = new PreAuthRestrictionListener(TestPlugin.create(), state, storage, Runnable::run);
 
         storage.putLink("OldName", UUID, "OldName", "AUTO").get();
         storage.setClassification("OldName", "PREMIUM").get();
@@ -73,7 +73,7 @@ class PreAuthRestrictionListenerRestoreTest {
 
         assertFalse(storage.isRegistered("FreshName").join(), "a stolen token must not restore an account");
         assertFalse(state.isAuthenticated(TestUuids.of("FreshName")), "the player stays in password-only pre-auth");
-        assertTrue(listener.shouldRestrict(fresh));
+        assertTrue(listener.isRestricted(fresh));
         assertTrue(storage.findEvicted("squatter-token").join().isPresent(), "the real archive is untouched");
     }
 
@@ -112,18 +112,18 @@ class PreAuthRestrictionListenerRestoreTest {
     }
 
     @Test
-    void kickClearsPendingLoginPremiumCacheAndAuthState() throws Exception {
+    void kickClearsPendingLoginAndAuthStateForStoredPremium() throws Exception {
         storage.setClassification("PremiumGuy", "PREMIUM").get();
         Player premium = player("PremiumGuy", null);
         listener.onJoin(premium);
-        await(() -> state.isAuthenticated(TestUuids.of("premiumguy")));
+        state.authenticate(TestUuids.of("premiumguy"));
         assertTrue(listener.hasPendingLogin("PremiumGuy"));
 
         listener.onKick(premium);
 
         assertFalse(listener.hasPendingLogin("PremiumGuy"));
         assertFalse(state.isAuthenticated(TestUuids.of("PremiumGuy")));
-        assertTrue(listener.shouldRestrict(premium));
+        assertTrue(listener.isRestricted(premium));
     }
 
     private static void await(BooleanSupplier condition) throws InterruptedException {

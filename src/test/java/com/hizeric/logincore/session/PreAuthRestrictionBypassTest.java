@@ -5,31 +5,45 @@ import com.hizeric.logincore.TestUuids;
 import com.hizeric.logincore.storage.Storage;
 import io.papermc.paper.block.bed.BedEnterAction;
 import io.papermc.paper.block.bed.BedRuleResult;
+import io.papermc.paper.event.player.AsyncChatEvent;
+import net.kyori.adventure.text.Component;
+import org.bukkit.GameMode;
 import org.bukkit.Material;
 import org.bukkit.Server;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
+import org.bukkit.entity.ArmorStand;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Projectile;
 import org.bukkit.event.Cancellable;
 import org.bukkit.event.block.Action;
+import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent.DamageCause;
+import org.bukkit.event.entity.EntityMountEvent;
+import org.bukkit.event.entity.FoodLevelChangeEvent;
 import org.bukkit.event.hanging.HangingBreakByEntityEvent;
-import org.bukkit.event.player.AsyncPlayerChatEvent;
+import org.bukkit.event.player.PlayerArmorStandManipulateEvent;
 import org.bukkit.event.player.PlayerAttemptPickupItemEvent;
 import org.bukkit.event.player.PlayerBedEnterEvent;
 import org.bukkit.event.player.PlayerBucketEmptyEvent;
 import org.bukkit.event.player.PlayerBucketFillEvent;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
+import org.bukkit.event.player.PlayerEditBookEvent;
 import org.bukkit.event.player.PlayerFishEvent;
+import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerItemConsumeEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerPickupItemEvent;
+import org.bukkit.event.player.PlayerPortalEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
+import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.meta.BookMeta;
 import org.bukkit.event.vehicle.VehicleEnterEvent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -64,7 +78,7 @@ class PreAuthRestrictionBypassTest {
     void setUp() throws Exception {
         storage = new Storage(temporaryDirectory.resolve("bypass.db"));
         state = new AuthState();
-        listener = new PreAuthRestrictionListener(TestPlugin.create(), state, storage, Runnable::run, () -> true);
+        listener = new PreAuthRestrictionListener(TestPlugin.create(), state, storage, Runnable::run);
     }
 
     @AfterEach
@@ -123,8 +137,18 @@ class PreAuthRestrictionBypassTest {
             subject, subject, DamageCause.ENTITY_ATTACK, null, 1.0D);
         EntityDamageByEntityEvent projectileDamage = new EntityDamageByEntityEvent(
             projectile(subject), subject, DamageCause.PROJECTILE, null, 1.0D);
-        AsyncPlayerChatEvent chat = new AsyncPlayerChatEvent(false, subject, "hi", Set.of());
+        AsyncChatEvent chat = new AsyncChatEvent(true, subject, Set.of(), null,
+            Component.text("hi"), Component.text("hi"), null);
         PlayerCommandPreprocessEvent command = new PlayerCommandPreprocessEvent(subject, "/home");
+        PlayerEditBookEvent editBook = new PlayerEditBookEvent(subject, 0, bookMeta(), bookMeta(), false);
+        PlayerItemConsumeEvent itemConsume = new PlayerItemConsumeEvent(subject, null, EquipmentSlot.HAND);
+        FoodLevelChangeEvent foodLevel = new FoodLevelChangeEvent(subject, 20);
+        PlayerPortalEvent portal = new PlayerPortalEvent(subject, null, null);
+        PlayerGameModeChangeEvent gameMode = new PlayerGameModeChangeEvent(subject, GameMode.CREATIVE);
+        SignChangeEvent signChange = new SignChangeEvent(block(), subject, new String[]{"a", "b", "c", "d"});
+        PlayerArmorStandManipulateEvent armorStand = new PlayerArmorStandManipulateEvent(
+            subject, armorStand(), null, null, EquipmentSlot.HAND);
+        EntityMountEvent entityMount = new EntityMountEvent(subject, entity());
 
         List<Case> cases = List.of(
             new Case("move", move, active -> active.onMove(move)),
@@ -143,9 +167,17 @@ class PreAuthRestrictionBypassTest {
             new Case("vehicle enter", vehicleEnter, active -> active.onVehicleEnter(vehicleEnter)),
             new Case("entity damage", damage, active -> active.onEntityDamage(damage)),
             new Case("entity damage by entity", damageByEntity, active -> active.onEntityDamageByEntity(damageByEntity)),
-            new Case("projectile damage", projectileDamage, active -> active.onProjectileDamage(projectileDamage)),
+            new Case("projectile damage", projectileDamage, active -> active.onEntityDamageByEntity(projectileDamage)),
             new Case("chat", chat, active -> active.onChat(chat)),
-            new Case("command", command, active -> active.onCommand(command)));
+            new Case("command", command, active -> active.onCommand(command)),
+            new Case("edit book", editBook, active -> active.onEditBook(editBook)),
+            new Case("item consume", itemConsume, active -> active.onItemConsume(itemConsume)),
+            new Case("food level", foodLevel, active -> active.onFoodLevelChange(foodLevel)),
+            new Case("portal", portal, active -> active.onPortal(portal)),
+            new Case("game mode change", gameMode, active -> active.onGameModeChange(gameMode)),
+            new Case("sign change", signChange, active -> active.onSignChange(signChange)),
+            new Case("armor stand manipulate", armorStand, active -> active.onArmorStandManipulate(armorStand)),
+            new Case("entity mount", entityMount, active -> active.onEntityMount(entityMount)));
 
         for (Case testCase : cases) {
             testCase.handler().accept(listener);
@@ -158,6 +190,33 @@ class PreAuthRestrictionBypassTest {
             new Class<?>[]{BedEnterAction.class}, (self, method, args) ->
                 "canSleep".equals(method.getName())
                     ? BedRuleResult.ALLOWED : defaultValue(method.getReturnType()));
+    }
+
+    private static BookMeta bookMeta() {
+        return (BookMeta) Proxy.newProxyInstance(BookMeta.class.getClassLoader(), new Class<?>[]{BookMeta.class},
+            (self, method, args) -> switch (method.getName()) {
+                case "equals" -> self == args[0];
+                case "hashCode" -> System.identityHashCode(self);
+                default -> defaultValue(method.getReturnType());
+            });
+    }
+
+    private static ArmorStand armorStand() {
+        return (ArmorStand) Proxy.newProxyInstance(ArmorStand.class.getClassLoader(), new Class<?>[]{ArmorStand.class},
+            (self, method, args) -> switch (method.getName()) {
+                case "equals" -> self == args[0];
+                case "hashCode" -> System.identityHashCode(self);
+                default -> defaultValue(method.getReturnType());
+            });
+    }
+
+    private static Entity entity() {
+        return (Entity) Proxy.newProxyInstance(Entity.class.getClassLoader(), new Class<?>[]{Entity.class},
+            (self, method, args) -> switch (method.getName()) {
+                case "equals" -> self == args[0];
+                case "hashCode" -> System.identityHashCode(self);
+                default -> defaultValue(method.getReturnType());
+            });
     }
 
     private static Projectile projectile(Player shooter) {
