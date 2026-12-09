@@ -10,7 +10,6 @@ import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -46,7 +45,7 @@ class LookupCacheLeaderTimeoutTest {
     }
 
     @Test
-    void followerReceivesCompletionExceptionWhenLeaderTimesOut() throws Exception {
+    void followerReceivesUnknownLookupTimeoutWhenLeaderTimesOut() throws Exception {
         try (BlockingLookup lookup = new BlockingLookup()) {
             LookupCache cache = new LookupCache();
             MojangClient client = lookup.client(cache, Duration.ofSeconds(1));
@@ -55,10 +54,11 @@ class LookupCacheLeaderTimeoutTest {
             assertTrue(lookup.entered.await(3, TimeUnit.SECONDS));
             assertNotNull(cache.getInFlight("timeout-follower"));
 
+            AtomicReference<LookupResult> followerResult = new AtomicReference<>();
             AtomicReference<Throwable> followerError = new AtomicReference<>();
             Thread follower = new Thread(() -> {
                 try {
-                    client.lookupName("timeout-follower");
+                    followerResult.set(client.lookupName("timeout-follower"));
                 } catch (Throwable t) {
                     followerError.set(t);
                 }
@@ -67,10 +67,10 @@ class LookupCacheLeaderTimeoutTest {
             follower.join(5_000);
 
             assertFalse(follower.isAlive(), "follower must not block indefinitely");
-            Throwable error = followerError.get();
-            assertNotNull(error);
-            assertInstanceOf(CompletionException.class, error);
-            assertInstanceOf(TimeoutException.class, error.getCause());
+            assertNull(followerError.get(), "follower must not throw when the leader times out");
+            assertNotNull(followerResult.get());
+            assertEquals(LookupResult.Type.UNKNOWN, followerResult.get().type());
+            assertEquals("lookup-timeout", followerResult.get().reason());
             awaitEviction(cache, "timeout-follower");
         }
     }

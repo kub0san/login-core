@@ -21,6 +21,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
 public final class MojangClient {
@@ -31,6 +32,8 @@ public final class MojangClient {
     private static final Duration NEGATIVE_TTL = Duration.ofMinutes(10);
     private static final Duration UNKNOWN_TTL = Duration.ofSeconds(30);
     private static final Duration DEFAULT_LEADER_TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration DEFAULT_BACKOFF = Duration.ofSeconds(15);
+    private static final long MAX_BACKOFF_SECONDS = 60;
 
     private final HttpClient httpClient;
     private final String primaryLookupUrl;
@@ -43,6 +46,7 @@ public final class MojangClient {
     private final LongAdder cacheHits = new LongAdder();
     private final LongAdder httpRequests = new LongAdder();
     private final LongAdder rateLimitedResponses = new LongAdder();
+    private final AtomicLong backoffUntilNanos = new AtomicLong(System.nanoTime());
 
     public MojangClient() {
         this(
@@ -95,15 +99,19 @@ public final class MojangClient {
             return cached.get();
         }
 
+        if (isBackingOff()) {
+            return LookupResult.unknown("backoff");
+        }
+
         CompletableFuture<LookupResult> existingFlight = lookupCache.getInFlight(normalizedName);
         if (existingFlight != null) {
-            return existingFlight.join();
+            return joinFlight(existingFlight);
         }
 
         CompletableFuture<LookupResult> inFlight = new CompletableFuture<>();
         CompletableFuture<LookupResult> other = lookupCache.putIfAbsentInFlight(normalizedName, inFlight);
         if (other != null) {
-            return other.join();
+            return joinFlight(other);
         }
 
         // Bound the shared flight so followers can never join a future the leader abandoned.
@@ -117,8 +125,8 @@ public final class MojangClient {
         try {
             String bucket = RateBudget.normalizeIp(remoteIp);
             if (!rateBudget.tryConsumeForIp(bucket)) {
-                return completeAsLeader(normalizedName, inFlight,
-                    LookupResult.unknown("ip-budget-exhausted"), UNKNOWN_TTL);
+                // Per-IP exhaustion must not poison the shared name cache; the finally completes/evicts the flight.
+                return LookupResult.unknown("ip-budget-exhausted");
             }
             LookupResult result = performLookup(normalizedName);
             return completeAsLeader(normalizedName, inFlight, result, ttlFor(result));
@@ -151,8 +159,39 @@ public final class MojangClient {
         if (!inFlight.complete(result)) {
             return LookupResult.unknown("lookup-timeout");
         }
-        lookupCache.put(normalizedName, result, ttl);
+        // Transient rate-limit outcomes are short-lived; caching them would outlive the backoff window.
+        if (!"backoff".equals(result.reason()) && !"http-status-429".equals(result.reason())) {
+            lookupCache.put(normalizedName, result, ttl);
+        }
         return result;
+    }
+
+    /** Followers must see UNKNOWN, never the leader's timeout as a CompletionException. */
+    private static LookupResult joinFlight(CompletableFuture<LookupResult> flight) {
+        return flight.exceptionally(ex -> LookupResult.unknown("lookup-timeout")).join();
+    }
+
+    private boolean isBackingOff() {
+        return System.nanoTime() - backoffUntilNanos.get() < 0;
+    }
+
+    private void triggerBackoff(String retryAfterHeader) {
+        long until = System.nanoTime() + backoffDuration(retryAfterHeader).toNanos();
+        backoffUntilNanos.accumulateAndGet(until, Math::max);
+    }
+
+    private static Duration backoffDuration(String retryAfterHeader) {
+        if (retryAfterHeader != null) {
+            try {
+                long seconds = Long.parseLong(retryAfterHeader.trim());
+                if (seconds >= 0) {
+                    return Duration.ofSeconds(Math.min(seconds, MAX_BACKOFF_SECONDS));
+                }
+            } catch (NumberFormatException ignored) {
+                // Non-numeric Retry-After (e.g. HTTP-date) falls back to the default.
+            }
+        }
+        return DEFAULT_BACKOFF;
     }
 
     private static boolean isTimedOut(CompletableFuture<LookupResult> inFlight) {
@@ -181,6 +220,9 @@ public final class MojangClient {
         if (name == null || name.isBlank() || serverHash == null || serverHash.isBlank()) {
             return SessionResult.unknown("invalid-request");
         }
+        if (isBackingOff()) {
+            return SessionResult.unknown("backoff");
+        }
         if (!rateBudget.tryConsumeGlobal()) {
             return SessionResult.unknown("budget-exhausted");
         }
@@ -201,6 +243,7 @@ public final class MojangClient {
             if (response.statusCode() != 200) {
                 if (response.statusCode() == 429) {
                     rateLimitedResponses.increment();
+                    triggerBackoff(response.headers().firstValue("Retry-After").orElse(null));
                 }
                 return SessionResult.unknown("http-status-" + response.statusCode());
             }
@@ -225,6 +268,9 @@ public final class MojangClient {
     }
 
     private LookupResult requestLookup(String template, String normalizedName) throws InterruptedException {
+        if (isBackingOff()) {
+            return LookupResult.unknown("backoff");
+        }
         if (!rateBudget.tryConsumeGlobal()) {
             return LookupResult.unknown("budget-exhausted");
         }
@@ -253,6 +299,7 @@ public final class MojangClient {
             }
             if (statusCode == 429) {
                 rateLimitedResponses.increment();
+                triggerBackoff(response.headers().firstValue("Retry-After").orElse(null));
             }
             return LookupResult.unknown("http-status-" + statusCode);
         } catch (IOException | IllegalArgumentException ex) {

@@ -288,6 +288,133 @@ public class MojangClientTest {
     }
 
     @Test
+    void ipBudgetExhaustionDoesNotPoisonSharedNameCache() throws Exception {
+        HttpServer server = createServer(404, "not found");
+        LookupCache cache = new LookupCache();
+        MojangClient client = new MojangClient(
+            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build(),
+            "http://localhost:" + server.getAddress().getPort() + "/lookup/%s",
+            null,
+            cache,
+            new RateBudget(100, Duration.ofMinutes(10), 1, Duration.ofMinutes(1)));
+
+        assertEquals(LookupResult.Type.NOT_PREMIUM, client.lookupName("first-name", "10.0.0.1").type());
+
+        LookupResult exhausted = client.lookupName("shared-name", "10.0.0.1");
+        assertEquals(LookupResult.Type.UNKNOWN, exhausted.type());
+        assertEquals("ip-budget-exhausted", exhausted.reason());
+        assertTrue(cache.get("shared-name").isEmpty(), "ip exhaustion must not write a cached UNKNOWN");
+
+        LookupResult fromOtherIp = client.lookupName("shared-name", "10.0.0.2");
+        assertEquals(LookupResult.Type.NOT_PREMIUM, fromOtherIp.type());
+        assertEquals(2, client.metrics().httpRequests());
+    }
+
+    @Test
+    void lookup429WithoutRetryAfterBacksOffLookupsAndSessionChecks() throws Exception {
+        AtomicInteger requestCount = new AtomicInteger();
+        HttpServer server = createRateLimitedServer(requestCount);
+        MojangClient client = clientFor(server, "/lookup/%s", null, "/session");
+
+        LookupResult first = client.lookupName("alpha");
+        assertEquals(LookupResult.Type.UNKNOWN, first.type());
+        assertEquals("http-status-429", first.reason());
+        assertEquals(1, client.metrics().rateLimitedResponses());
+
+        LookupResult second = client.lookupName("beta");
+        assertEquals(LookupResult.Type.UNKNOWN, second.type());
+        assertEquals("backoff", second.reason());
+
+        MojangClient.SessionResult session = client.hasJoined("alpha", "hash");
+        assertEquals(MojangClient.SessionStatus.UNKNOWN, session.status());
+        assertEquals("backoff", session.reason());
+
+        assertEquals(1, requestCount.get());
+        assertEquals(1, client.metrics().httpRequests());
+        assertEquals(1, client.metrics().rateLimitedResponses());
+    }
+
+    @Test
+    void hasJoined429TriggersBackoffForLookups() throws Exception {
+        AtomicInteger requestCount = new AtomicInteger();
+        HttpServer server = createRateLimitedServer(requestCount);
+        MojangClient client = clientFor(server, "/lookup/%s", null, "/session");
+
+        MojangClient.SessionResult session = client.hasJoined("alpha", "hash");
+        assertEquals(MojangClient.SessionStatus.UNKNOWN, session.status());
+        assertEquals("http-status-429", session.reason());
+        assertEquals(1, client.metrics().rateLimitedResponses());
+
+        LookupResult lookup = client.lookupName("beta");
+        assertEquals(LookupResult.Type.UNKNOWN, lookup.type());
+        assertEquals("backoff", lookup.reason());
+        assertEquals(1, requestCount.get());
+        assertEquals(1, client.metrics().httpRequests());
+    }
+
+    @Test
+    void retryAfterHeaderSetsBackoffAndLookupRetriesAfterExpiry() throws Exception {
+        AtomicInteger requestCount = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.createContext("/lookup", exchange -> {
+            int request = requestCount.incrementAndGet();
+            byte[] payload;
+            if (request == 1) {
+                exchange.getResponseHeaders().set("Retry-After", "1");
+                payload = "too many requests".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(429, payload.length);
+            } else {
+                payload = "{\"name\":\"Gamma\",\"id\":\"069a79f444e94726a5befca90e38a0e1\"}"
+                    .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, payload.length);
+            }
+            try (OutputStream body = exchange.getResponseBody()) {
+                body.write(payload);
+            }
+        });
+        server.start();
+        servers.add(server);
+        MojangClient client = new MojangClient(
+            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build(),
+            "http://localhost:" + server.getAddress().getPort() + "/lookup/%s",
+            null,
+            new LookupCache(),
+            new RateBudget(100, Duration.ofMinutes(10), 10, Duration.ofMinutes(1)));
+
+        LookupResult first = client.lookupName("gamma");
+        assertEquals(LookupResult.Type.UNKNOWN, first.type());
+        assertEquals("http-status-429", first.reason());
+        assertEquals(1, client.metrics().rateLimitedResponses());
+
+        LookupResult duringBackoff = client.lookupName("delta");
+        assertEquals(LookupResult.Type.UNKNOWN, duringBackoff.type());
+        assertEquals("backoff", duringBackoff.reason());
+        assertEquals(1, requestCount.get());
+
+        Thread.sleep(1500);
+
+        LookupResult afterExpiry = client.lookupName("delta");
+        assertEquals(LookupResult.Type.PREMIUM, afterExpiry.type());
+        assertEquals(2, requestCount.get());
+        assertEquals(1, client.metrics().rateLimitedResponses());
+    }
+
+    private HttpServer createRateLimitedServer(AtomicInteger requestCount) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.createContext("/", exchange -> {
+            requestCount.incrementAndGet();
+            byte[] payload = "too many requests".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(429, payload.length);
+            try (OutputStream body = exchange.getResponseBody()) {
+                body.write(payload);
+            }
+        });
+        server.start();
+        servers.add(server);
+        return server;
+    }
+
+    @Test
     void rateBudgetStopsLookupsAfterLimit() {
         RateBudget rateBudget = new RateBudget(2, Duration.ofMinutes(10), 1, Duration.ofMinutes(1));
 
