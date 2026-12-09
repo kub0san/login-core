@@ -51,6 +51,8 @@ class ChangepasswordCommandTest {
 
         assertFalse(storage.verifyPassword("OfflineGuy", "secret12").get());
         assertTrue(storage.verifyPassword("OFFLINEGUY", "newsecret").get());
+        assertTrue(storage.authmeToken("OfflineGuy").get().isEmpty(),
+            "a password change clears the stable account token");
         assertTrue(player.said("password changed"), player.transcript());
     }
 

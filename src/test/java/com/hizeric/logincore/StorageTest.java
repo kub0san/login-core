@@ -1,5 +1,6 @@
 package com.hizeric.logincore;
 
+import com.hizeric.logincore.session.AccountCookie;
 import com.hizeric.logincore.storage.Storage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -9,6 +10,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -18,15 +21,20 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ForkJoinPool;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -34,6 +42,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class StorageTest {
 
     private static final String UUID = "069a79f4-44e9-4726-a5be-fca90e38a0e1";
+    private static final InetSocketAddress ADDRESS =
+        new InetSocketAddress(InetAddress.getLoopbackAddress(), 25566);
 
     @TempDir
     Path temporaryDirectory;
@@ -403,12 +413,16 @@ class StorageTest {
             assertEquals(UUID, authmeString(connection, "newname", "playerUUID"));
             assertNotEquals(77L, authmeRegdate(connection, "newname"), "the premium row is new, not the squat");
 
-            Storage.EvictedAccount evicted = storage.findEvicted("squatter-token").get().orElseThrow();
-            assertEquals("squatter-token", evicted.token());
-            assertEquals("newname", evicted.oldUsername());
-            assertEquals("squatter-hash", evicted.password());
-            assertEquals(77L, evicted.regdate());
-            assertEquals("NewName", evicted.realname());
+            try (Statement statement = connection.createStatement();
+                 ResultSet evicted = statement.executeQuery(
+                     "SELECT token, old_username, password, regdate, realname FROM evicted_accounts")) {
+                assertTrue(evicted.next(), "the squatter account must be archived");
+                assertEquals("squatter-token", evicted.getString("token"));
+                assertEquals("newname", evicted.getString("old_username"));
+                assertEquals("squatter-hash", evicted.getString("password"));
+                assertEquals(77L, evicted.getLong("regdate"));
+                assertEquals("NewName", evicted.getString("realname"));
+            }
         }
     }
 
@@ -499,20 +513,22 @@ class StorageTest {
     void restoreEvictedBringsBackPasswordAndRegdate() throws Exception {
         Path database = temporaryDirectory.resolve("restore.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {
-            insertAuthme(connection, "NewName", "squatter-hash", 77L, "NewName", "squatter-token");
+            insertAuthme(connection, "NewName", "squatter-hash", 77L, "NewName", "placeholder-token");
             storage.setClassification("NewName", "OFFLINE").get();
+            String raw = storage.issueRestoreToken("NewName", ADDRESS).get().orElseThrow();
             assertEquals(Storage.RenameMigrationResult.COMMITTED,
                 storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get());
 
             assertEquals(Storage.RestoreResult.RESTORED,
-                storage.restoreEvicted("squatter-token", "Returning").get());
+                storage.restoreEvicted(raw, "Returning", "Returning", ADDRESS).get());
 
             assertEquals("squatter-hash", authmeString(connection, "returning", "password"));
             assertEquals(77L, authmeRegdate(connection, "returning"));
-            assertEquals("squatter-token", authmeString(connection, "returning", "account_token"));
+            assertEquals(AccountCookie.hash(raw), authmeString(connection, "returning", "account_token"));
             assertEquals(offlineUuid("Returning"), authmeString(connection, "returning", "playerUUID"));
             assertEquals("OFFLINE", storage.classification("Returning").get().orElseThrow());
-            assertTrue(storage.findEvicted("squatter-token").get().isEmpty(), "the archive row must be consumed");
+            assertTrue(storage.findEvicted(raw, "Returning", ADDRESS).get().isEmpty(),
+                "the archive row must be consumed");
         }
     }
 
@@ -524,19 +540,20 @@ class StorageTest {
             insertAuthme(connection, "Taken", "taken-hash", 12L, "Taken", "taken-token");
             storage.setClassification("NewName", "OFFLINE").get();
             storage.setClassification("PremiumName", "PREMIUM").get();
+            String raw = storage.issueRestoreToken("NewName", ADDRESS).get().orElseThrow();
             assertEquals(Storage.RenameMigrationResult.COMMITTED,
                 storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get());
 
             assertEquals(Storage.RestoreResult.COLLISION,
-                storage.restoreEvicted("squatter-token", "Taken").get());
+                storage.restoreEvicted(raw, "Taken", "Taken", ADDRESS).get());
             assertEquals(Storage.RestoreResult.COLLISION,
-                storage.restoreEvicted("squatter-token", "PremiumName").get());
-            assertTrue(storage.findEvicted("squatter-token").get().isPresent(),
+                storage.restoreEvicted(raw, "PremiumName", "PremiumName", ADDRESS).get());
+            assertTrue(storage.findEvicted(raw, "Returning", ADDRESS).get().isPresent(),
                 "a collision must keep the archived account intact");
             assertEquals("taken-hash", authmeString(connection, "taken", "password"));
 
             assertEquals(Storage.RestoreResult.NOT_FOUND,
-                storage.restoreEvicted("unknown-token", "FreshName").get());
+                storage.restoreEvicted("unknown-token", "FreshName", "FreshName", ADDRESS).get());
             assertFalse(storage.isRegistered("FreshName").get());
         }
     }
@@ -545,18 +562,20 @@ class StorageTest {
     void restoreEvictedTreatsClassificationWithoutAuthmeAsCollision() throws Exception {
         Path database = temporaryDirectory.resolve("restore-classification-only.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {
-            insertAuthme(connection, "NewName", "squatter-hash", 77L, "NewName", "squatter-token");
+            insertAuthme(connection, "NewName", "squatter-hash", 77L, "NewName", "placeholder-token");
             storage.setClassification("NewName", "OFFLINE").get();
+            String raw = storage.issueRestoreToken("NewName", ADDRESS).get().orElseThrow();
             assertEquals(Storage.RenameMigrationResult.COMMITTED,
                 storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get());
 
             storage.setClassification("Returning", "OFFLINE").get();
             assertEquals(Storage.RestoreResult.COLLISION,
-                storage.restoreEvicted("squatter-token", "Returning").get());
+                storage.restoreEvicted(raw, "Returning", "Returning", ADDRESS).get());
 
             assertFalse(storage.isRegistered("Returning").get(), "the rolled-back authme insert must not persist");
             assertEquals("OFFLINE", storage.classification("Returning").get().orElseThrow());
-            assertTrue(storage.findEvicted("squatter-token").get().isPresent(), "the archive must survive");
+            assertTrue(storage.findEvicted(raw, "Returning", ADDRESS).get().isPresent(),
+                "the archive must survive");
         }
     }
 
@@ -692,6 +711,183 @@ class StorageTest {
                 "a second startup must not overwrite the token");
         }
         assertEquals(1, backups(database).size(), "a second startup must not take another backup");
+    }
+
+    @Test
+    void verifyPasswordRunsBcryptOffTheSqliteThread() throws Exception {
+        List<String> threads = Collections.synchronizedList(new ArrayList<>());
+        Executor recording = runnable -> ForkJoinPool.commonPool().execute(() -> {
+            threads.add(Thread.currentThread().getName());
+            runnable.run();
+        });
+        try (Storage storage = new Storage(temporaryDirectory.resolve("verify-thread.db"),
+             Duration.ofDays(7), recording)) {
+            assertTrue(storage.registerPlayer("ThreadGuy", "hunter2").get());
+            threads.clear();
+
+            assertTrue(storage.verifyPassword("ThreadGuy", "hunter2").get());
+            assertFalse(storage.verifyPassword("ThreadGuy", "wrongpass").get());
+            assertTrue(storage.changePassword("ThreadGuy", "hunter2", "newsecret").get());
+
+            assertFalse(threads.isEmpty(), "BCrypt must run on the injected workers executor");
+            assertTrue(threads.stream().noneMatch("login-core-SQLite"::equals),
+                "BCrypt must not run on the SQLite thread: " + threads);
+            assertTrue(storage.verifyPassword("ThreadGuy", "newsecret").get());
+        }
+    }
+
+    @Test
+    void changePasswordClearsAccountTokenAndConsumesLiveTokens() throws Exception {
+        Path database = temporaryDirectory.resolve("change-password-atomic.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("Changer", "secret12").get());
+            String raw = storage.issueRestoreToken("Changer", ADDRESS).get().orElseThrow();
+            String tokenHash = AccountCookie.hash(raw);
+
+            assertFalse(storage.changePassword("Changer", "wrongold", "newsecret").get(),
+                "a wrong old password changes nothing");
+            assertTrue(storage.verifyPassword("Changer", "secret12").get());
+            assertEquals(tokenHash, authmeString(connection, "changer", "account_token"));
+            assertFalse(tokenConsumed(connection, tokenHash), "the live token survives a rejected change");
+
+            assertTrue(storage.changePassword("Changer", "secret12", "newsecret").get());
+
+            assertFalse(storage.verifyPassword("Changer", "secret12").get());
+            assertTrue(storage.verifyPassword("Changer", "newsecret").get());
+            assertNull(authmeString(connection, "changer", "account_token"),
+                "the stable account token is cleared");
+            assertTrue(tokenConsumed(connection, tokenHash), "the live restore token is consumed");
+        }
+    }
+
+    @Test
+    void changePasswordRollsBackEverythingOnSqlFailure() throws Exception {
+        Path database = temporaryDirectory.resolve("change-password-rollback.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("Changer", "secret12").get());
+            String raw = storage.issueRestoreToken("Changer", ADDRESS).get().orElseThrow();
+            String tokenHash = AccountCookie.hash(raw);
+
+            Connection real = storageConnection(storage);
+            Connection failing = (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class}, (proxy, method, args) -> {
+                    if ("commit".equals(method.getName())) {
+                        throw new SQLException("forced commit failure");
+                    }
+                    try {
+                        return method.invoke(real, args);
+                    } catch (InvocationTargetException ex) {
+                        throw ex.getCause();
+                    }
+                });
+            Field field = Storage.class.getDeclaredField("connection");
+            field.setAccessible(true);
+            field.set(storage, failing);
+
+            assertThrows(CompletionException.class,
+                () -> storage.changePassword("Changer", "secret12", "newsecret").join());
+            field.set(storage, real); // let the assertions and close() use the real connection
+
+            assertTrue(storage.verifyPassword("Changer", "secret12").get(),
+                "the rolled-back change must keep the old password");
+            assertFalse(storage.verifyPassword("Changer", "newsecret").get());
+            assertEquals(tokenHash, authmeString(connection, "changer", "account_token"),
+                "the rolled-back change must keep the account token");
+            assertFalse(tokenConsumed(connection, tokenHash),
+                "the rolled-back change must not consume the restore token");
+            assertTrue(real.getAutoCommit(), "the wrapper must restore the prior auto-commit state");
+        }
+    }
+
+    @Test
+    void renameConsumesLiveNewNameTokensExceptEvictedRecoveryToken() throws Exception {
+        Path database = temporaryDirectory.resolve("rename-token-cleanup.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            storage.putLink("OldName", UUID, "OldName", "AUTO").get();
+            storage.setClassification("OldName", "PREMIUM").get();
+            insertAuthme(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
+            insertAuthme(connection, "NewName", "squatter-hash", 77L, "NewName", "placeholder-token");
+            storage.setClassification("NewName", "OFFLINE").get();
+            String oldRaw = storage.issueRestoreToken("OldName", ADDRESS).get().orElseThrow();
+            String recoveryRaw = storage.issueRestoreToken("NewName", ADDRESS).get().orElseThrow();
+            // A second live token for the new name that does not back the eviction archive.
+            try (Statement statement = connection.createStatement()) {
+                statement.executeUpdate("INSERT INTO restore_tokens "
+                    + "(token_hash, name_lower, remote_ip, created_at, expires_at) "
+                    + "VALUES ('extra-live-token-hash', 'newname', '127.0.0.1', 0, 9999999999999)");
+            }
+
+            assertEquals(Storage.RenameMigrationResult.COMMITTED,
+                storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get());
+
+            assertFalse(tokenConsumed(connection, AccountCookie.hash(recoveryRaw)),
+                "the evicted squatter's recovery token must survive the rename");
+            assertTrue(storage.findEvicted(recoveryRaw, "Returning", ADDRESS).get().isPresent(),
+                "the recovery token must still restore the evicted account");
+            assertTrue(tokenConsumed(connection, "extra-live-token-hash"),
+                "other live tokens for the new name are consumed");
+            assertFalse(tokenConsumed(connection, AccountCookie.hash(oldRaw)),
+                "tokens for the old name are untouched");
+        }
+    }
+
+    @Test
+    void renameRollbackLeavesRestoreTokensUntouched() throws Exception {
+        Path database = temporaryDirectory.resolve("rename-token-rollback.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            storage.putLink("OldName", UUID, "OldName", "AUTO").get();
+            storage.setClassification("OldName", "PREMIUM").get();
+            insertAuthme(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
+            insertAuthme(connection, "NewName", "squatter-hash", 77L, "NewName", "placeholder-token");
+            storage.setClassification("NewName", "OFFLINE").get();
+            String oldRaw = storage.issueRestoreToken("OldName", ADDRESS).get().orElseThrow();
+            String recoveryRaw = storage.issueRestoreToken("NewName", ADDRESS).get().orElseThrow();
+
+            Connection real = storageConnection(storage);
+            Connection failing = (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class}, (proxy, method, args) -> {
+                    if ("commit".equals(method.getName())) {
+                        throw new SQLException("forced commit failure");
+                    }
+                    try {
+                        return method.invoke(real, args);
+                    } catch (InvocationTargetException ex) {
+                        throw ex.getCause();
+                    }
+                });
+            Field field = Storage.class.getDeclaredField("connection");
+            field.setAccessible(true);
+            field.set(storage, failing);
+
+            assertThrows(CompletionException.class,
+                () -> storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").join());
+            field.set(storage, real); // let the assertions and close() use the real connection
+
+            assertEquals(0, countConsumedTokens(connection),
+                "a rolled-back rename must not consume any restore token");
+            assertFalse(tokenConsumed(connection, AccountCookie.hash(oldRaw)));
+            assertFalse(tokenConsumed(connection, AccountCookie.hash(recoveryRaw)));
+            assertEquals(UUID, storage.link("OldName").get().orElseThrow().mojangUuid());
+            assertEquals("squatter-hash", authmeString(connection, "newname", "password"));
+        }
+    }
+
+    private static boolean tokenConsumed(Connection connection, String tokenHash) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT consumed_at FROM restore_tokens WHERE token_hash = ?")) {
+            statement.setString(1, tokenHash);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() && result.getObject(1) != null;
+            }
+        }
+    }
+
+    private static int countConsumedTokens(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement();
+             ResultSet result = statement.executeQuery(
+                 "SELECT COUNT(*) FROM restore_tokens WHERE consumed_at IS NOT NULL")) {
+            return result.next() ? result.getInt(1) : 0;
+        }
     }
 
     private static void insertAuthme(Connection connection, String name, String password, long regdate,

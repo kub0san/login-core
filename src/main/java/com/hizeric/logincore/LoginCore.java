@@ -106,8 +106,9 @@ public final class LoginCore extends JavaPlugin {
         }
 
         try {
-            storage = new Storage(getDataFolder().toPath().resolve("authme.db"));
             workers = newWorkerPool(getLogger());
+            storage = new Storage(getDataFolder().toPath().resolve("authme.db"),
+                Duration.ofDays(7), workers);
 
             AuthState authState = new AuthState();
             VerifiedSessions verifiedSessions = new VerifiedSessions();

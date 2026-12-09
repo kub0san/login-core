@@ -37,6 +37,7 @@ class PreAuthRestrictionListenerRestoreTest {
     private Connection connection;
     private AuthState state;
     private PreAuthRestrictionListener listener;
+    private String squatterRawToken;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -56,6 +57,7 @@ class PreAuthRestrictionListenerRestoreTest {
             statement.executeUpdate();
         }
         storage.setClassification("squatter", "OFFLINE").get();
+        squatterRawToken = storage.issueRestoreToken("squatter", ADDRESS).get().orElseThrow();
         assertEquals(Storage.RenameMigrationResult.COMMITTED,
             storage.migratePremiumRename("OldName", "squatter", UUID, "new-token").get());
     }
@@ -74,18 +76,20 @@ class PreAuthRestrictionListenerRestoreTest {
         assertFalse(storage.isRegistered("FreshName").join(), "a stolen token must not restore an account");
         assertFalse(state.isAuthenticated(TestUuids.of("FreshName")), "the player stays in password-only pre-auth");
         assertTrue(listener.isRestricted(fresh));
-        assertTrue(storage.findEvicted("squatter-token").join().isPresent(), "the real archive is untouched");
+        assertTrue(storage.findEvicted(squatterRawToken, "Returning", ADDRESS).join().isPresent(),
+            "the real archive is untouched");
     }
 
     @Test
     void validTokenRestoresOnceAndReplayReturnsNotFound() throws Exception {
-        listener.onJoin(player("Returning", "squatter-token"));
+        listener.onJoin(player("Returning", squatterRawToken));
 
         await(() -> storage.isRegistered("Returning").join());
         assertEquals("squatter-hash", storage.authmePassword("Returning").join().orElseThrow());
-        assertTrue(storage.findEvicted("squatter-token").join().isEmpty(), "the token is consumed");
+        assertTrue(storage.findEvicted(squatterRawToken, "Returning", ADDRESS).join().isEmpty(),
+            "the token is consumed");
         assertEquals(Storage.RestoreResult.NOT_FOUND,
-            storage.restoreEvicted("squatter-token", "Returning", "Returning", ADDRESS).join(),
+            storage.restoreEvicted(squatterRawToken, "Returning", "Returning", ADDRESS).join(),
             "a replay must not restore again");
     }
 

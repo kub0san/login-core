@@ -23,8 +23,10 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 
@@ -33,9 +35,8 @@ public final class Storage implements AutoCloseable {
     private static final int CURRENT_SCHEMA_VERSION = 4;
     private static final Duration DEFAULT_RESTORE_TTL = Duration.ofDays(7);
     private static final Logger LOGGER = Logger.getLogger(Storage.class.getName());
-    // shortcut: legacy raw tokens stay restorable for one release; set to false to close the grace window.
-    private static final boolean LEGACY_TOKENS_ALLOWED = true;
 
+    private final Executor workers;
     private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "login-core-SQLite");
         thread.setDaemon(true);
@@ -46,11 +47,18 @@ public final class Storage implements AutoCloseable {
     private Connection connection;
 
     public Storage(Path databasePath) throws SQLException, IOException {
-        this(databasePath, DEFAULT_RESTORE_TTL);
+        this(databasePath, DEFAULT_RESTORE_TTL, ForkJoinPool.commonPool());
     }
 
     /** TTL is injectable so token expiry can be tuned without a config-file change. */
     public Storage(Path databasePath, Duration restoreTokenTtl) throws SQLException, IOException {
+        this(databasePath, restoreTokenTtl, ForkJoinPool.commonPool());
+    }
+
+    /** Workers run BCrypt password work off the single SQLite thread. */
+    public Storage(Path databasePath, Duration restoreTokenTtl, Executor workers)
+        throws SQLException, IOException {
+        this.workers = workers == null ? ForkJoinPool.commonPool() : workers;
         this.restoreTokenTtl = restoreTokenTtl;
         this.databasePath = databasePath.toAbsolutePath();
         Path parent = databasePath.toAbsolutePath().getParent();
@@ -515,7 +523,10 @@ public final class Storage implements AutoCloseable {
         return ex.getMessage() != null && ex.getMessage().toLowerCase(Locale.ROOT).contains("unique");
     }
 
-    /** Verifies a plain password against the stored BCrypt hash. Returns false if no account or unsupported hash. */
+    /**
+     * Verifies a plain password against the stored BCrypt hash. Returns false if no account or
+     * unsupported hash. Only the hash lookup runs on the SQLite thread; BCrypt runs on workers.
+     */
     public CompletableFuture<Boolean> verifyPassword(String name, String password) {
         if (name == null || name.isBlank() || password == null) {
             return CompletableFuture.completedFuture(false);
@@ -525,14 +536,11 @@ public final class Storage implements AutoCloseable {
                     "SELECT password FROM authme WHERE username = ? COLLATE NOCASE")) {
                 statement.setString(1, normalize(name));
                 try (ResultSet result = statement.executeQuery()) {
-                    if (!result.next()) {
-                        return false;
-                    }
-                    String hash = result.getString(1);
-                    return com.hizeric.logincore.authme.AuthMePasswords.verify(password, hash);
+                    return result.next() ? result.getString(1) : null;
                 }
             }
-        });
+        }).thenApplyAsync(
+            hash -> com.hizeric.logincore.authme.AuthMePasswords.verify(password, hash), workers);
     }
 
     /** Marks an account as logged in. */
@@ -560,7 +568,11 @@ public final class Storage implements AutoCloseable {
         });
     }
 
-    /** Changes password after verifying the old one. Returns false if old password is wrong or account missing. */
+    /**
+     * Changes password after verifying the old one. Returns false if old password is wrong or
+     * account missing. The password update, account-token clear and live restore-token
+     * consumption commit together or not at all.
+     */
     public CompletableFuture<Boolean> changePassword(String name, String oldPassword, String newPassword) {
         if (name == null || name.isBlank() || oldPassword == null || newPassword == null
                 || newPassword.isBlank()) {
@@ -570,16 +582,32 @@ public final class Storage implements AutoCloseable {
             if (!ok) {
                 return CompletableFuture.completedFuture(false);
             }
-            String hash = com.hizeric.logincore.authme.BCrypt.gensalt(12);
-            String hashed = com.hizeric.logincore.authme.BCrypt.hashpw(newPassword, hash);
-            return submit(() -> {
-                try (PreparedStatement statement = connection.prepareStatement(
-                        "UPDATE authme SET password = ? WHERE username = ? COLLATE NOCASE")) {
-                    statement.setString(1, hashed);
-                    statement.setString(2, normalize(name));
-                    return statement.executeUpdate() > 0;
-                }
-            });
+            return CompletableFuture.supplyAsync(() -> hashPassword(newPassword), workers)
+                .thenCompose(hashed -> submit(() -> inTransaction(() -> {
+                    long now = Instant.now().toEpochMilli();
+                    int updated;
+                    try (PreparedStatement statement = connection.prepareStatement(
+                            "UPDATE authme SET password = ?, account_token = NULL "
+                                + "WHERE username = ? COLLATE NOCASE")) {
+                        statement.setString(1, hashed);
+                        statement.setString(2, normalize(name));
+                        updated = statement.executeUpdate();
+                    }
+                    if (updated == 0) {
+                        connection.rollback();
+                        return false;
+                    }
+                    try (PreparedStatement statement = connection.prepareStatement("""
+                        UPDATE restore_tokens SET consumed_at = ?
+                        WHERE name_lower = ? AND consumed_at IS NULL AND replaced_by IS NULL
+                        """)) {
+                        statement.setLong(1, now);
+                        statement.setString(2, classificationKey(name));
+                        statement.executeUpdate();
+                    }
+                    connection.commit();
+                    return true;
+                })));
         });
     }
 
@@ -742,20 +770,26 @@ public final class Storage implements AutoCloseable {
                 statement.setString(6, newToken);
                 statement.executeUpdate();
             }
+            // The premium identity now owns newKey: live restore tokens for it must not
+            // restore over the premium account, except the evicted squatter's recovery token.
+            try (PreparedStatement statement = connection.prepareStatement("""
+                UPDATE restore_tokens SET consumed_at = ?
+                WHERE name_lower = ? AND consumed_at IS NULL AND replaced_by IS NULL
+                  AND token_hash NOT IN (SELECT token FROM evicted_accounts)
+                """)) {
+                statement.setLong(1, now);
+                statement.setString(2, newKey);
+                statement.executeUpdate();
+            }
             connection.commit();
             return RenameMigrationResult.COMMITTED;
         }));
     }
 
-    /** Legacy/test overload: looks up a raw archived token without binding checks. */
-    public CompletableFuture<Optional<EvictedAccount>> findEvicted(String token) {
-        return submit(() -> findEvictedByKey(token));
-    }
-
     /**
      * Hashes the cookie token and verifies its restore_tokens record before reading the archive:
      * the record must be unconsumed, unexpired, unreplaced and bound to this name and IP. Tokens
-     * without a record fall back to the legacy grace path (no binding, warning logged).
+     * without a record are rejected; only tokens issued into restore_tokens can restore.
      */
     public CompletableFuture<Optional<EvictedAccount>> findEvicted(
         String token, String name, InetSocketAddress address) {
@@ -765,20 +799,10 @@ public final class Storage implements AutoCloseable {
     private Optional<EvictedAccount> findEvictedRow(String rawToken, String name, String remoteIp)
         throws SQLException {
         String hash = AccountCookie.hash(rawToken);
-        TokenState state = tokenState(hash, name, remoteIp);
-        if (state == TokenState.REJECTED) {
+        if (tokenState(hash, name, remoteIp) == TokenState.REJECTED) {
             return Optional.empty();
         }
-        if (state == TokenState.MANAGED) {
-            return findEvictedByKey(hash);
-        }
-        Optional<EvictedAccount> legacy = findEvictedByKey(rawToken);
-        if (LEGACY_TOKENS_ALLOWED && legacy.isPresent()) {
-            LOGGER.warning("Legacy restore token used for " + name
-                + "; it will be rejected after the grace window");
-            return legacy;
-        }
-        return Optional.empty();
+        return findEvictedByKey(hash);
     }
 
     private Optional<EvictedAccount> findEvictedByKey(String token) throws SQLException {
@@ -796,7 +820,7 @@ public final class Storage implements AutoCloseable {
         }
     }
 
-    /** NONE means the raw token has no server record; REJECTED means one exists but is unusable. */
+    /** REJECTED covers both a missing server record and a record that is unusable. */
     private TokenState tokenState(String hash, String name, String remoteIp) throws SQLException {
         String boundName;
         try (PreparedStatement statement = connection.prepareStatement("""
@@ -806,7 +830,7 @@ public final class Storage implements AutoCloseable {
             statement.setString(1, hash);
             try (ResultSet result = statement.executeQuery()) {
                 if (!result.next()) {
-                    return TokenState.NONE;
+                    return TokenState.REJECTED;
                 }
                 if (result.getObject("consumed_at") != null || result.getString("replaced_by") != null
                     || result.getLong("expires_at") <= Instant.now().toEpochMilli()) {
@@ -814,7 +838,7 @@ public final class Storage implements AutoCloseable {
                 }
                 boundName = result.getString("name_lower");
                 String boundIp = result.getString("remote_ip");
-                if (boundIp != null && !boundIp.equals(remoteIp)) {
+                if (remoteIp == null || boundIp == null || !boundIp.equals(remoteIp)) {
                     return TokenState.REJECTED;
                 }
             }
@@ -849,15 +873,10 @@ public final class Storage implements AutoCloseable {
     }
 
     /**
-     * Restores an archived cracked account into a new name. Fails closed without touching the
-     * archive when the name is already classified or already registered. The legacy overload keeps
-     * the pre-hardening, binding-free behaviour for archived raw tokens.
+     * Restores an archived cracked account into a new name: consumes the token, inserts the
+     * account and deletes the archive in one transaction. Fails closed without touching the
+     * archive when the name is already classified or already registered.
      */
-    public CompletableFuture<RestoreResult> restoreEvicted(String token, String newName) {
-        return restoreEvicted(token, newName, null, null);
-    }
-
-    /** Consumes the token, inserts the account and deletes the archive in one transaction. */
     public CompletableFuture<RestoreResult> restoreEvicted(
         String rawToken, String newName, String joiningName, InetSocketAddress address) {
         String normalized = classificationKey(newName);
@@ -869,9 +888,7 @@ public final class Storage implements AutoCloseable {
                 connection.rollback();
                 return RestoreResult.NOT_FOUND;
             }
-            Optional<EvictedAccount> archived = state == TokenState.MANAGED
-                ? findEvictedByKey(hash)
-                : (LEGACY_TOKENS_ALLOWED ? findEvictedByKey(rawToken) : Optional.empty());
+            Optional<EvictedAccount> archived = findEvictedByKey(hash);
             if (archived.isEmpty()) {
                 connection.rollback();
                 return RestoreResult.NOT_FOUND;
@@ -905,38 +922,20 @@ public final class Storage implements AutoCloseable {
                 statement.executeUpdate();
             }
             long now = Instant.now().toEpochMilli();
-            if (state == TokenState.MANAGED) {
-                try (PreparedStatement statement = connection.prepareStatement("""
-                    UPDATE restore_tokens SET consumed_at = ?
-                    WHERE token_hash = ? AND consumed_at IS NULL
-                    """)) {
-                    statement.setLong(1, now);
-                    statement.setString(2, hash);
-                    statement.executeUpdate();
-                }
-            } else {
-                // Mark the legacy token consumed so a replay cannot outlive the grace window.
-                String boundName = joiningName == null || joiningName.isBlank() ? newName : joiningName;
-                try (PreparedStatement statement = connection.prepareStatement("""
-                    INSERT INTO restore_tokens
-                        (token_hash, name_lower, remote_ip, created_at, expires_at, consumed_at)
-                    VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(token_hash) DO NOTHING
-                    """)) {
-                    statement.setString(1, hash);
-                    statement.setString(2, classificationKey(boundName));
-                    statement.setString(3, remoteIp);
-                    statement.setLong(4, now);
-                    statement.setLong(5, now);
-                    statement.setLong(6, now);
-                    statement.executeUpdate();
-                }
+            try (PreparedStatement statement = connection.prepareStatement("""
+                UPDATE restore_tokens SET consumed_at = ?
+                WHERE token_hash = ? AND consumed_at IS NULL
+                """)) {
+                statement.setLong(1, now);
+                statement.setString(2, hash);
+                statement.executeUpdate();
             }
             connection.commit();
             return RestoreResult.RESTORED;
         }));
     }
 
-    private enum TokenState { NONE, MANAGED, REJECTED }
+    private enum TokenState { MANAGED, REJECTED }
 
     private boolean hasAuthme(String normalizedName) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(

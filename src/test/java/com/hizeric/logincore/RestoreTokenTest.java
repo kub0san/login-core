@@ -57,6 +57,9 @@ class RestoreTokenTest {
         assertTrue(storage.findEvicted(raw, "owner", ADDRESS).get().isPresent());
         assertTrue(storage.findEvicted(raw, "other", ADDRESS).get().isEmpty(), "a stolen token must not restore");
         assertTrue(storage.findEvicted(raw, "owner", OTHER_ADDRESS).get().isEmpty(), "IP mismatch fails closed");
+        assertTrue(storage.findEvicted(raw, "owner", null).get().isEmpty(), "null remote IP fails closed");
+        assertEquals(Storage.RestoreResult.NOT_FOUND,
+            storage.restoreEvicted(raw, "owner", "owner", null).get(), "null remote IP fails closed");
 
         assertEquals(Storage.RestoreResult.RESTORED,
             storage.restoreEvicted(raw, "owner", "owner", ADDRESS).get());
@@ -118,7 +121,48 @@ class RestoreTokenTest {
     }
 
     @Test
-    void legacyTokenRestoresButIsMarkedConsumedAfterwards() throws Exception {
+    void tokenIssuedWithoutAddressIsUnrestorable() throws Exception {
+        String raw = issueAndArchive("owner", null);
+
+        assertTrue(storage.findEvicted(raw, "owner", ADDRESS).get().isEmpty(), "null bound IP fails closed");
+        assertTrue(storage.findEvicted(raw, "owner", null).get().isEmpty(), "null bound IP fails closed");
+        assertEquals(Storage.RestoreResult.NOT_FOUND,
+            storage.restoreEvicted(raw, "owner", "owner", ADDRESS).get());
+        assertEquals(Storage.RestoreResult.NOT_FOUND,
+            storage.restoreEvicted(raw, "owner", "owner", null).get());
+    }
+
+    @Test
+    void changePasswordConsumesLiveTokenSoItNoLongerRestores() throws Exception {
+        String raw = storage.issueRestoreToken("owner", ADDRESS).get().orElseThrow();
+        String hash = AccountCookie.hash(raw);
+        try (PreparedStatement statement = connection.prepareStatement("""
+            INSERT INTO evicted_accounts (token, old_username, password, regdate, realname, evicted_at, reason)
+            SELECT ?, username, password, regdate, realname, ?, 'test'
+            FROM authme WHERE username = 'owner' COLLATE NOCASE
+            """)) {
+            statement.setString(1, hash);
+            statement.setLong(2, System.currentTimeMillis());
+            statement.executeUpdate();
+        }
+
+        assertTrue(storage.changePassword("owner", "hunter2", "newsecret").get());
+
+        assertTrue(storage.verifyPassword("owner", "newsecret").get());
+        assertFalse(storage.verifyPassword("owner", "hunter2").get());
+        assertTrue(storage.authmeToken("owner").get().isEmpty(), "account_token is cleared");
+        assertEquals(1, count("SELECT COUNT(*) FROM restore_tokens WHERE token_hash = '" + hash
+            + "' AND consumed_at IS NOT NULL"), "the live token is consumed");
+        assertTrue(storage.findEvicted(raw, "owner", ADDRESS).get().isEmpty(),
+            "a consumed token no longer restores");
+        assertEquals(Storage.RestoreResult.NOT_FOUND,
+            storage.restoreEvicted(raw, "owner", "owner", ADDRESS).get());
+        assertTrue(storage.verifyPassword("owner", "newsecret").get(),
+            "the rejected restore must not overwrite the new password");
+    }
+
+    @Test
+    void legacyRawTokenIsRejected() throws Exception {
         try (Statement statement = connection.createStatement()) {
             statement.executeUpdate("""
                 INSERT INTO authme (username, password, regdate, realname, account_token)
@@ -132,12 +176,15 @@ class RestoreTokenTest {
             statement.executeUpdate("DELETE FROM authme WHERE username = 'legacy'");
         }
 
-        assertTrue(storage.findEvicted("legacy-token", "legacy", ADDRESS).get().isPresent());
-        assertEquals(Storage.RestoreResult.RESTORED,
-            storage.restoreEvicted("legacy-token", "legacy", "legacy", ADDRESS).get());
-        assertTrue(storage.findEvicted("legacy-token", "legacy", ADDRESS).get().isEmpty());
+        assertTrue(storage.findEvicted("legacy-token", "legacy", ADDRESS).get().isEmpty(),
+            "a raw token with no restore_tokens record is rejected");
         assertEquals(Storage.RestoreResult.NOT_FOUND,
             storage.restoreEvicted("legacy-token", "legacy", "legacy", ADDRESS).get());
+        assertFalse(storage.isRegistered("legacy").get(), "a legacy token must not restore an account");
+        assertEquals(1, count("SELECT COUNT(*) FROM evicted_accounts WHERE token = 'legacy-token'"),
+            "the archive row is untouched");
+        assertEquals(0, count("SELECT COUNT(*) FROM restore_tokens WHERE name_lower = 'legacy'"),
+            "no consumed-marker row is written for a rejected legacy token");
     }
 
     private String issueAndArchive(String name, InetSocketAddress address) throws Exception {
