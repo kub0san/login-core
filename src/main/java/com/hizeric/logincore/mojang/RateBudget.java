@@ -77,6 +77,17 @@ public final class RateBudget {
         }
     }
 
+    /** Drop idle per-IP buckets and stale global entries. Call from a periodic async task. */
+    public void evictIdle() {
+        synchronized (lock) {
+            prune(globalTimestamps, globalWindow);
+            perIpTimestamps.entrySet().removeIf(entry -> {
+                prune(entry.getValue(), perIpWindow);
+                return entry.getValue().isEmpty();
+            });
+        }
+    }
+
     private void prune(Deque<Long> timestamps, Duration window) {
         long cutoff = Instant.now().minusMillis(window.toMillis()).toEpochMilli();
         while (!timestamps.isEmpty() && timestamps.peekFirst() <= cutoff) {

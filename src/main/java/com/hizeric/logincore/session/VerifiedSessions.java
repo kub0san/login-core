@@ -151,6 +151,16 @@ public final class VerifiedSessions {
         return size();
     }
 
+    /** Periodic eviction hook; the lock keeps the two indexes consistent (see field note). */
+    public void evictExpired() {
+        lock.lock();
+        try {
+            purgeExpired();
+        } finally {
+            lock.unlock();
+        }
+    }
+
     private void purgeExpired() {
         Instant now = Instant.now();
         Iterator<Map.Entry<String, Entry>> entries = byConnection.entrySet().iterator();

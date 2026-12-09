@@ -42,6 +42,21 @@ public final class AccountCookie {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 
+    /**
+     * Constant-time check of a presented raw token against the stored hex hash.
+     * Used as a defence-in-depth gate after the DB row is fetched; the DB record
+     * (unconsumed/unexpired/unreplaced, name+IP bound) remains the authority.
+     */
+    public static boolean verify(String presentedRawToken, String storedHashHex) {
+        if (presentedRawToken == null || presentedRawToken.isBlank()
+                || storedHashHex == null || storedHashHex.isBlank()) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+            hash(presentedRawToken).getBytes(StandardCharsets.UTF_8),
+            storedHashHex.getBytes(StandardCharsets.UTF_8));
+    }
+
     /** Hex SHA-256 digest of a token, as stored in restore_tokens. */
     public static String hash(String token) {
         if (token == null || token.isBlank()) {

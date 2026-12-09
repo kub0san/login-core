@@ -7,7 +7,11 @@ import com.hizeric.logincore.command.LoginCommand;
 import com.hizeric.logincore.command.RegisterCommand;
 import com.hizeric.logincore.config.ConfigUpdater;
 import com.hizeric.logincore.config.LegacyAccountImport;
+import com.hizeric.logincore.events.LoginEvent;
+import com.hizeric.logincore.events.RegisterEvent;
 import com.hizeric.logincore.handshake.LoginMetrics;
+import com.hizeric.logincore.pearls.EnderPearlListener;
+import com.hizeric.logincore.pearls.EnderPearlPersistence;
 import com.hizeric.logincore.handshake.PremiumSupport;
 import com.hizeric.logincore.handshake.PremiumSupportFactory;
 import com.hizeric.logincore.mojang.LookupCache;
@@ -18,7 +22,10 @@ import com.hizeric.logincore.session.PreAuthRestrictionListener;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.storage.Storage;
 import org.bukkit.Bukkit;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scheduler.BukkitTask;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -46,6 +53,8 @@ public final class LoginCore extends JavaPlugin {
     private PremiumSupport premiumSupport;
     private ExecutorService workers;
     private Storage storage;
+    private EnderPearlPersistence pearlPersistence;
+    private BukkitTask rateCleanupTask;
     private boolean migrationEnabled = true;
     private boolean cookieEnabled = true;
 
@@ -182,23 +191,23 @@ public final class LoginCore extends JavaPlugin {
 
         try {
             storage = new Storage(getDataFolder().toPath().resolve("logincore.db"),
-                Duration.ofDays(7), storageWorkers());
+                parseCookieTtl(getConfig().getString("security.cookie-ttl", "7d")), storageWorkers());
             workers = newWorkerPool(getLogger());
 
             AuthState authState = new AuthState();
             VerifiedSessions verifiedSessions = new VerifiedSessions();
+            RateBudget mojangBudget = new RateBudget(
+                getConfig().getInt("mojang.global-lookups-per-10min", 400),
+                Duration.ofMinutes(10),
+                getConfig().getInt("throttle.per-ip-new-names-per-minute", 5),
+                Duration.ofMinutes(1));
             MojangClient mojang = new MojangClient(
                 HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build(),
                 getConfig().getString("mojang.lookup-url"),
                 getConfig().getString("mojang.lookup-fallback-url"),
                 getConfig().getString("mojang.session-url"),
                 new LookupCache(),
-                new RateBudget(
-                    getConfig().getInt("mojang.global-lookups-per-10min", 400),
-                    Duration.ofMinutes(10),
-                    getConfig().getInt("throttle.per-ip-new-names-per-minute", 5),
-                    Duration.ofMinutes(1)
-                )
+                mojangBudget
             );
             LoginMetrics loginMetrics = new LoginMetrics();
             premiumSupport = PremiumSupportFactory.create(this, storage, verifiedSessions, mojang, workers, loginMetrics);
@@ -216,7 +225,15 @@ public final class LoginCore extends JavaPlugin {
             // Shared across the three password commands: rotating subcommands or usernames
             // cannot multiply the server-wide or per-IP attempt budget.
             RateBudget authBudget = new RateBudget(
-                1_000, Duration.ofMinutes(10), 20, Duration.ofMinutes(1));
+                1_000, Duration.ofMinutes(10),
+                Math.max(1, getConfig().getInt("rate-limit.ip-attempts-per-minute", 20)),
+                Duration.ofMinutes(1));
+            long cleanupSeconds = Math.max(30, getConfig().getLong("rate-limit.cleanup-interval-seconds", 300));
+            rateCleanupTask = Bukkit.getScheduler().runTaskTimerAsynchronously(this, () -> {
+                mojangBudget.evictIdle();
+                authBudget.evictIdle();
+                verifiedSessions.evictExpired();
+            }, cleanupSeconds * 20L, cleanupSeconds * 20L);
             Consumer<Runnable> onMain = mainThread(this);
             LoginCommand loginCommand = new LoginCommand(this, workers, storage, authState,
                 authListener::onPasswordLogin, authBudget, onMain);
@@ -233,6 +250,21 @@ public final class LoginCore extends JavaPlugin {
             getCommand("changepassword").setTabCompleter(changepasswordCommand);
             getServer().getPluginManager().registerEvents(
                 new PreAuthRestrictionListener(this, authState, storage, workers, onMain), this);
+
+            pearlPersistence = new EnderPearlPersistence(this);
+            String restoreTiming = getConfig().getString("persistence.ender-pearls.restore-timing", "ON_POST_AUTH");
+            getServer().getPluginManager().registerEvents(
+                new EnderPearlListener(pearlPersistence, restoreTiming), this);
+            if (!"ON_JOIN".equalsIgnoreCase(restoreTiming)) {
+                // LoginEvent/RegisterEvent are the main-thread post-auth signals on every path
+                // (password, register, premium auto-login); restoreFor removes entries, so a
+                // double fire (premium registration fires both) is a harmless no-op.
+                EnderPearlPersistence pearls = pearlPersistence;
+                getServer().getPluginManager().registerEvents(new Listener() {
+                    @EventHandler public void onLogin(LoginEvent event) { pearls.restoreFor(event.getPlayer()); }
+                    @EventHandler public void onRegister(RegisterEvent event) { pearls.restoreFor(event.getPlayer()); }
+                }, this);
+            }
             getLogger().info("login-core login verification is active in " + getConfig().getString("mode") + " mode.");
         } catch (SQLException | IOException ex) {
             getLogger().severe("login-core could not initialize required storage or encryption: " + ex.getMessage());
@@ -271,18 +303,58 @@ public final class LoginCore extends JavaPlugin {
 
     @Override
     public void onDisable() {
-        // Order is a shutdown drain: connection cleanup finishes before workers stop, and
+        // Ordered drain; each step is isolated so one failure cannot skip the rest.
         // storage.close() is last because it waits for its single SQL worker to finish first.
+        if (rateCleanupTask != null) {
+            try { rateCleanupTask.cancel(); }
+            catch (Throwable t) { getLogger().log(Level.WARNING, "Cancel rate-limit cleanup task failed", t); }
+        }
         if (premiumSupport != null) {
-            premiumSupport.shutdown();
+            try { premiumSupport.shutdown(); }
+            catch (Throwable t) { getLogger().log(Level.SEVERE, "Premium support shutdown failed", t); }
         }
         if (workers != null) {
-            workers.shutdownNow();
+            try {
+                workers.shutdown();
+                if (!workers.awaitTermination(5, TimeUnit.SECONDS)) {
+                    workers.shutdownNow();
+                    workers.awaitTermination(2, TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                workers.shutdownNow();
+            } catch (Throwable t) {
+                getLogger().log(Level.SEVERE, "Worker pool shutdown failed", t);
+            }
         }
-        if (storage != null) {
-            storage.close();
+        try {
+            if (pearlPersistence != null) pearlPersistence.shutdown();
+        } catch (Throwable t) {
+            getLogger().log(Level.SEVERE, "Pearl persistence shutdown failed", t);
+        }
+        try {
+            if (storage != null) storage.close();
+        } catch (Throwable t) {
+            getLogger().log(Level.SEVERE, "Storage shutdown failed", t);
         }
         getLogger().info("login-core shut down.");
+    }
+
+    /** Parses {@code 7d}/{@code 168h}/{@code 30m}/{@code 45s} (or plain days); falls back to 7d. */
+    static Duration parseCookieTtl(String value) {
+        if (value == null || value.isBlank()) {
+            return Duration.ofDays(7);
+        }
+        String v = value.trim().toLowerCase(java.util.Locale.ROOT);
+        try {
+            if (v.endsWith("d")) return Duration.ofDays(Long.parseLong(v.substring(0, v.length() - 1)));
+            if (v.endsWith("h")) return Duration.ofHours(Long.parseLong(v.substring(0, v.length() - 1)));
+            if (v.endsWith("m")) return Duration.ofMinutes(Long.parseLong(v.substring(0, v.length() - 1)));
+            if (v.endsWith("s")) return Duration.ofSeconds(Long.parseLong(v.substring(0, v.length() - 1)));
+            return Duration.ofDays(Long.parseLong(v));
+        } catch (NumberFormatException ex) {
+            return Duration.ofDays(7);
+        }
     }
 
     private boolean validConfiguration() {

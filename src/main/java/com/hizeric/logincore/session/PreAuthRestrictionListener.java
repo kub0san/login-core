@@ -17,6 +17,7 @@ import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityMountEvent;
+import org.bukkit.event.entity.EntityTargetEvent;
 import org.bukkit.event.entity.FoodLevelChangeEvent;
 import org.bukkit.event.hanging.HangingBreakByEntityEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
@@ -43,6 +44,7 @@ import org.bukkit.event.player.PlayerPickupItemEvent;
 import org.bukkit.event.player.PlayerPortalEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
+import org.bukkit.event.player.PlayerToggleFlightEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.vehicle.VehicleEnterEvent;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -418,8 +420,29 @@ public final class PreAuthRestrictionListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onTeleport(PlayerTeleportEvent event) {
+        if (!plugin.getConfig().getBoolean("restrictions.cancel-teleport-events", true)) {
+            return;
+        }
+        if (event.getCause() == PlayerTeleportEvent.TeleportCause.ENDER_PEARL
+                && plugin.getConfig().getBoolean("restrictions.allow-ender-pearl-teleport", false)) {
+            return;
+        }
         cancelIfRestricted(event.getPlayer(), event);
     }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onEntityTarget(EntityTargetEvent event) {
+        if (event.getTarget() instanceof Player player) {
+            cancelIfRestricted(player, event);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onToggleFlight(PlayerToggleFlightEvent event) {
+        cancelIfRestricted(event.getPlayer(), event);
+    }
+    // No ProjectileLaunch handler: unauthenticated pearl throws must launch (teleport is
+    // cancelled above unless allowed); damage-by-entity already gates restricted shooters.
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onBucketEmpty(PlayerBucketEmptyEvent event) {

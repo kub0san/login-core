@@ -814,7 +814,7 @@ public final class Storage implements AutoCloseable {
     private Optional<EvictedAccount> findEvictedRow(String rawToken, String name, String remoteIp)
         throws SQLException {
         String hash = AccountCookie.hash(rawToken);
-        if (tokenState(hash, name, remoteIp) == TokenState.REJECTED) {
+        if (tokenState(hash, rawToken, name, remoteIp) == TokenState.REJECTED) {
             return Optional.empty();
         }
         return findEvictedByKey(hash);
@@ -836,15 +836,19 @@ public final class Storage implements AutoCloseable {
     }
 
     /** REJECTED covers both a missing server record and a record that is unusable. */
-    private TokenState tokenState(String hash, String name, String remoteIp) throws SQLException {
+    private TokenState tokenState(String hash, String rawToken, String name, String remoteIp) throws SQLException {
         String boundName;
         try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT name_lower, remote_ip, consumed_at, expires_at, replaced_by
+            SELECT token_hash, name_lower, remote_ip, consumed_at, expires_at, replaced_by
             FROM restore_tokens WHERE token_hash = ?
             """)) {
             statement.setString(1, hash);
             try (ResultSet result = statement.executeQuery()) {
                 if (!result.next()) {
+                    return TokenState.REJECTED;
+                }
+                // Constant-time re-check of the fetched row (defence in depth over the SQL lookup).
+                if (!AccountCookie.verify(rawToken, result.getString("token_hash"))) {
                     return TokenState.REJECTED;
                 }
                 if (result.getObject("consumed_at") != null || result.getString("replaced_by") != null
@@ -898,7 +902,7 @@ public final class Storage implements AutoCloseable {
         String hash = AccountCookie.hash(rawToken);
         String remoteIp = remoteIp(address);
         return submit(() -> inTransaction(() -> {
-            TokenState state = tokenState(hash, joiningName, remoteIp);
+            TokenState state = tokenState(hash, rawToken, joiningName, remoteIp);
             if (state == TokenState.REJECTED) {
                 connection.rollback();
                 return RestoreResult.NOT_FOUND;

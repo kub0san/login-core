@@ -13,6 +13,26 @@ migration-enabled: true
 # Client-stored account cookie used to recognize a returning cracked player after eviction.
 cookie-enabled: true
 debug: false
+security:
+  # Restore-token (account cookie) lifetime, e.g. 7d, 168h, 30m. Server-side expiry in restore_tokens.
+  cookie-ttl: 7d
+persistence:
+  # Preserve thrown ender pearls across logout/login (vanilla-like).
+  ender-pearls:
+    enabled: true
+    # ON_POST_AUTH (safest) or ON_JOIN (immediate; may teleport away from auth zone)
+    restore-timing: ON_POST_AUTH
+    max-age-hours: 168
+    persist-across-restarts: true
+restrictions:
+  cancel-teleport-events: true
+  # Allow ENDER_PEARL teleports for unauthenticated players. Trade-off: a stranded
+  # unauth player can pearl out of the auth area. Default false.
+  allow-ender-pearl-teleport: false
+rate-limit:
+  # Per-IP attempts/minute for the shared password-command budget.
+  ip-attempts-per-minute: 20
+  cleanup-interval-seconds: 300
 mojang:
   lookup-url: "https://api.minecraftservices.com/minecraft/profile/lookup/name/%s"
   lookup-fallback-url: "https://api.mojang.com/users/profiles/minecraft/%s"
