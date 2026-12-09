@@ -7,7 +7,7 @@ Project-specific agent instructions for **login-core** (Paper authentication plu
 - **Production baseline:** Paper **1.21.11+** (`paper-api:1.21.11-R0.1-SNAPSHOT`, `api-version: '1.21.11'`).
 - **Local/dev test server only:** `C:\Tools\global-test-server-26.3` (Leaf 26.3-27, API `26.3.build.27-alpha`, Java 25, game port **25566**, offline/cracked, qcart-only player data, three restored loopback bridges); manage it with `TestServer.ps1` (see `../GLOBAL_TEST_SERVER.md`). It is **not** Paper 1.21.11 E2E. There is no local 1.21.11 server (retired 2026-11-23) and no premium account, so live premium-handshake and live 1.21.11 E2E remain unverified. Older clients join via ViaVersion + ViaBackwards. From MC 26.1 Paper is deobfuscated and reobfuscation is unsupported; use Mojang mappings for 26.x work.
 - **Java:** 25 (toolchain) emits Java 25 bytecode; a Java 25 runtime is required even on Paper 1.21.11, which itself only requires Java 21. `plugin.yml` has no Java-version field, so document this in README/ADRs, not as a descriptor claim.
-- **Plugin name:** `AuthMe` (runtime name); package `com.hizeric.logincore`; command `/logincore`. PacketEvents 2.14.0 (spigot) is optional (`softdepend: [packetevents]`) and is used only for the premium handshake/session work.
+- **Plugin name:** `LoginCore`; package `com.hizeric.logincore` (auth code under `com.hizeric.logincore.auth`); command `/logincore`. Data folder `plugins/LoginCore`, database `logincore.db`, accounts table `accounts` (legacy `plugins/AuthMe`/`authme.db`/`authme` migrated one-time at startup, schema v5). PacketEvents 2.14.0 (spigot) is optional (`softdepend: [packetevents]`) and is used only for the premium handshake/session work.
 
 ## Build & run
 
@@ -20,7 +20,7 @@ Project-specific agent instructions for **login-core** (Paper authentication plu
 
 ## Architecture
 
-- Packages: `com.hizeric.logincore.*` — `authme`, `command`, `decision`, `handshake`, `migration`, `mojang`, `session`, `storage`.
+- Packages: `com.hizeric.logincore.*` — `auth`, `command`, `decision`, `handshake`, `migration`, `mojang`, `session`, `storage`.
 - Handshake/session/storage are the core; migration handles legacy data.
 
 ## Critical gotchas
