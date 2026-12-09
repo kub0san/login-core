@@ -8,6 +8,7 @@ import java.net.InetSocketAddress;
 import java.net.InetAddress;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -152,11 +153,15 @@ public final class VerifiedSessions {
 
     private void purgeExpired() {
         Instant now = Instant.now();
-        byConnection.forEach((connectionId, entry) -> {
-            if (entry.expiresAt().isBefore(now)) {
-                removeLocked(connectionId);
+        Iterator<Map.Entry<String, Entry>> entries = byConnection.entrySet().iterator();
+        while (entries.hasNext()) {
+            Map.Entry<String, Entry> entry = entries.next();
+            if (entry.getValue().expiresAt().isBefore(now)) {
+                entries.remove();
+                VerifiedSession session = entry.getValue().session();
+                connectionByNameAndIp.remove(key(session.name(), session.remoteIp()), entry.getKey());
             }
-        });
+        }
     }
 
     // shortcut: name@ip cannot distinguish two simultaneous connections from the same IP; fail closed instead. Upgrade to a channel-keyed handoff if Bukkit ever exposes one.

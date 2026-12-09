@@ -19,6 +19,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -66,26 +67,111 @@ class VerifiedSessionsConcurrencyTest {
     void expiredEntryCannotBeConsumed() throws Exception {
         VerifiedSessions sessions = new VerifiedSessions();
         assertTrue(sessions.put(session()));
-        expire(sessions);
+        expireAll(sessions);
 
         assertTrue(sessions.consume("Notch", LOOPBACK).isEmpty());
         assertEquals(0, sessions.size());
     }
 
+    @Test
+    void purgeDropsExpiredEntriesFromBothIndexesAndIsIdempotent() throws Exception {
+        VerifiedSessions sessions = new VerifiedSessions();
+        assertTrue(sessions.put(session()));
+        expireAll(sessions);
+        assertEquals(1, aliasCount(sessions), "precondition: the alias index still points at the expired entry");
+
+        assertEquals(0, sessions.size());
+        assertEquals(0, aliasCount(sessions), "purge must clear the name@ip alias, not just the entry");
+        assertTrue(sessions.find("Notch", LOOPBACK).isEmpty());
+        assertFalse(sessions.hasLiveAlias("Notch", LOOPBACK.getHostAddress()));
+        assertEquals(0, sessions.size(), "a second purge must be a no-op");
+    }
+
+    @Test
+    void purgeRemovesEveryExpiredEntry() throws Exception {
+        VerifiedSessions sessions = new VerifiedSessions();
+        for (int i = 0; i < 5; i++) {
+            assertTrue(sessions.put(session("connection-" + i, "Player" + i)));
+        }
+        expireAll(sessions);
+
+        assertEquals(0, sessions.size());
+        assertEquals(0, aliasCount(sessions));
+    }
+
+    @Test
+    void purgeRetainsLiveEntries() {
+        VerifiedSessions sessions = new VerifiedSessions();
+        VerifiedSession live = session();
+        assertTrue(sessions.put(live));
+
+        assertEquals(1, sessions.size());
+        assertEquals(Optional.of(live), sessions.find("Notch", LOOPBACK));
+        assertTrue(sessions.hasLiveAlias("Notch", LOOPBACK.getHostAddress()));
+    }
+
+    @Test
+    void concurrentSizeAndPutDoNotThrow() throws Exception {
+        VerifiedSessions sessions = new VerifiedSessions();
+        ExecutorService workers = Executors.newFixedThreadPool(4);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<Integer>> results = new ArrayList<>();
+        try {
+            for (int i = 0; i < 4; i++) {
+                int worker = i;
+                results.add(workers.submit(() -> {
+                    start.await();
+                    int last = 0;
+                    for (int n = 0; n < 200; n++) {
+                        sessions.put(session("connection-" + worker + "-" + n, "Player" + worker));
+                        last = sessions.size();
+                    }
+                    return last;
+                }));
+            }
+            start.countDown();
+
+            for (Future<Integer> result : results) {
+                assertDoesNotThrow(() -> result.get(10, TimeUnit.SECONDS));
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
     private static VerifiedSession session() {
-        return new VerifiedSession("connection-a", "Notch", LOOPBACK.getHostAddress(),
-            MojangClient.SessionResult.verified(PREMIUM_UUID, "Notch"), Optional.empty(),
+        return session("connection-a", "Notch");
+    }
+
+    private static VerifiedSession session(String connectionId, String name) {
+        return new VerifiedSession(connectionId, name, LOOPBACK.getHostAddress(),
+            MojangClient.SessionResult.verified(PREMIUM_UUID, name), Optional.empty(),
             false, false, false, false, "AUTO");
     }
 
-    private static void expire(VerifiedSessions sessions) throws Exception {
+    private static int aliasCount(VerifiedSessions sessions) throws Exception {
+        Field field = VerifiedSessions.class.getDeclaredField("connectionByNameAndIp");
+        field.setAccessible(true);
+        return ((Map<?, ?>) field.get(sessions)).size();
+    }
+
+    private static void expireAll(VerifiedSessions sessions) throws Exception {
         Field byConnection = VerifiedSessions.class.getDeclaredField("byConnection");
         byConnection.setAccessible(true);
         @SuppressWarnings("unchecked")
         Map<String, Object> entries = (Map<String, Object>) byConnection.get(sessions);
-        Object entry = entries.get("connection-a");
-        var constructor = entry.getClass().getDeclaredConstructor(VerifiedSession.class, Instant.class);
+        if (entries.isEmpty()) {
+            return;
+        }
+        Object sample = entries.values().iterator().next();
+        var constructor = sample.getClass().getDeclaredConstructor(VerifiedSession.class, Instant.class);
         constructor.setAccessible(true);
-        entries.put("connection-a", constructor.newInstance(session(), Instant.now().minusSeconds(1)));
+        Field sessionField = sample.getClass().getDeclaredField("session");
+        sessionField.setAccessible(true);
+
+        for (Map.Entry<String, Object> entry : entries.entrySet()) {
+            entries.put(entry.getKey(),
+                constructor.newInstance(sessionField.get(entry.getValue()), Instant.now().minusSeconds(1)));
+        }
     }
 }
