@@ -1,5 +1,7 @@
 # Spike results
 
+> Historical spike record (2026-11). Plugin/class names below predate the `LoginCore` rename and the standalone cutover (S4/S6 describe the since-removed AuthMe integration); kept as evidence, not current branding or behaviour. See `README.md`.
+
 These results distinguish compile-time/source inspection from live Paper/client verification. The user reports that the previously delivered login features worked on their server. The premium UUID mode added afterward has not yet received a live-server test.
 
 ## S1: PacketEvents 2.13.0 interception

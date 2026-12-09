@@ -1,6 +1,6 @@
 # 0008 — Runtime identity, licensing, and vendoring policy
 
-- **Status:** accepted (2026-11-26)
+- **Status:** accepted (2026-11-26); **identity decision superseded 2026-12-09** by the hardening pass — the runtime plugin was renamed to `LoginCore` (`plugins/LoginCore` data folder, `logincore.db`, `accounts` table at schema v5), with one-time automatic migration from the legacy layout (see `README.md`). The **licensing and vendoring policy below remains in force unchanged**; the decision text is kept as history.
 
 ## Context
 

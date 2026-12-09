@@ -1151,7 +1151,7 @@ public final class Storage implements AutoCloseable {
     public record Link(String name, String mojangUuid, String canonicalName, String source) {
     }
 
-    /** Local projection of AuthMe account data so callers never depend on a vendor type. */
+    /** Local projection of legacy AuthMe account data so callers never depend on a vendor type. */
     public record PlayerInfo(Optional<Instant> lastLogin, Optional<String> lastIp, Instant registeredAt) {
     }
 

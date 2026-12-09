@@ -1,7 +1,7 @@
 # 0002 — Runtime plugin identity
 
-- **Status:** accepted (2026-11-26)
-- **Related:** `C:\Projects\login-core\docs\adr\0001-project-structure-and-github.md`
+- **Status:** accepted (2026-11-26); **superseded 2026-12-09** by the hardening pass — the runtime plugin was renamed to `LoginCore` (`plugins/LoginCore` data folder, `logincore.db`, `accounts` table at schema v5), with one-time automatic migration from the legacy `plugins/AuthMe` layout. See the upgrade notes in `README.md`. The decision text below is kept as history.
+- **Related:** `docs/adr/0001-project-structure-and-github.md`
 
 ## Context
 

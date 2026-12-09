@@ -6,7 +6,7 @@ login-core securely verifies Mojang account ownership on offline-mode Paper serv
 
 ## Project Layout
 
-- `src/main/java/` — `com.hizeric.logincore` plus the `authme`, `command`, `decision`,
+- `src/main/java/` — `com.hizeric.logincore` plus the `auth`, `command`, `decision`,
   `handshake`, `migration`, `mojang`, `session` and `storage` packages.
 - `src/main/resources/` — `plugin.yml` and `config.yml`.
 - `src/test/java/` — JUnit 5 tests for the decision engine, Mojang lookup/session
@@ -28,39 +28,49 @@ login-core securely verifies Mojang account ownership on offline-mode Paper serv
 - Paper 1.21.11+ and a Java 25 runtime. The jar emits Java 25 bytecode, so Java 25 is required even on Paper 1.21.11 (which on its own would allow Java 21). `plugin.yml` has no Java-version field; the requirement is documented here and in the ADRs.
 - PacketEvents 2.14.0 is optional (`softdepend: [packetevents]`). Password login/registration works without it; only the premium-client handshake needs it.
 - `online-mode=false` in `server.properties`
-- Existing AuthMe SQLite `authme` rows are read for password verification; Argon2 hashes are rejected with a reset-password message
+- Existing AuthMe SQLite `authme` rows are migrated into the `accounts` table and read for password verification; Argon2 hashes are rejected with a reset-password message
 
 login-core is for a direct Paper server, not a proxy network. An offline-mode server accepts unverified names for accounts that are not linked to premium identities; restrict network access appropriately and do not expose an offline-mode backend to untrusted clients.
 
 ## Install and configure
 
-1. Back up the server and existing `plugins/AuthMe` data.
+1. Back up the server and any existing `plugins/LoginCore` data (and legacy `plugins/AuthMe` data, if present).
 2. Remove any old jar and place `login-core-1.0-SNAPSHOT.jar` in the server's `plugins` directory. AuthMe does not need to be installed. Install PacketEvents 2.14.0 only if you want automatic premium handshakes.
 3. Set `online-mode=false`.
-4. Start the server once to create `plugins/AuthMe/config.yml`. Dev installs that already have `plugins/AuthMe/data.db` (plus `-wal`/`-shm` siblings) must rename those files to `authme.db` before starting; the new database filename is `authme.db`.
+4. Start the server once to create `plugins/LoginCore/config.yml`. Very old dev installs that still have `data.db` (plus `-wal`/`-shm` siblings) must rename those files to `authme.db` in the legacy `plugins/AuthMe` folder before the first start; from there the one-time migrations below take over automatically. The database file is `logincore.db`.
 5. Start with `mode: SHADOW` and review the server log before enabling enforcement. SHADOW performs name lookups and logs decisions but does not start the premium handshake or block the login.
 6. After checking the intended behavior, change `mode` to `ENFORCE` and restart.
 
-The runtime plugin name is `AuthMe` (per ADR 0008), so this build uses the `plugins/AuthMe` data folder and `authme.db`. An existing AuthMe-shaped database is opened in place; back it up before upgrading. Previous `AuthMePAL` configuration is not automatically imported. Legacy AuthMe `premiumUUID` identities are imported once at startup into the classification/link tables; conflicts are skipped and reported, never overwritten. See [docs/DEVIATIONS.md](./docs/DEVIATIONS.md).
+The runtime plugin name is `LoginCore` (see ADR 0002/0008 supersession notes), so this build uses the `plugins/LoginCore` data folder and `logincore.db`. Legacy AuthMe `premiumUUID` identities are imported once at startup into the classification/link tables; conflicts are skipped and reported, never overwritten. See [docs/DEVIATIONS.md](./docs/DEVIATIONS.md).
 
-The runtime `name: AuthMe` exists only for `plugins/AuthMe` data-folder continuity and downstream `depend: [AuthMe]` resolution. login-core provides no `AuthMeApi` façade and no binary compatibility with `fr.xephi.authme.events.*`; plugins using the AuthMe API or events must be rebuilt against login-core. `com.hizeric.logincore.events.LoginEvent` fires after successful password login and premium auto-login; `RegisterEvent` fires after `/register` and premium auto-registration.
+### Upgrading from the AuthMe-named build
 
-The generated config controls Mojang lookup endpoints, lookup-failure behavior, existing AuthMe account policy, throttles, premium UUID mode, timeouts, and kick messages (`name-reserved`, `verify-failed`, `lookup-unavailable`, `account-conflict`, `rename-conflict`, `throttled`). `rename-conflict` tells a renamed premium player that their UUID is linked under another name and that an administrator must resolve it; the old link is never moved automatically. Skin forwarding is intentionally not provided; use a dedicated skin-restoration plugin.
+On the first start, login-core performs these one-time migrations automatically (back up first; files whose target already exists are never overwritten, so an interrupted migration can simply be retried):
+
+1. **Data folder:** files are moved from `plugins/AuthMe` into `plugins/LoginCore`, including `config.yml` and the `migration/` folder.
+2. **Database file:** `authme.db` is renamed to `logincore.db`, together with its `-wal`/`-shm` siblings.
+3. **Accounts table:** at schema v5 the legacy `authme` table is renamed to `accounts` (columns unchanged), after the existing pre-migration database backup is taken.
+
+A legacy AuthMe-shaped `config.yml` carried over by the folder move is converted in place (original saved as `config.yml.legacy-<timestamp>`), and a legacy SQLite database named by its `DataSource` settings is imported as `logincore.db` if none exists yet. Previous `AuthMePAL` configuration (the `plugins/AuthMePAL` folder) is not automatically imported.
+
+Breaking change: downstream plugins that declared `depend: [AuthMe]` no longer resolve against this build — update the dependency to `LoginCore`. login-core provides no `AuthMeApi` façade and no binary compatibility with `fr.xephi.authme.events.*`; plugins using the AuthMe API or events must be rebuilt against login-core. `com.hizeric.logincore.events.LoginEvent` fires after successful password login and premium auto-login; `RegisterEvent` fires after `/register` and premium auto-registration.
+
+The generated config controls Mojang lookup endpoints, lookup-failure behavior, existing-account policy, throttles, premium UUID mode, timeouts, and kick messages (`name-reserved`, `verify-failed`, `lookup-unavailable`, `account-conflict`, `rename-conflict`, `throttled`). `rename-conflict` tells a renamed premium player that their UUID is linked under another name and that an administrator must resolve it; the old link is never moved automatically. Skin forwarding is intentionally not provided; use a dedicated skin-restoration plugin.
 
 ### Premium UUID mode
 
-`use-premium-uuid` defaults to `true`. Successfully verified premium players use their Mojang UUID; cracked and normal AuthMe logins keep Paper's offline UUID. This does not migrate existing player data: inventories and other plugin state stored under a premium player's former offline UUID may appear missing. Back up the server and plan any needed data conversion before deployment.
+`use-premium-uuid` defaults to `true`. Successfully verified premium players use their Mojang UUID; cracked and normal password logins keep Paper's offline UUID. This does not migrate existing player data: inventories and other plugin state stored under a premium player's former offline UUID may appear missing. Back up the server and plan any needed data conversion before deployment.
 
 Without PacketEvents there is no premium-client handshake: stored PREMIUM identities fail closed (the player is kicked, with no password fallback). In ENFORCE mode a new, unclassified name can only be registered after a PacketEvents-free Mojang lookup returns NOT_PREMIUM; a premium or unavailable lookup is refused.
 
-### Existing AuthMe accounts
+### Existing legacy accounts
 
 `existing-account-policy` controls a verified premium owner whose username already has an account row but no premium link:
 
 - `REQUIRE_PASSWORD_ONCE` (default): the owner must complete one `/login` with their existing password; login-core saves the link only after that succeeds.
 - `DENY`: reject the verified premium login until an administrator resolves the account.
 
-Newly encountered premium identities are registered locally in `plugins/AuthMe/authme.db` and auto-logged-in using an automatically generated password the player does not know. If Mojang verification is unavailable they have no password fallback, and administrators must resolve the account locally — for example, by editing the database only with a backup, or by removing the account row and letting the player re-register through the supported flow where applicable.
+Newly encountered premium identities are registered locally in `plugins/LoginCore/logincore.db` and auto-logged-in using an automatically generated password the player does not know. If Mojang verification is unavailable they have no password fallback, and administrators must resolve the account locally — for example, by editing the database only with a backup, or by removing the account row and letting the player re-register through the supported flow where applicable.
 
 ## Administration
 
@@ -72,9 +82,9 @@ All commands require `logincore.admin` (default: operators). The command is `/lo
 /logincore migrate classify
 ```
 
-`migrate audit` checks registered names from the local `authme` table and writes a CSV under `plugins/AuthMe/migration/`; `migrate classify` applies legacy classification from existing links. Neither command writes an exemption, and actual migration of player UUID-keyed server data is not performed. Review the audit and keep a backup before using either command.
+`migrate audit` checks registered names from the local `accounts` table and writes a CSV under `plugins/LoginCore/migration/`; `migrate classify` applies legacy classification from existing links. Neither command writes an exemption, and actual migration of player UUID-keyed server data is not performed. Review the audit and keep a backup before using either command.
 
-login-core stores links, classifications and account state in `plugins/AuthMe/authme.db`. Exemptions and the grandfather bypass are gone: there is no exemption command, table, or report field.
+login-core stores links, classifications and account state in `plugins/LoginCore/logincore.db`. Exemptions and the grandfather bypass are gone: there is no exemption command, table, or report field.
 
 ## Build and tests
 
@@ -95,4 +105,4 @@ login-core's login flow design was adapted from [FastLogin](https://github.com/g
 
 ## License
 
-login-core (runtime plugin name `AuthMe`) is licensed under the GNU General Public License v3.0 (GPL-3.0), inherited from AuthMeReloaded. See [LICENSE](./LICENSE) for the full text and [NOTICE](./NOTICE) for provenance.
+login-core (plugin name `LoginCore`) is licensed under the GNU General Public License v3.0 (GPL-3.0), inherited from AuthMeReloaded. See [LICENSE](./LICENSE) for the full text and [NOTICE](./NOTICE) for provenance.

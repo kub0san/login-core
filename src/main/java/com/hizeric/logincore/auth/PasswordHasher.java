@@ -1,7 +1,7 @@
 package com.hizeric.logincore.auth;
 
 /**
- * AuthMe password-hash compatibility for login-core.
+ * Legacy AuthMe password-hash compatibility for login-core.
  *
  * <p>Only BCrypt ({@code $2a$}, {@code $2b$}, {@code $2y$}) is verified. Argon2
  * and every other hash format are deliberately unsupported: they fail closed so

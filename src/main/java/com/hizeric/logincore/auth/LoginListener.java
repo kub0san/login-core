@@ -222,7 +222,7 @@ public final class LoginListener implements Listener {
                 event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("account-conflict"));
                 return;
             }
-            // A migrated rename already committed its authme row; registering here would kick
+            // A migrated rename already committed its accounts row; registering here would kick
             // the premium as "name already exists". All other auto-login paths keep the guard.
             boolean needsRegistration = session.shouldRegister() && result != CommitResult.MIGRATED;
             if (needsRegistration) {
