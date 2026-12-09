@@ -186,10 +186,14 @@ public final class LoginListener implements Listener {
     public void onAsyncPreLogin(AsyncPlayerPreLoginEvent event) {
         Optional<VerifiedSession> pending = verifiedSessions.find(event.getName(), event.getAddress());
         if (pending.isEmpty()) {
+            // No proof for this connection: a grant left by an aborted verified join must not
+            // survive into it (e.g. cracked reconnect under use-premium-uuid:false).
+            authState.logout(event.getUniqueId());
             return;
         }
         VerifiedSession session = pending.get();
         if (event.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED) {
+            authState.logout(event.getUniqueId());
             return;
         }
         if (isBanned.test(event.getName(), event.getAddress()) || isUuidBanned(event.getUniqueId())) {
@@ -198,6 +202,8 @@ public final class LoginListener implements Listener {
             return;
         }
         if (session.requiresPasswordOnce()) {
+            // Not authenticated yet: drop any stale grant; onPasswordLogin re-grants after the password.
+            authState.logout(event.getUniqueId());
             // The existing account must still exist, but no identity write is allowed before the
             // password; the session survives to the password login for the commit.
             if (!isRegistered.test(event.getName())) {
@@ -208,6 +214,7 @@ public final class LoginListener implements Listener {
         }
         if (!session.autoLogin()) {
             // Fail closed: no other policy may be granted before a password is proven.
+            authState.logout(event.getUniqueId());
             return;
         }
         // One-shot consume on auto-login paths, before any commit or grant.
@@ -219,6 +226,7 @@ public final class LoginListener implements Listener {
             if (result == CommitResult.CONFLICT) {
                 plugin.getLogger().severe("Premium identity for " + session.name()
                     + " could not be persisted; refusing to grant access.");
+                authState.logout(event.getUniqueId());
                 event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("account-conflict"));
                 return;
             }
@@ -227,6 +235,7 @@ public final class LoginListener implements Listener {
             boolean needsRegistration = session.shouldRegister() && result != CommitResult.MIGRATED;
             if (needsRegistration) {
                 if (isRegistered.test(event.getName())) {
+                    authState.logout(event.getUniqueId());
                     event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
                         "An account with this name already exists. Please reconnect or contact an administrator.");
                     return;

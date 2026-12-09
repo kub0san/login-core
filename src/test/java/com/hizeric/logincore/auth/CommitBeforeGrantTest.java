@@ -683,6 +683,128 @@ class CommitBeforeGrantTest {
     }
 
     @Test
+    void unverifiedReconnectClearsStaleGrant() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("stale-grant-unverified.db"))) {
+            AuthState authState = new AuthState();
+            UUID offlineUuid = TestUuids.of("Notch");
+            // Aborted verified join: authenticated at pre-login (use-premium-uuid:false, so the
+            // offline UUID coincides), disconnected before join, so no quit/kick ever cleared it.
+            authState.authenticate(offlineUuid);
+            LoginListener listener = listener(authState, storage, new VerifiedSessions(),
+                ignored -> { }, ignored -> { }, name -> true, (name, password) -> true);
+            AsyncPlayerPreLoginEvent event = event("Notch", offlineUuid);
+
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult());
+            assertFalse(authState.isAuthenticated(offlineUuid),
+                "an unverified reconnect must not inherit a stale grant from an aborted verified join");
+        }
+    }
+
+    @Test
+    void disallowedPreLoginClearsStaleGrant() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("stale-grant-disallowed.db"))) {
+            VerifiedSessions sessions = new VerifiedSessions();
+            sessions.put(session());
+            AuthState authState = new AuthState();
+            authState.authenticate(TestUuids.of("Notch"));
+            LoginListener listener = listener(authState, storage, sessions,
+                ignored -> { }, ignored -> { });
+            AsyncPlayerPreLoginEvent event = event();
+            event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, "no");
+
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, event.getLoginResult());
+            assertFalse(authState.isAuthenticated(TestUuids.of("Notch")),
+                "a disallowed pre-login must not carry a stale grant into a new connection");
+        }
+    }
+
+    @Test
+    void passwordOncePreLoginClearsStaleGrantButKeepsSession() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("stale-grant-password-once.db"))) {
+            VerifiedSessions sessions = new VerifiedSessions();
+            sessions.put(passwordOnceSession());
+            AuthState authState = new AuthState();
+            authState.authenticate(TestUuids.of("Notch"));
+            LoginListener listener = listener(authState, storage, sessions,
+                ignored -> { }, ignored -> { }, name -> true, (name, password) -> true);
+            AsyncPlayerPreLoginEvent event = event();
+
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult());
+            assertFalse(authState.isAuthenticated(TestUuids.of("Notch")),
+                "password-once must not inherit a stale grant before the password is proven");
+            assertTrue(sessions.find("Notch", event.getAddress()).isPresent(),
+                "the password-once session itself must survive to the password login");
+        }
+    }
+
+    @Test
+    void nonAutoLoginPreLoginClearsStaleGrant() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("stale-grant-non-auto.db"))) {
+            VerifiedSessions sessions = new VerifiedSessions();
+            sessions.put(new VerifiedSession(
+                "connection", "Notch", "127.0.0.1",
+                MojangClient.SessionResult.verified(UUID.fromString(UUID_TEXT), "Notch"),
+                Optional.empty(), false, false, false, false, "AUTO"));
+            AuthState authState = new AuthState();
+            authState.authenticate(TestUuids.of("Notch"));
+            LoginListener listener = listener(authState, storage, sessions,
+                ignored -> { }, ignored -> { });
+            AsyncPlayerPreLoginEvent event = event();
+
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult());
+            assertFalse(authState.isAuthenticated(TestUuids.of("Notch")),
+                "a non-auto-login verified session must not inherit a stale grant");
+        }
+    }
+
+    @Test
+    void commitConflictPreLoginClearsStaleGrant() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("stale-grant-conflict.db"))) {
+            storage.setClassification("Notch", "OFFLINE").get();
+            VerifiedSessions sessions = new VerifiedSessions();
+            sessions.put(session());
+            AuthState authState = new AuthState();
+            authState.authenticate(TestUuids.of("Notch"));
+            LoginListener listener = listener(authState, storage, sessions,
+                ignored -> { }, ignored -> { });
+            AsyncPlayerPreLoginEvent event = event();
+
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, event.getLoginResult());
+            assertFalse(authState.isAuthenticated(TestUuids.of("Notch")),
+                "a commit conflict must not leave a stale grant behind");
+        }
+    }
+
+    @Test
+    void alreadyRegisteredPreLoginClearsStaleGrant() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("stale-grant-registered.db"))) {
+            VerifiedSessions sessions = new VerifiedSessions();
+            sessions.put(session(true, false));
+            AuthState authState = new AuthState();
+            authState.authenticate(TestUuids.of("Notch"));
+            LoginListener listener = listener(authState, storage, sessions,
+                ignored -> { }, ignored -> { }, name -> true, (name, password) -> true);
+            AsyncPlayerPreLoginEvent event = event();
+
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, event.getLoginResult());
+            assertFalse(authState.isAuthenticated(TestUuids.of("Notch")),
+                "an already-registered rejection must not leave a stale grant behind");
+        }
+    }
+
+    @Test
     void registrationHappensOnPreLoginWorker() throws Exception {
         try (Storage storage = new Storage(temporaryDirectory.resolve("worker.db"))) {
             VerifiedSessions sessions = new VerifiedSessions();
