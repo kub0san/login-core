@@ -1,6 +1,7 @@
 package com.hizeric.logincore.session;
 
 import com.hizeric.logincore.TestPlugin;
+import com.hizeric.logincore.TestUuids;
 import com.hizeric.logincore.storage.Storage;
 import io.papermc.paper.block.bed.BedEnterAction;
 import io.papermc.paper.block.bed.BedRuleResult;
@@ -78,7 +79,7 @@ class PreAuthRestrictionBypassTest {
 
     @Test
     void authenticatedPlayerCanUseEveryAction() {
-        state.authenticate("AuthGuy");
+        state.authenticate(TestUuids.of("AuthGuy"));
         assertAllHandlersCancelled(player("AuthGuy"), false);
     }
 
@@ -173,6 +174,7 @@ class PreAuthRestrictionBypassTest {
         return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
             (self, method, args) -> switch (method.getName()) {
                 case "getName" -> name;
+                case "getUniqueId" -> TestUuids.of(name);
                 case "isOnline" -> Boolean.TRUE;
                 case "getServer" -> server();
                 case "sendMessage", "kick", "kickPlayer" -> null;

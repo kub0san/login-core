@@ -1,6 +1,7 @@
 package com.hizeric.logincore.session;
 
 import com.hizeric.logincore.TestPlugin;
+import com.hizeric.logincore.TestUuids;
 import com.hizeric.logincore.command.AdminCommand;
 import com.hizeric.logincore.storage.Storage;
 import io.papermc.paper.block.bed.BedEnterAction;
@@ -82,14 +83,14 @@ class PreAuthRestrictionListenerTest {
     @Test
     void unclassifiedAndOfflineNamesFailClosed() throws Exception {
         listener.onJoin(player("UnknownGuy"));
-        assertTrue(listener.shouldRestrict("UnknownGuy"));
+        assertTrue(listener.shouldRestrict(player("UnknownGuy")));
 
         storage.setClassification("OfflineGuy", "OFFLINE").get();
         listener.onJoin(player("OfflineGuy"));
-        assertTrue(listener.shouldRestrict("OfflineGuy"));
+        assertTrue(listener.shouldRestrict(player("OfflineGuy")));
 
-        state.authenticate("offlineguy");
-        assertFalse(listener.shouldRestrict("OfflineGuy"));
+        state.authenticate(TestUuids.of("offlineguy"));
+        assertFalse(listener.shouldRestrict(player("OfflineGuy")));
     }
 
     @Test
@@ -97,10 +98,10 @@ class PreAuthRestrictionListenerTest {
         storage.setClassification("PremiumGuy", "PREMIUM").get();
 
         listener.onJoin(player("PremiumGuy"));
-        await(() -> state.isAuthenticated("premiumguy"));
+        await(() -> state.isAuthenticated(TestUuids.of("premiumguy")));
 
-        assertTrue(state.isAuthenticated("premiumguy"));
-        assertFalse(listener.shouldRestrict("PREMIUMGUY"));
+        assertTrue(state.isAuthenticated(TestUuids.of("premiumguy")));
+        assertFalse(listener.shouldRestrict(player("PREMIUMGUY")));
     }
 
     @Test
@@ -114,8 +115,8 @@ class PreAuthRestrictionListenerTest {
 
         assertFalse(kicks.isEmpty(), "stored PREMIUM must be kicked when premium support is unavailable");
         assertTrue(kicks.get(0).toLowerCase().contains("unavailable"), kicks.toString());
-        assertFalse(state.isAuthenticated("premiumguy"));
-        assertTrue(listener.shouldRestrict("PremiumGuy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("premiumguy")));
+        assertTrue(listener.shouldRestrict(player("PremiumGuy")));
     }
 
     @Test
@@ -124,10 +125,10 @@ class PreAuthRestrictionListenerTest {
         List<String> kicks = new CopyOnWriteArrayList<>();
 
         listener.onJoin(player("PremiumGuy", kicks));
-        await(() -> state.isAuthenticated("premiumguy"));
+        await(() -> state.isAuthenticated(TestUuids.of("premiumguy")));
 
-        assertTrue(state.isAuthenticated("premiumguy"));
-        assertFalse(listener.shouldRestrict("PREMIUMGUY"));
+        assertTrue(state.isAuthenticated(TestUuids.of("premiumguy")));
+        assertFalse(listener.shouldRestrict(player("PREMIUMGUY")));
         assertTrue(kicks.isEmpty(), kicks.toString());
     }
 
@@ -137,8 +138,8 @@ class PreAuthRestrictionListenerTest {
 
         listener.onJoin(player("UnknownGuy"));
 
-        assertFalse(state.isAuthenticated("unknownguy"));
-        assertTrue(listener.shouldRestrict("UnknownGuy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("unknownguy")));
+        assertTrue(listener.shouldRestrict(player("UnknownGuy")));
     }
 
     @Test
@@ -153,20 +154,20 @@ class PreAuthRestrictionListenerTest {
         storage.setClassification("PremiumGuy", "PREMIUM").get();
         listener.onJoin(player("PremiumGuy"));
         assertTrue(listener.hasPendingLogin("PremiumGuy"));
-        await(() -> state.isAuthenticated("premiumguy"));
-        assertTrue(state.isAuthenticated("premiumguy"));
+        await(() -> state.isAuthenticated(TestUuids.of("premiumguy")));
+        assertTrue(state.isAuthenticated(TestUuids.of("premiumguy")));
 
         listener.onQuit(player("PremiumGuy"));
 
         assertFalse(listener.hasPendingLogin("premiumguy"));
-        assertFalse(state.isAuthenticated("PremiumGuy"));
-        assertTrue(listener.shouldRestrict("PremiumGuy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("PremiumGuy")));
+        assertTrue(listener.shouldRestrict(player("PremiumGuy")));
     }
 
     @Test
     void cancelIfRestrictedCancelsOnlyRestrictedPlayers() {
         Player restricted = player("RestrictedGuy");
-        state.authenticate("AuthGuy");
+        state.authenticate(TestUuids.of("AuthGuy"));
         Player authenticated = player("AuthGuy");
         RecordingCancellable restrictedEvent = new RecordingCancellable();
         RecordingCancellable authenticatedEvent = new RecordingCancellable();
@@ -204,7 +205,7 @@ class PreAuthRestrictionListenerTest {
     void projectileShotByRestrictedPlayerIsCancelled() {
         Player shooter = player("RestrictedShooter");
         Player victim = player("Victim");
-        state.authenticate("victim");
+        state.authenticate(TestUuids.of("victim"));
         Projectile projectile = projectile(shooter);
         // The 4-arg overload builds a DamageSource via Bukkit.getUnsafe(), which is unset in unit tests.
         EntityDamageByEntityEvent event =
@@ -235,7 +236,7 @@ class PreAuthRestrictionListenerTest {
     @Test
     void newHandlersCancelOnlyRestrictedPlayers() {
         Player restricted = player("RestrictedGuy");
-        state.authenticate("AuthGuy");
+        state.authenticate(TestUuids.of("AuthGuy"));
         Player authenticated = player("AuthGuy");
 
         assertHandlerCancellation(restricted, true);
@@ -276,6 +277,7 @@ class PreAuthRestrictionListenerTest {
         return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
             (self, method, args) -> switch (method.getName()) {
                 case "getName" -> name;
+                case "getUniqueId" -> TestUuids.of(name);
                 case "hasPermission" -> hasPermission;
                 case "isOnline" -> Boolean.TRUE;
                 case "getServer" -> server();
@@ -340,6 +342,7 @@ class PreAuthRestrictionListenerTest {
         return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
             (self, method, args) -> switch (method.getName()) {
                 case "getName" -> name;
+                case "getUniqueId" -> TestUuids.of(name);
                 case "isOnline" -> Boolean.TRUE;
                 case "getServer" -> server();
                 case "kick", "kickPlayer" -> {

@@ -1,6 +1,7 @@
 package com.hizeric.logincore.session;
 
 import com.hizeric.logincore.TestPlugin;
+import com.hizeric.logincore.TestUuids;
 import com.hizeric.logincore.storage.Storage;
 import org.bukkit.entity.Player;
 import org.junit.jupiter.api.AfterEach;
@@ -67,11 +68,12 @@ class PreAuthRestrictionListenerRestoreTest {
 
     @Test
     void invalidTokenDoesNotRestoreButJoinStillProceeds() {
-        listener.onJoin(player("FreshName", "stolen-token"));
+        Player fresh = player("FreshName", "stolen-token");
+        listener.onJoin(fresh);
 
         assertFalse(storage.isRegistered("FreshName").join(), "a stolen token must not restore an account");
-        assertFalse(state.isAuthenticated("FreshName"), "the player stays in password-only pre-auth");
-        assertTrue(listener.shouldRestrict("FreshName"));
+        assertFalse(state.isAuthenticated(TestUuids.of("FreshName")), "the player stays in password-only pre-auth");
+        assertTrue(listener.shouldRestrict(fresh));
         assertTrue(storage.findEvicted("squatter-token").join().isPresent(), "the real archive is untouched");
     }
 
@@ -112,15 +114,16 @@ class PreAuthRestrictionListenerRestoreTest {
     @Test
     void kickClearsPendingLoginPremiumCacheAndAuthState() throws Exception {
         storage.setClassification("PremiumGuy", "PREMIUM").get();
-        listener.onJoin(player("PremiumGuy", null));
-        await(() -> state.isAuthenticated("premiumguy"));
+        Player premium = player("PremiumGuy", null);
+        listener.onJoin(premium);
+        await(() -> state.isAuthenticated(TestUuids.of("premiumguy")));
         assertTrue(listener.hasPendingLogin("PremiumGuy"));
 
-        listener.onKick(player("PremiumGuy", null));
+        listener.onKick(premium);
 
         assertFalse(listener.hasPendingLogin("PremiumGuy"));
-        assertFalse(state.isAuthenticated("PremiumGuy"));
-        assertTrue(listener.shouldRestrict("PremiumGuy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("PremiumGuy")));
+        assertTrue(listener.shouldRestrict(premium));
     }
 
     private static void await(BooleanSupplier condition) throws InterruptedException {
@@ -134,6 +137,7 @@ class PreAuthRestrictionListenerRestoreTest {
         return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
             (self, method, args) -> switch (method.getName()) {
                 case "getName" -> name;
+                case "getUniqueId" -> TestUuids.of(name);
                 case "isOnline" -> Boolean.TRUE;
                 case "retrieveCookie" -> CompletableFuture.completedFuture(AccountCookie.encode(cookie));
                 case "getAddress" -> ADDRESS;

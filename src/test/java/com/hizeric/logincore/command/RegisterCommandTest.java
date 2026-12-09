@@ -1,6 +1,7 @@
 package com.hizeric.logincore.command;
 
 import com.hizeric.logincore.TestPlugin;
+import com.hizeric.logincore.TestUuids;
 import com.hizeric.logincore.command.PasswordCommandTestSupport.Recorder;
 import com.hizeric.logincore.mojang.LookupResult;
 import com.hizeric.logincore.mojang.RateBudget;
@@ -56,7 +57,7 @@ class RegisterCommandTest {
 
         assertTrue(command.onCommand(player.player(), null, "register", new String[]{"secret12", "secret12"}));
 
-        assertTrue(state.isAuthenticated("offlineguy"));
+        assertTrue(state.isAuthenticated(TestUuids.of("offlineguy")));
         assertTrue(storage.verifyPassword("OFFLINEGUY", "secret12").get());
         assertTrue(player.said("registered"), player.transcript());
     }
@@ -67,7 +68,7 @@ class RegisterCommandTest {
 
         assertTrue(command.onCommand(player.player(), null, "register", new String[]{"secret12", "secret13"}));
 
-        assertFalse(state.isAuthenticated("mismatchguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("mismatchguy")));
         assertFalse(storage.verifyPassword("MismatchGuy", "secret12").get());
         assertTrue(player.said("do not match"), player.transcript());
     }
@@ -93,7 +94,7 @@ class RegisterCommandTest {
 
         assertTrue(command.onCommand(player.player(), null, "register", new String[]{"newpass1", "newpass1"}));
 
-        assertFalse(state.isAuthenticated("existingguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("existingguy")));
         assertTrue(storage.verifyPassword("ExistingGuy", "oldpass1").get());
         assertFalse(storage.verifyPassword("ExistingGuy", "newpass1").get());
         assertTrue(player.said("already registered"), player.transcript());
@@ -106,7 +107,7 @@ class RegisterCommandTest {
 
         assertTrue(command.onCommand(player.player(), null, "register", new String[]{"secret12", "secret12"}));
 
-        assertFalse(state.isAuthenticated("premiumguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("premiumguy")));
         assertFalse(storage.verifyPassword("PremiumGuy", "secret12").get());
         assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
     }
@@ -124,7 +125,7 @@ class RegisterCommandTest {
 
         assertEquals(1, calls.get());
         assertTrue(storage.verifyPassword("FRESHGUY", "secret12").get());
-        assertTrue(state.isAuthenticated("freshguy"));
+        assertTrue(state.isAuthenticated(TestUuids.of("freshguy")));
         assertEquals("OFFLINE", storage.classification("FreshGuy").get().orElseThrow());
         assertTrue(player.said("registered"), player.transcript());
     }
@@ -143,7 +144,7 @@ class RegisterCommandTest {
         assertEquals(1, calls.get());
         assertFalse(storage.verifyPassword("Namesake", "secret12").get());
         assertTrue(storage.classification("Namesake").get().isEmpty());
-        assertFalse(state.isAuthenticated("namesake"));
+        assertFalse(state.isAuthenticated(TestUuids.of("namesake")));
         assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
     }
 
@@ -161,7 +162,7 @@ class RegisterCommandTest {
         assertEquals(1, calls.get());
         assertFalse(storage.verifyPassword("TimeoutGuy", "secret12").get());
         assertTrue(storage.classification("TimeoutGuy").get().isEmpty());
-        assertFalse(state.isAuthenticated("timeoutguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("timeoutguy")));
         assertTrue(player.said("verify"), player.transcript());
     }
 
@@ -180,7 +181,7 @@ class RegisterCommandTest {
         assertEquals(0, calls.get());
         assertFalse(storage.verifyPassword("PremiumGuy", "secret12").get());
         assertEquals("PREMIUM", storage.classification("PremiumGuy").get().orElseThrow());
-        assertFalse(state.isAuthenticated("premiumguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("premiumguy")));
     }
 
     @Test
@@ -212,7 +213,7 @@ class RegisterCommandTest {
 
         assertTrue(storage.verifyPassword("ShadowGuy", "secret12").get());
         assertTrue(storage.classification("ShadowGuy").get().isEmpty());
-        assertTrue(state.isAuthenticated("shadowguy"));
+        assertTrue(state.isAuthenticated(TestUuids.of("shadowguy")));
     }
 
     @Test
@@ -228,7 +229,7 @@ class RegisterCommandTest {
 
         assertEquals(RateBudget.GLOBAL_IP_BUCKET, seenIp.get());
         assertTrue(storage.verifyPassword("NOADDRESSGUY", "secret12").get());
-        assertTrue(state.isAuthenticated("noaddressguy"));
+        assertTrue(state.isAuthenticated(TestUuids.of("noaddressguy")));
     }
 
     @Test
@@ -240,7 +241,7 @@ class RegisterCommandTest {
 
         assertTrue(command.onCommand(player.player(), null, "register", new String[]{"secret12", "secret12"}));
 
-        assertFalse(state.isAuthenticated("injectionguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("injectionguy")));
         assertTrue(player.said("<red>INJECTED</red>"), player.transcript());
     }
 

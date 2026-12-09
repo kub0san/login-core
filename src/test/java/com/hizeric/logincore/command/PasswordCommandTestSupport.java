@@ -1,5 +1,6 @@
 package com.hizeric.logincore.command;
 
+import com.hizeric.logincore.TestUuids;
 import com.hizeric.logincore.mojang.RateBudget;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
@@ -39,6 +40,7 @@ final class PasswordCommandTestSupport {
         Player proxy = (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
             (self, method, args) -> switch (method.getName()) {
                 case "getName" -> name;
+                case "getUniqueId" -> TestUuids.of(name);
                 case "getAddress" -> address;
                 case "hasPermission" -> Boolean.TRUE;
                 case "isOnline" -> Boolean.TRUE;

@@ -1,6 +1,7 @@
 package com.hizeric.logincore.authme;
 
 import com.hizeric.logincore.TestPlugin;
+import com.hizeric.logincore.TestUuids;
 import com.hizeric.logincore.decision.LoginDecisionEngine;
 import com.hizeric.logincore.events.LoginEvent;
 import com.hizeric.logincore.events.RegisterEvent;
@@ -392,7 +393,7 @@ class CommitBeforeGrantTest {
                 "a NOT_VERIFIED session must never authenticate via password login");
             assertFalse(kicks.isEmpty(), "an invalid session must kick the player, not authenticate them");
             assertTrue(released.isEmpty(), "an invalid session must never reach the release/grant hook");
-            assertFalse(authState.isAuthenticated("notch"),
+            assertFalse(authState.isAuthenticated(TestUuids.of("notch")),
                 "an invalid session must never mark the player authenticated");
             assertTrue(TestPlugin.firedEvents().stream().noneMatch(fired -> fired instanceof LoginEvent),
                 "an invalid session must never fire the compatibility LoginEvent");
@@ -479,7 +480,7 @@ class CommitBeforeGrantTest {
             assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, event.getLoginResult());
             assertTrue(registrations.isEmpty(), "a banned player must never reach registration");
             assertTrue(grants.isEmpty());
-            assertFalse(authState.isAuthenticated("notch"));
+            assertFalse(authState.isAuthenticated(TestUuids.of("notch")));
             assertTrue(TestPlugin.firedEvents().isEmpty());
         }
     }
@@ -503,7 +504,7 @@ class CommitBeforeGrantTest {
             assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, event.getLoginResult(),
                 "the default production check must cover IP bans");
             assertFalse(storage.isRegistered("Notch").get(), "an IP-banned player must not get an account");
-            assertFalse(authState.isAuthenticated("notch"));
+            assertFalse(authState.isAuthenticated(TestUuids.of("notch")));
             assertTrue(TestPlugin.firedEvents().isEmpty());
         } finally {
             MockBukkit.unmock();
@@ -530,7 +531,7 @@ class CommitBeforeGrantTest {
             assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, event.getLoginResult(),
                 "the default check must cover UUID bans");
             assertFalse(storage.isRegistered("Notch").get(), "a UUID-banned player must not get an account");
-            assertFalse(authState.isAuthenticated("notch"));
+            assertFalse(authState.isAuthenticated(TestUuids.of("notch")));
             assertTrue(TestPlugin.firedEvents().isEmpty());
         } finally {
             MockBukkit.unmock();
@@ -556,7 +557,7 @@ class CommitBeforeGrantTest {
 
             assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, event.getLoginResult());
             assertEquals(List.of("Notch"), registrations, "registration may commit before a later grant throws");
-            assertFalse(authState.isAuthenticated("notch"));
+            assertFalse(authState.isAuthenticated(TestUuids.of("notch")));
 
             listener.onPlayerLogin(loginEvent());
 
@@ -627,7 +628,7 @@ class CommitBeforeGrantTest {
             listener.onAsyncPreLogin(preLogin);
 
             assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, preLogin.getLoginResult());
-            assertFalse(authState.isAuthenticated("Notch"),
+            assertFalse(authState.isAuthenticated(TestUuids.of("Notch")),
                 "a registration failure must not leave stale in-memory authentication");
             assertTrue(TestPlugin.firedEvents().stream().noneMatch(fired -> fired instanceof LoginEvent),
                 "a failed registration must not fire the compatibility LoginEvent");
@@ -644,7 +645,7 @@ class CommitBeforeGrantTest {
             listener(authState, storage, sessions, ignored -> { }, ignored -> { })
                 .onAsyncPreLogin(event());
 
-            assertTrue(authState.isAuthenticated("notch"));
+            assertTrue(authState.isAuthenticated(TestUuids.of("notch")));
         }
     }
 
@@ -661,7 +662,7 @@ class CommitBeforeGrantTest {
             listener.onAsyncPreLogin(event);
 
             assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, event.getLoginResult());
-            assertFalse(authState.isAuthenticated("Notch"),
+            assertFalse(authState.isAuthenticated(TestUuids.of("Notch")),
                 "a player kicked at pre-login must not keep stale in-memory authentication");
         }
     }
@@ -677,7 +678,7 @@ class CommitBeforeGrantTest {
             listener.onAsyncPreLogin(event());
             assertTrue(listener.onPasswordLogin(player()));
 
-            assertTrue(authState.isAuthenticated("notch"));
+            assertTrue(authState.isAuthenticated(TestUuids.of("notch")));
         }
     }
 
@@ -736,13 +737,14 @@ class CommitBeforeGrantTest {
             assertEquals("password-worker", callerThread.get());
             assertEquals("PREMIUM", classification.get(), "commit must finish on the calling thread");
             assertEquals(3, mainCallbacks.size(), "auth state, release and event must be queued for main");
-            assertFalse(authState.isAuthenticated("notch"), "no auth side effect before main callbacks run");
+            assertFalse(authState.isAuthenticated(TestUuids.of("notch")),
+                "no auth side effect before main callbacks run");
             assertTrue(kicks.isEmpty(), kicks.toString());
             assertTrue(TestPlugin.firedEvents().isEmpty(), "events must not fire on the worker thread");
 
             mainCallbacks.forEach(Runnable::run);
 
-            assertTrue(authState.isAuthenticated("notch"));
+            assertTrue(authState.isAuthenticated(TestUuids.of("notch")));
             assertTrue(kicks.isEmpty(), kicks.toString());
             assertEquals(1, TestPlugin.firedEvents().stream().filter(LoginEvent.class::isInstance).count());
         }
@@ -768,7 +770,7 @@ class CommitBeforeGrantTest {
         mainCallbacks.forEach(Runnable::run);
 
         assertEquals(1, kicks.size());
-        assertFalse(authState.isAuthenticated("notch"));
+        assertFalse(authState.isAuthenticated(TestUuids.of("notch")));
         assertTrue(TestPlugin.firedEvents().stream().noneMatch(fired -> fired instanceof LoginEvent));
     }
 
@@ -812,7 +814,7 @@ class CommitBeforeGrantTest {
     }
 
     private static AsyncPlayerPreLoginEvent event(String name) throws Exception {
-        return event(name, UUID.randomUUID());
+        return event(name, TestUuids.of(name));
     }
 
     private static AsyncPlayerPreLoginEvent event(String name, UUID uniqueId) throws Exception {
@@ -840,6 +842,7 @@ class CommitBeforeGrantTest {
         return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
             (proxy, method, args) -> switch (method.getName()) {
                 case "getName" -> name;
+                case "getUniqueId" -> TestUuids.of(name);
                 case "getAddress" -> address;
                 case "kick" -> {
                     kicks.add("kick:" + MiniMessage.miniMessage().serialize((Component) args[0]));

@@ -1,6 +1,7 @@
 package com.hizeric.logincore.command;
 
 import com.hizeric.logincore.TestPlugin;
+import com.hizeric.logincore.TestUuids;
 import com.hizeric.logincore.command.PasswordCommandTestSupport.Recorder;
 import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
@@ -42,7 +43,7 @@ class ChangepasswordCommandTest {
 
     @Test
     void changesPasswordAfterVerifyingTheOldOne() throws Exception {
-        state.authenticate("OfflineGuy");
+        state.authenticate(TestUuids.of("OfflineGuy"));
         Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
 
         assertTrue(command.onCommand(player.player(), null, "changepassword",
@@ -55,7 +56,7 @@ class ChangepasswordCommandTest {
 
     @Test
     void wrongOldPasswordLeavesThePasswordAlone() throws Exception {
-        state.authenticate("OfflineGuy");
+        state.authenticate(TestUuids.of("OfflineGuy"));
         Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
 
         assertTrue(command.onCommand(player.player(), null, "changepassword",
@@ -110,7 +111,7 @@ class ChangepasswordCommandTest {
         PasswordCommandTestSupport.storeRawClassification(
             temporaryDirectory.resolve("changepassword.db"), "PremiumGuy", "premium");
         assertEquals("premium", storage.classification("PremiumGuy").get().orElseThrow());
-        state.authenticate("PremiumGuy");
+        state.authenticate(TestUuids.of("PremiumGuy"));
         Recorder player = PasswordCommandTestSupport.player("PremiumGuy");
 
         assertTrue(command.onCommand(player.player(), null, "changepassword",
@@ -123,7 +124,7 @@ class ChangepasswordCommandTest {
 
     @Test
     void controlCharactersInPasswordsAreRejectedBeforeWork() throws Exception {
-        state.authenticate("OfflineGuy");
+        state.authenticate(TestUuids.of("OfflineGuy"));
         Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
 
         assertTrue(command.onCommand(player.player(), null, "changepassword",
@@ -141,7 +142,7 @@ class ChangepasswordCommandTest {
 
     @Test
     void fiveWrongOldPasswordsKickAndLeaveThePasswordAlone() throws Exception {
-        state.authenticate("OfflineGuy");
+        state.authenticate(TestUuids.of("OfflineGuy"));
         Recorder player = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
 
         for (int attempt = 1; attempt <= 5; attempt++) {
@@ -159,8 +160,8 @@ class ChangepasswordCommandTest {
     @Test
     void wrongOldPasswordsFromDifferentNamesShareTheIpBudget() throws Exception {
         storage.registerPlayer("SecondGuy", "secret12").get();
-        state.authenticate("OfflineGuy");
-        state.authenticate("SecondGuy");
+        state.authenticate(TestUuids.of("OfflineGuy"));
+        state.authenticate(TestUuids.of("SecondGuy"));
         Recorder first = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
         Recorder second = PasswordCommandTestSupport.player("SecondGuy", "203.0.113.1");
 
@@ -181,8 +182,8 @@ class ChangepasswordCommandTest {
         RateBudget budget = new RateBudget(100, Duration.ofMinutes(10), 1, Duration.ofMinutes(1));
         ChangepasswordCommand limited =
             new ChangepasswordCommand(TestPlugin.create(), Runnable::run, storage, state, budget);
-        state.authenticate("OfflineGuy");
-        state.authenticate("AnotherGuy");
+        state.authenticate(TestUuids.of("OfflineGuy"));
+        state.authenticate(TestUuids.of("AnotherGuy"));
         Recorder first = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
         Recorder rotated = PasswordCommandTestSupport.player("AnotherGuy", "203.0.113.1");
 
@@ -201,8 +202,8 @@ class ChangepasswordCommandTest {
         RateBudget budget = new RateBudget(1, Duration.ofMinutes(10), 100, Duration.ofMinutes(1));
         ChangepasswordCommand limited =
             new ChangepasswordCommand(TestPlugin.create(), Runnable::run, storage, state, budget);
-        state.authenticate("OfflineGuy");
-        state.authenticate("AnotherGuy");
+        state.authenticate(TestUuids.of("OfflineGuy"));
+        state.authenticate(TestUuids.of("AnotherGuy"));
         Recorder first = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
         Recorder second = PasswordCommandTestSupport.player("AnotherGuy", "203.0.113.2");
 

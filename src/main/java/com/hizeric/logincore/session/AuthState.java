@@ -1,31 +1,45 @@
 package com.hizeric.logincore.session;
 
-import java.util.Locale;
+import org.bukkit.entity.Player;
+
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** In-memory authenticated names. Persistent login state stays in Storage. */
+/** In-memory authenticated connections, keyed by player UUID. Persistent login state stays in Storage. */
 public final class AuthState {
 
-    private final Set<String> authenticated = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> authenticated = ConcurrentHashMap.newKeySet();
 
-    public void authenticate(String playerName) {
-        if (playerName != null && !playerName.isBlank()) {
-            authenticated.add(normalize(playerName));
+    public void authenticate(UUID uuid) {
+        if (uuid != null) {
+            authenticated.add(uuid);
         }
     }
 
-    public boolean isAuthenticated(String playerName) {
-        return playerName != null && authenticated.contains(normalize(playerName));
-    }
-
-    public void logout(String playerName) {
-        if (playerName != null) {
-            authenticated.remove(normalize(playerName));
+    public void authenticate(Player player) {
+        if (player != null) {
+            authenticate(player.getUniqueId());
         }
     }
 
-    private static String normalize(String playerName) {
-        return playerName.toLowerCase(Locale.ROOT);
+    public boolean isAuthenticated(UUID uuid) {
+        return uuid != null && authenticated.contains(uuid);
+    }
+
+    public boolean isAuthenticated(Player player) {
+        return player != null && isAuthenticated(player.getUniqueId());
+    }
+
+    public void logout(UUID uuid) {
+        if (uuid != null) {
+            authenticated.remove(uuid);
+        }
+    }
+
+    public void logout(Player player) {
+        if (player != null) {
+            logout(player.getUniqueId());
+        }
     }
 }

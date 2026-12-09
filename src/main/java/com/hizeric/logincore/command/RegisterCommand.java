@@ -127,7 +127,7 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
             storage.setLoggedIn(name).get();
             storeAccountCookie(player);
             onMain.accept(() -> {
-                authState.authenticate(name);
+                authState.authenticate(player.getUniqueId());
                 plugin.getServer().getPluginManager().callEvent(new RegisterEvent(player));
                 message(sender, "<green>Account registered. You are now logged in.");
             });

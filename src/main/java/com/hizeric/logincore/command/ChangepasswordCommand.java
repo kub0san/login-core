@@ -97,7 +97,7 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
                 onMain.accept(() -> message(sender, "<red>Premium accounts do not use passwords."));
                 return;
             }
-            if (!authState.isAuthenticated(name)) {
+            if (!authState.isAuthenticated(player.getUniqueId())) {
                 onMain.accept(() -> message(sender, "<red>Log in first: /login or /register."));
                 return;
             }

@@ -1,6 +1,7 @@
 package com.hizeric.logincore.command;
 
 import com.hizeric.logincore.TestPlugin;
+import com.hizeric.logincore.TestUuids;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
 import org.junit.jupiter.api.Test;
@@ -50,7 +51,7 @@ class ClassificationImmutabilityTest {
                 "register", new String[]{"secret12", "secret13"}));
 
             // /changepassword: a valid change and an invalid attempt using the now-stale old password.
-            state.authenticate("OfflineGuy");
+            state.authenticate(TestUuids.of("OfflineGuy"));
             assertTrue(changepassword.onCommand(offline.player(), null, "changepassword",
                 new String[]{"secret12", "newsecret"}));
             assertTrue(changepassword.onCommand(offline.player(), null, "changepassword",
@@ -63,7 +64,7 @@ class ClassificationImmutabilityTest {
             assertEquals(2, storage.summary().get().classifications(),
                 "public commands never add a classification row");
             assertEquals(0, storage.summary().get().links(), "public commands never create a premium link");
-            assertFalse(state.isAuthenticated("premiumguy"), "PREMIUM must never be password-authenticated");
+            assertFalse(state.isAuthenticated(TestUuids.of("premiumguy")), "PREMIUM must never be password-authenticated");
         }
     }
 }

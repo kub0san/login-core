@@ -43,6 +43,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -119,10 +120,10 @@ public final class PreAuthRestrictionListener implements Listener {
                 if ("PREMIUM".equalsIgnoreCase(result.orElse(null))) {
                     if (Boolean.TRUE.equals(premiumAvailable.get())) {
                         premiumNames.add(name);
-                        authState.authenticate(name);
+                        authState.authenticate(player.getUniqueId());
                     } else {
                         onMain.accept(() -> player.kick(UNAVAILABLE_KICK));
-                        authState.logout(name);
+                        authState.logout(player.getUniqueId());
                     }
                 }
             }), workers);
@@ -198,7 +199,7 @@ public final class PreAuthRestrictionListener implements Listener {
     }
 
     private boolean restoreAllowed(Player player, String name) {
-        return player.isOnline() && joinedAt.containsKey(name) && !authState.isAuthenticated(name);
+        return player.isOnline() && joinedAt.containsKey(name) && !authState.isAuthenticated(player.getUniqueId());
     }
 
     private void showPrompt(Player player, String name, boolean registered) {
@@ -207,7 +208,7 @@ public final class PreAuthRestrictionListener implements Listener {
         }
         onMain.accept(() -> {
             try {
-                if (!player.isOnline() || !joinedAt.containsKey(name) || authState.isAuthenticated(name)) {
+                if (!player.isOnline() || !joinedAt.containsKey(name) || authState.isAuthenticated(player.getUniqueId())) {
                     return;
                 }
                 var dialog = registered
@@ -227,7 +228,7 @@ public final class PreAuthRestrictionListener implements Listener {
 
     void onQuit(Player player) {
         if (player != null) {
-            cleanup(normalize(player.getName()));
+            cleanup(normalize(player.getName()), player.getUniqueId());
         }
     }
 
@@ -238,32 +239,32 @@ public final class PreAuthRestrictionListener implements Listener {
 
     void onKick(Player player) {
         if (player != null) {
-            cleanup(normalize(player.getName()));
+            cleanup(normalize(player.getName()), player.getUniqueId());
         }
     }
 
     /** Shared quit/kick/timeout cleanup: a kicked pre-auth player must not stay authenticated. */
-    private void cleanup(String name) {
+    private void cleanup(String name, UUID uuid) {
         joinedAt.remove(name);
         premiumNames.remove(name);
         moveWarned.remove(name);
-        authState.logout(name);
+        authState.logout(uuid);
         if (joinedAt.isEmpty() && timeoutTask != null) {
             timeoutTask.cancel();
             timeoutTask = null;
         }
     }
 
-    boolean shouldRestrict(String name) {
-        if (name == null) {
+    boolean shouldRestrict(Player player) {
+        if (player == null) {
             return true;
         }
-        String key = normalize(name);
-        return !authState.isAuthenticated(key) && !premiumNames.contains(key);
+        String key = normalize(player.getName());
+        return !authState.isAuthenticated(player.getUniqueId()) && !premiumNames.contains(key);
     }
 
     boolean cancelIfRestricted(Player player, Cancellable event) {
-        if (player == null || !shouldRestrict(player.getName())) {
+        if (player == null || !shouldRestrict(player)) {
             return false;
         }
         event.setCancelled(true);
@@ -302,11 +303,14 @@ public final class PreAuthRestrictionListener implements Listener {
         long now = System.currentTimeMillis();
         for (Map.Entry<String, Long> entry : joinedAt.entrySet()) {
             String name = entry.getKey();
-            if (!isTimedOut(entry.getValue(), now, TIMEOUT_MILLIS) || !shouldRestrict(name)) {
+            if (!isTimedOut(entry.getValue(), now, TIMEOUT_MILLIS)) {
                 continue;
             }
             Player player = Bukkit.getPlayer(name);
-            cleanup(name);
+            if (!shouldRestrict(player)) {
+                continue;
+            }
+            cleanup(name, player == null ? null : player.getUniqueId());
             if (player != null && player.isOnline()) {
                 player.kick(TIMEOUT_KICK);
             }

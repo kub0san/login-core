@@ -1,6 +1,7 @@
 package com.hizeric.logincore.command;
 
 import com.hizeric.logincore.TestPlugin;
+import com.hizeric.logincore.TestUuids;
 import com.hizeric.logincore.command.PasswordCommandTestSupport.Recorder;
 import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
@@ -55,7 +56,7 @@ class LoginCommandTest {
 
         assertTrue(command.onCommand(player.player(), null, "login", new String[]{"secret12"}));
 
-        assertTrue(state.isAuthenticated("offlineguy"));
+        assertTrue(state.isAuthenticated(TestUuids.of("offlineguy")));
         assertTrue(player.said("logged in"), player.transcript());
         assertTrue(player.kicks().isEmpty());
     }
@@ -68,7 +69,7 @@ class LoginCommandTest {
 
         assertTrue(hooked.onCommand(player.player(), null, "login", new String[]{"secret12"}));
 
-        assertFalse(state.isAuthenticated("offlineguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("offlineguy")));
         assertTrue(player.transcript().isEmpty(), player.transcript());
         assertEquals(0, loggedFlag("OfflineGuy"),
             "a rejected password hook must not leave the authme row flagged as logged in");
@@ -84,7 +85,7 @@ class LoginCommandTest {
 
         assertTrue(hooked.onCommand(player.player(), null, "login", new String[]{"secret12"}));
 
-        assertFalse(state.isAuthenticated("offlineguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("offlineguy")));
         assertEquals(0, loggedFlag("OfflineGuy"),
             "a throwing password hook must not leave the authme row flagged as logged in");
         assertTrue(player.said("<red>INJECTED</red>"), player.transcript());
@@ -101,7 +102,7 @@ class LoginCommandTest {
 
         assertTrue(command.onCommand(player.player(), null, "login", new String[]{"secret12"}));
 
-        assertFalse(state.isAuthenticated("premiumguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("premiumguy")));
         assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
     }
 
@@ -111,7 +112,7 @@ class LoginCommandTest {
 
         assertTrue(command.onCommand(player.player(), null, "login", new String[]{"secret\n12"}));
 
-        assertFalse(state.isAuthenticated("offlineguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("offlineguy")));
         assertTrue(player.said("Invalid password"), player.transcript());
     }
 
@@ -156,7 +157,7 @@ class LoginCommandTest {
 
         assertTrue(command.onCommand(player.player(), null, "login", new String[]{"wrongpass"}));
 
-        assertFalse(state.isAuthenticated("offlineguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("offlineguy")));
         assertTrue(player.said("attempts remaining"), player.transcript());
         assertTrue(player.kicks().isEmpty());
     }
@@ -170,7 +171,7 @@ class LoginCommandTest {
             assertEquals(attempt < 5 ? 0 : 1, player.kicks().size(), player.transcript());
         }
 
-        assertFalse(state.isAuthenticated("offlineguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("offlineguy")));
         assertEquals(1, player.kicks().size());
         assertEquals("Too many failed login attempts. Reconnect and try again.", player.kicks().get(0));
         assertEquals(4, player.messages().size(), player.transcript());
@@ -207,7 +208,7 @@ class LoginCommandTest {
 
         assertTrue(command.onCommand(player.player(), null, "login", new String[]{"secret12"}));
 
-        assertTrue(state.isAuthenticated("offlineguy"));
+        assertTrue(state.isAuthenticated(TestUuids.of("offlineguy")));
     }
 
     @Test
@@ -218,7 +219,7 @@ class LoginCommandTest {
 
         assertTrue(command.onCommand(player.player(), null, "login", new String[]{"secret12"}));
 
-        assertFalse(state.isAuthenticated("premiumguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("premiumguy")));
         assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
     }
 
@@ -242,7 +243,7 @@ class LoginCommandTest {
         assertTrue(first.said("attempts remaining"), first.transcript());
         assertTrue(rotated.said("Too many attempts"), rotated.transcript());
         assertFalse(rotated.said("logged in"), rotated.transcript());
-        assertFalse(state.isAuthenticated("rotatedguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("rotatedguy")));
     }
 
     @Test
@@ -258,7 +259,7 @@ class LoginCommandTest {
         assertTrue(limited.onCommand(second.player(), null, "login", new String[]{"secret12"}));
 
         assertTrue(second.said("Too many attempts"), second.transcript());
-        assertFalse(state.isAuthenticated("otherguy"));
+        assertFalse(state.isAuthenticated(TestUuids.of("otherguy")));
         assertFalse(second.said("logged in"), second.transcript());
     }
 }

@@ -122,7 +122,7 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
                 }
                 onMain.accept(() -> {
                     failures.remove(name);
-                    authState.authenticate(name);
+                    authState.authenticate(player.getUniqueId());
                     message(sender, "<green>You are now logged in.");
                 });
                 return;

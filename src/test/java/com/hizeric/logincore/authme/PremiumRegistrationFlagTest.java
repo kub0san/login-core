@@ -88,7 +88,7 @@ class PremiumRegistrationFlagTest {
             AsyncPlayerPreLoginEvent preLogin = preLoginEvent();
             listener.onAsyncPreLogin(preLogin);
             assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, preLogin.getLoginResult());
-            assertTrue(authState.isAuthenticated(NAME), "auto-login must authenticate in memory");
+            assertTrue(authState.isAuthenticated(MOJANG_UUID), "auto-login must authenticate in memory");
             assertTrue(TestPlugin.firedEvents().isEmpty(), "LoginEvent waits for PlayerLoginEvent");
 
             List<String> kicks = new ArrayList<>();
@@ -128,6 +128,7 @@ class PremiumRegistrationFlagTest {
         return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
             (proxy, method, args) -> switch (method.getName()) {
                 case "getName" -> NAME;
+                case "getUniqueId" -> MOJANG_UUID;
                 case "getAddress" -> new InetSocketAddress("127.0.0.1", 25565);
                 case "kick" -> { kicks.add("kick"); yield null; }
                 case "kickPlayer" -> { kicks.add("kickPlayer"); yield null; }

@@ -193,7 +193,7 @@ public final class AuthMeLoginListener implements Listener {
             return;
         }
         if (isBanned.test(event.getName(), event.getAddress()) || isUuidBanned(event.getUniqueId())) {
-            authState.logout(event.getName());
+            authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, "You are banned from this server.");
             return;
         }
@@ -233,12 +233,12 @@ public final class AuthMeLoginListener implements Listener {
                 }
                 if (!register.test(event.getName(), randomPassword())) {
                     plugin.getLogger().severe("Could not prepare the account for " + event.getName());
-                    authState.logout(event.getName());
+                    authState.logout(event.getUniqueId());
                     event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("account-conflict"));
                     return;
                 }
             }
-            authState.authenticate(event.getName());
+            authState.authenticate(event.getUniqueId());
             grant.accept(event.getName());
             onVerifiedLogin.accept(session.connectionId());
             // Mark for events only after every step succeeded, so a failure caught below cannot
@@ -250,7 +250,7 @@ public final class AuthMeLoginListener implements Listener {
             plugin.getLogger().severe("Login verification rejected the verified login for "
                 + event.getName() + ": " + ex.getMessage());
             // A pre-login kick gets no PlayerQuitEvent, so clear any authentication set before the failure.
-            authState.logout(event.getName());
+            authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
                 "Authentication could not be completed. Please try again later.");
         }
@@ -349,7 +349,7 @@ public final class AuthMeLoginListener implements Listener {
         // Consume the marker before the result check so a rejected join cannot leave a stale event.
         boolean registered = pendingRegistrations.remove(registrationKey(name, event.getAddress()));
         if (event.getResult() != PlayerLoginEvent.Result.ALLOWED) {
-            authState.logout(name);
+            authState.logout(player.getUniqueId());
             return;
         }
         if (registered) {
@@ -359,7 +359,7 @@ public final class AuthMeLoginListener implements Listener {
             return;
         }
         // Pre-authenticated premium auto-login: no registration, and the password hook is not used.
-        if (authState.isAuthenticated(name)) {
+        if (authState.isAuthenticated(player.getUniqueId())) {
             // Phase 3 pattern: read the committed token (the migration's new token on a rename)
             // and store the cookie on main, best-effort.
             storeAccountCookie(player);
@@ -397,11 +397,11 @@ public final class AuthMeLoginListener implements Listener {
             plugin.getLogger().severe("Premium identity for " + session.name()
                 + " could not be persisted after password login; refusing to release.");
             onMain.accept(() -> player.kick(message("account-conflict")));
-            onMain.accept(() -> authState.logout(player.getName()));
+            onMain.accept(() -> authState.logout(player.getUniqueId()));
             return false;
         }
         storeAccountCookie(player);
-        onMain.accept(() -> authState.authenticate(player.getName()));
+        onMain.accept(() -> authState.authenticate(player.getUniqueId()));
         onMain.accept(() -> onVerifiedLogin.accept(session.connectionId()));
         onMain.accept(() -> plugin.getServer().getPluginManager().callEvent(new LoginEvent(player)));
         return true;
