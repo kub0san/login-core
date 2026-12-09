@@ -15,7 +15,7 @@ ship; they are a reference, not a source of copied code.
 
 ## Vendored files
 
-- `src/main/java/com/hizeric/logincore/authme/BCrypt.java` — self-contained BCrypt
+- `src/main/java/com/hizeric/logincore/auth/BCrypt.java` — self-contained BCrypt
   implementation vendored from jBCrypt 0.4 (Damien Miller, ISC-style licence),
   upstream path `src/main/java/org/mindrot/BCrypt.java` at
   https://github.com/jeremyh/jBCrypt (tree `e015c2c`); upstream copyright header
@@ -28,7 +28,7 @@ ship; they are a reference, not a source of copied code.
   instead.
 
 Local file using the vendored source (not itself vendored):
-`src/main/java/com/hizeric/logincore/authme/AuthMePasswords.java`.
+`src/main/java/com/hizeric/logincore/auth/PasswordHasher.java`.
 
 When a file is vendored, retain its upstream copyright and licence headers
 verbatim and list it here with its upstream path.

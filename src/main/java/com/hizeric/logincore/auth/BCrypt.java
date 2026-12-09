@@ -1,4 +1,4 @@
-package com.hizeric.logincore.authme;
+package com.hizeric.logincore.auth;
 
 // PROVENANCE (login-core): vendored from jBCrypt 0.4 by Damien Miller,
 // https://github.com/jeremyh/jBCrypt — src/main/java/org/mindrot/BCrypt.java

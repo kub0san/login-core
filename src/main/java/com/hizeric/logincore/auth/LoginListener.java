@@ -1,4 +1,4 @@
-package com.hizeric.logincore.authme;
+package com.hizeric.logincore.auth;
 
 import com.hizeric.logincore.events.LoginEvent;
 import com.hizeric.logincore.events.RegisterEvent;
@@ -36,7 +36,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
-public final class AuthMeLoginListener implements Listener {
+public final class LoginListener implements Listener {
 
     private final Plugin plugin;
     private final AuthState authState;
@@ -59,7 +59,7 @@ public final class AuthMeLoginListener implements Listener {
     private boolean cookieEnabled = true;
 
     /** Production wiring: LoginCore supplies the effective (Q7-reconciled) config toggles. */
-    public AuthMeLoginListener(Plugin plugin, AuthState authState, Storage storage,
+    public LoginListener(Plugin plugin, AuthState authState, Storage storage,
                                VerifiedSessions verifiedSessions, Consumer<String> onVerifiedLogin,
                                boolean migrationEnabled, boolean cookieEnabled) {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin);
@@ -67,7 +67,7 @@ public final class AuthMeLoginListener implements Listener {
         this.cookieEnabled = cookieEnabled;
     }
 
-    public AuthMeLoginListener(Plugin plugin, AuthState authState, Storage storage,
+    public LoginListener(Plugin plugin, AuthState authState, Storage storage,
                                VerifiedSessions verifiedSessions, Consumer<String> onVerifiedLogin) {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin,
             name -> storage.setLoggedIn(name).join(),
@@ -81,20 +81,20 @@ public final class AuthMeLoginListener implements Listener {
             }, bukkitBanCheck(plugin), mainThreadExecutor(plugin));
     }
 
-    AuthMeLoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
+    LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
                         Consumer<String> onVerifiedLogin, Consumer<String> grant) {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, name -> true,
             (name, password) -> true, bukkitBanCheck(plugin), mainThreadExecutor(plugin));
     }
 
-    AuthMeLoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
+    LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
                         Consumer<String> onVerifiedLogin, Consumer<String> grant,
                         Predicate<String> isRegistered, BiPredicate<String, String> register) {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, isRegistered, register,
             bukkitBanCheck(plugin), mainThreadExecutor(plugin));
     }
 
-    AuthMeLoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
+    LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
                         Consumer<String> onVerifiedLogin, Consumer<String> grant,
                         Predicate<String> isRegistered, BiPredicate<String, String> register,
                         BiPredicate<String, InetAddress> isBanned, Consumer<Runnable> onMain) {

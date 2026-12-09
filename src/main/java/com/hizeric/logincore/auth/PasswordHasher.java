@@ -1,4 +1,4 @@
-package com.hizeric.logincore.authme;
+package com.hizeric.logincore.auth;
 
 /**
  * AuthMe password-hash compatibility for login-core.
@@ -8,11 +8,11 @@ package com.hizeric.logincore.authme;
  * an unknown hash is never mistaken for "no password". The vendored algorithm
  * and its provenance are in {@link BCrypt}.
  */
-public final class AuthMePasswords {
+public final class PasswordHasher {
 
     private static final int MAX_ACCEPTED_ROUNDS = 15;
 
-    private AuthMePasswords() {
+    private PasswordHasher() {
     }
 
     /** True only for a well-formed BCrypt hash with rounds in [4, 15]. */

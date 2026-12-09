@@ -1,12 +1,12 @@
 package com.hizeric.logincore;
 
-import com.hizeric.logincore.authme.AuthMeLoginListener;
+import com.hizeric.logincore.auth.LoginListener;
 import com.hizeric.logincore.command.AdminCommand;
 import com.hizeric.logincore.command.ChangepasswordCommand;
 import com.hizeric.logincore.command.LoginCommand;
 import com.hizeric.logincore.command.RegisterCommand;
 import com.hizeric.logincore.config.ConfigUpdater;
-import com.hizeric.logincore.config.LegacyAuthMeImport;
+import com.hizeric.logincore.config.LegacyAccountImport;
 import com.hizeric.logincore.handshake.LoginMetrics;
 import com.hizeric.logincore.handshake.PremiumSupport;
 import com.hizeric.logincore.handshake.PremiumSupportFactory;
@@ -203,8 +203,8 @@ public final class LoginCore extends JavaPlugin {
             LoginMetrics loginMetrics = new LoginMetrics();
             premiumSupport = PremiumSupportFactory.create(this, storage, verifiedSessions, mojang, workers, loginMetrics);
             premiumSupport.registerBukkitEvents();
-            AuthMeLoginListener authListener =
-                new AuthMeLoginListener(this, authState, storage, verifiedSessions,
+            LoginListener authListener =
+                new LoginListener(this, authState, storage, verifiedSessions,
                     premiumSupport.release()::releaseAfterAuth, migrationEnabled, cookieEnabled);
             getServer().getPluginManager().registerEvents(authListener, this);
 
@@ -253,7 +253,7 @@ public final class LoginCore extends JavaPlugin {
         }
 
         var dataFolder = getDataFolder().toPath();
-        LegacyAuthMeImport.ImportResult legacy = LegacyAuthMeImport.importIfNeeded(
+        LegacyAccountImport.ImportResult legacy = LegacyAccountImport.importIfNeeded(
             dataFolder, new ByteArrayInputStream(defaults), getLogger());
         if (legacy.imported()) {
             getLogger().info("Imported legacy AuthMe config: " + legacy.droppedLegacyKeys()

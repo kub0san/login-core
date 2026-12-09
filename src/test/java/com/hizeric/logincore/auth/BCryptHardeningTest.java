@@ -1,4 +1,4 @@
-package com.hizeric.logincore.authme;
+package com.hizeric.logincore.auth;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -18,11 +18,11 @@ class BCryptHardeningTest {
 
     @Test
     void validUpstreamHashesStillVerify() {
-        assertTrue(AuthMePasswords.isSupported(BCRYPT_A));
-        assertTrue(AuthMePasswords.verify("password", BCRYPT_A));
-        assertFalse(AuthMePasswords.verify("wrong-password", BCRYPT_A));
-        assertTrue(AuthMePasswords.isSupported(BCRYPT_2Y));
-        assertTrue(AuthMePasswords.verify("password", BCRYPT_2Y));
+        assertTrue(PasswordHasher.isSupported(BCRYPT_A));
+        assertTrue(PasswordHasher.verify("password", BCRYPT_A));
+        assertFalse(PasswordHasher.verify("wrong-password", BCRYPT_A));
+        assertTrue(PasswordHasher.isSupported(BCRYPT_2Y));
+        assertTrue(PasswordHasher.verify("password", BCRYPT_2Y));
     }
 
     @Test
@@ -31,25 +31,25 @@ class BCryptHardeningTest {
         chars[30] = chars[30] == 'A' ? 'B' : 'A'; // still structurally valid base64
         String tampered = new String(chars);
 
-        assertTrue(AuthMePasswords.isSupported(tampered));
-        assertFalse(AuthMePasswords.verify("password", tampered));
-        assertDoesNotThrow(() -> AuthMePasswords.verify("password", tampered));
+        assertTrue(PasswordHasher.isSupported(tampered));
+        assertFalse(PasswordHasher.verify("password", tampered));
+        assertDoesNotThrow(() -> PasswordHasher.verify("password", tampered));
     }
 
     @Test
     void highRoundsHashIsRejectedBeforeAnyHashingWork() {
         String highRounds = "$2a$30$" + "A".repeat(53);
         assertEquals(60, highRounds.length());
-        assertFalse(AuthMePasswords.isSupported(highRounds));
+        assertFalse(PasswordHasher.isSupported(highRounds));
         assertTimeoutPreemptively(Duration.ofSeconds(2),
-            () -> assertFalse(AuthMePasswords.verify("password", highRounds)));
+            () -> assertFalse(PasswordHasher.verify("password", highRounds)));
     }
 
     @Test
     void belowMinimumRoundsHashIsUnsupported() {
         String lowRounds = "$2a$03$" + "A".repeat(53);
-        assertFalse(AuthMePasswords.isSupported(lowRounds));
-        assertFalse(AuthMePasswords.verify("password", lowRounds));
+        assertFalse(PasswordHasher.isSupported(lowRounds));
+        assertFalse(PasswordHasher.verify("password", lowRounds));
     }
 
     @Test
@@ -65,8 +65,8 @@ class BCryptHardeningTest {
             "$2a$10$" + "!".repeat(53),      // non-base64 payload
         };
         for (String hash : malformed) {
-            assertFalse(AuthMePasswords.isSupported(hash), hash);
-            assertFalse(AuthMePasswords.verify("password", hash), hash);
+            assertFalse(PasswordHasher.isSupported(hash), hash);
+            assertFalse(PasswordHasher.verify("password", hash), hash);
         }
     }
 

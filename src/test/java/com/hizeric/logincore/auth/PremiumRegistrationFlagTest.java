@@ -1,4 +1,4 @@
-package com.hizeric.logincore.authme;
+package com.hizeric.logincore.auth;
 
 import com.hizeric.logincore.TestPlugin;
 import com.hizeric.logincore.events.LoginEvent;
@@ -45,7 +45,7 @@ class PremiumRegistrationFlagTest {
         try (Storage storage = new Storage(database)) {
             VerifiedSessions sessions = new VerifiedSessions();
             assertTrue(sessions.put(session()));
-            AuthMeLoginListener listener = new AuthMeLoginListener(
+            LoginListener listener = new LoginListener(
                 plugin(), new AuthState(), storage, sessions, ignored -> { });
 
             AsyncPlayerPreLoginEvent preLogin = preLoginEvent();
@@ -82,7 +82,7 @@ class PremiumRegistrationFlagTest {
                 MojangClient.SessionResult.verified(MOJANG_UUID, NAME), Optional.empty(),
                 false, false, false, true, "AUTO")));
             AuthState authState = new AuthState();
-            AuthMeLoginListener listener = new AuthMeLoginListener(
+            LoginListener listener = new LoginListener(
                 plugin(), authState, storage, sessions, ignored -> { });
 
             AsyncPlayerPreLoginEvent preLogin = preLoginEvent();

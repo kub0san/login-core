@@ -410,7 +410,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             existingAccountPolicy(),
             attempt.storedClassification
         );
-        // Premium rename migration is owned by AuthMeLoginListener.commitIdentity; a genuine
+        // Premium rename migration is owned by LoginListener.commitIdentity; a genuine
         // cross-UUID conflict stays fail-closed here.
         if (action == LoginDecisionEngine.PostVerifyAction.ACCOUNT_CONFLICT) {
             disconnect(attempt, "account-conflict");

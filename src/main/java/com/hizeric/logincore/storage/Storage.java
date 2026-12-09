@@ -489,8 +489,8 @@ public final class Storage implements AutoCloseable {
     }
 
     private static String hashPassword(String password) {
-        String salt = com.hizeric.logincore.authme.BCrypt.gensalt(12);
-        return com.hizeric.logincore.authme.BCrypt.hashpw(password, salt);
+        String salt = com.hizeric.logincore.auth.BCrypt.gensalt(12);
+        return com.hizeric.logincore.auth.BCrypt.hashpw(password, salt);
     }
 
     /** Inserts an account row; returns false on a unique/NOCASE collision (caller rolls back). */
@@ -545,7 +545,7 @@ public final class Storage implements AutoCloseable {
                 }
             }
         }).thenApplyAsync(
-            hash -> com.hizeric.logincore.authme.AuthMePasswords.verify(password, hash), workers);
+            hash -> com.hizeric.logincore.auth.PasswordHasher.verify(password, hash), workers);
     }
 
     /** Marks an account as logged in. */

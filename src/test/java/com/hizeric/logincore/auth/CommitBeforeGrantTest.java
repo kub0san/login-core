@@ -1,4 +1,4 @@
-package com.hizeric.logincore.authme;
+package com.hizeric.logincore.auth;
 
 import com.hizeric.logincore.TestPlugin;
 import com.hizeric.logincore.TestUuids;
@@ -58,7 +58,7 @@ class CommitBeforeGrantTest {
         VerifiedSessions sessions = new VerifiedSessions();
         sessions.put(session());
         List<String> grants = new ArrayList<>();
-        AuthMeLoginListener listener = listener(storage, sessions, grants);
+        LoginListener listener = listener(storage, sessions, grants);
         AsyncPlayerPreLoginEvent event = event();
 
         listener.onAsyncPreLogin(event);
@@ -75,7 +75,7 @@ class CommitBeforeGrantTest {
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(session());
             List<String> grants = new ArrayList<>();
-            AuthMeLoginListener listener = listener(storage, sessions, grants);
+            LoginListener listener = listener(storage, sessions, grants);
             AsyncPlayerPreLoginEvent event = event();
 
             listener.onAsyncPreLogin(event);
@@ -95,7 +95,7 @@ class CommitBeforeGrantTest {
             AtomicBoolean committedBeforeGrant = new AtomicBoolean(false);
             List<String> released = new ArrayList<>();
             List<String> grants = new ArrayList<>();
-            AuthMeLoginListener listener = listener(storage, sessions, released::add, name -> {
+            LoginListener listener = listener(storage, sessions, released::add, name -> {
                 grants.add(name);
                 committedBeforeGrant.set("PREMIUM".equals(storage.classification("Notch").join().orElse(null))
                     && storage.link("Notch").join().isPresent());
@@ -121,7 +121,7 @@ class CommitBeforeGrantTest {
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(session());
             List<String> grants = new ArrayList<>();
-            AuthMeLoginListener listener = listener(storage, sessions, grants);
+            LoginListener listener = listener(storage, sessions, grants);
             AsyncPlayerPreLoginEvent event = event();
 
             listener.onAsyncPreLogin(event);
@@ -141,7 +141,7 @@ class CommitBeforeGrantTest {
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(session());
             List<String> grants = new ArrayList<>();
-            AuthMeLoginListener listener = listener(storage, sessions, grants);
+            LoginListener listener = listener(storage, sessions, grants);
             AsyncPlayerPreLoginEvent event = event();
 
             listener.onAsyncPreLogin(event);
@@ -174,7 +174,7 @@ class CommitBeforeGrantTest {
                 Optional.empty(), true, shouldRegister, requirePasswordOnce, !requirePasswordOnce,
                 requirePasswordOnce ? "PASSWORD_ONCE" : "AUTO"));
             List<String> grants = new ArrayList<>();
-            AuthMeLoginListener listener = listener(storage, sessions, grants);
+            LoginListener listener = listener(storage, sessions, grants);
             AsyncPlayerPreLoginEvent event = event("new");
 
             listener.onAsyncPreLogin(event);
@@ -206,7 +206,7 @@ class CommitBeforeGrantTest {
             List<String> kicks = new ArrayList<>();
             Player squatter = player("new", squatterAddress, kicks);
             List<String> grants = new ArrayList<>();
-            AuthMeLoginListener listener = listener(storage, sessions, grants);
+            LoginListener listener = listener(storage, sessions, grants);
             listener.onlinePlayerLookup = name -> name.equalsIgnoreCase("new") ? squatter : null;
             Set<String> pending = pendingRegistrations(listener);
             pending.add("new@10.0.0.2");
@@ -233,7 +233,7 @@ class CommitBeforeGrantTest {
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(session("new"));
             List<String> grants = new ArrayList<>();
-            AuthMeLoginListener listener = listener(storage, sessions, grants);
+            LoginListener listener = listener(storage, sessions, grants);
             listener.onlinePlayerLookup = name -> {
                 throw new IllegalStateException("no live server");
             };
@@ -253,7 +253,7 @@ class CommitBeforeGrantTest {
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(session("fresh"));
             List<String> grants = new ArrayList<>();
-            AuthMeLoginListener listener = listener(storage, sessions, grants);
+            LoginListener listener = listener(storage, sessions, grants);
             AsyncPlayerPreLoginEvent event = event("fresh");
 
             listener.onAsyncPreLogin(event);
@@ -271,7 +271,7 @@ class CommitBeforeGrantTest {
             sessions.put(passwordOnceSession());
             List<String> grants = new ArrayList<>();
             List<String> released = new ArrayList<>();
-            AuthMeLoginListener listener = listener(storage, sessions, released::add,
+            LoginListener listener = listener(storage, sessions, released::add,
                 name -> grants.add(name), name -> true, (name, password) -> true);
             AsyncPlayerPreLoginEvent event = event();
 
@@ -296,7 +296,7 @@ class CommitBeforeGrantTest {
             sessions.put(passwordOnceSession());
             List<String> released = new ArrayList<>();
             List<String> kicks = new ArrayList<>();
-            AuthMeLoginListener listener = listener(storage, sessions, released::add,
+            LoginListener listener = listener(storage, sessions, released::add,
                 name -> { }, name -> true, (name, password) -> true);
             AsyncPlayerPreLoginEvent event = event();
 
@@ -328,7 +328,7 @@ class CommitBeforeGrantTest {
         sessions.put(passwordOnceSession());
         List<String> released = new ArrayList<>();
         List<String> kicks = new ArrayList<>();
-        AuthMeLoginListener listener = listener(storage, sessions, released::add,
+        LoginListener listener = listener(storage, sessions, released::add,
             name -> { }, name -> true, (name, password) -> true);
         AsyncPlayerPreLoginEvent event = event();
 
@@ -353,7 +353,7 @@ class CommitBeforeGrantTest {
             sessions.put(passwordOnceSession());
             List<String> released = new ArrayList<>();
             List<String> kicks = new ArrayList<>();
-            AuthMeLoginListener listener = listener(storage, sessions, released::add,
+            LoginListener listener = listener(storage, sessions, released::add,
                 name -> { }, name -> true, (name, password) -> true);
             AsyncPlayerPreLoginEvent event = event();
 
@@ -377,7 +377,7 @@ class CommitBeforeGrantTest {
             AuthState authState = new AuthState();
             List<String> released = new ArrayList<>();
             List<String> kicks = new ArrayList<>();
-            AuthMeLoginListener listener = listener(authState, storage, sessions, released::add,
+            LoginListener listener = listener(authState, storage, sessions, released::add,
                 name -> { }, name -> true, (name, password) -> true);
             AsyncPlayerPreLoginEvent event = event();
 
@@ -414,7 +414,7 @@ class CommitBeforeGrantTest {
         sessions.put(session(true, false));
         List<String> registrations = new ArrayList<>();
         List<String> grants = new ArrayList<>();
-        AuthMeLoginListener listener = listener(storage, sessions, ignored -> { }, grants::add,
+        LoginListener listener = listener(storage, sessions, ignored -> { }, grants::add,
             name -> false, (name, password) -> {
                 registrations.add(name);
                 return true;
@@ -436,7 +436,7 @@ class CommitBeforeGrantTest {
             List<String> registrations = new ArrayList<>();
             List<String> grants = new ArrayList<>();
             AtomicBoolean committedAtRegistration = new AtomicBoolean(false);
-            AuthMeLoginListener listener = listener(storage, sessions, ignored -> { }, grants::add,
+            LoginListener listener = listener(storage, sessions, ignored -> { }, grants::add,
                 name -> false, (name, password) -> {
                     committedAtRegistration.set("PREMIUM".equals(storage.classification(name).join().orElse(null))
                         && storage.link(name).join().isPresent());
@@ -468,7 +468,7 @@ class CommitBeforeGrantTest {
             List<String> registrations = new ArrayList<>();
             List<String> grants = new ArrayList<>();
             AuthState authState = new AuthState();
-            AuthMeLoginListener listener = new AuthMeLoginListener(plugin(), authState, storage, sessions,
+            LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
                 ignored -> { }, grants::add, name -> false, (name, password) -> {
                     registrations.add(name);
                     return true;
@@ -495,8 +495,8 @@ class CommitBeforeGrantTest {
             plugin.getServer().getBanList(BanList.Type.IP)
                 .addBan("127.0.0.1", "test", (Date) null, "test");
             AuthState authState = new AuthState();
-            AuthMeLoginListener listener =
-                new AuthMeLoginListener(plugin, authState, storage, sessions, ignored -> { });
+            LoginListener listener =
+                new LoginListener(plugin, authState, storage, sessions, ignored -> { });
             AsyncPlayerPreLoginEvent event = event();
 
             listener.onAsyncPreLogin(event);
@@ -522,8 +522,8 @@ class CommitBeforeGrantTest {
             plugin.getServer().getBanList(BanList.Type.NAME)
                 .addBan(uuid.toString(), "test", (Date) null, "test");
             AuthState authState = new AuthState();
-            AuthMeLoginListener listener =
-                new AuthMeLoginListener(plugin, authState, storage, sessions, ignored -> { });
+            LoginListener listener =
+                new LoginListener(plugin, authState, storage, sessions, ignored -> { });
             AsyncPlayerPreLoginEvent event = event("Notch", uuid);
 
             listener.onAsyncPreLogin(event);
@@ -545,7 +545,7 @@ class CommitBeforeGrantTest {
             sessions.put(session(true, false));
             List<String> registrations = new ArrayList<>();
             AuthState authState = new AuthState();
-            AuthMeLoginListener listener = new AuthMeLoginListener(plugin(), authState, storage, sessions,
+            LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
                 ignored -> { }, name -> { throw new IllegalStateException("grant failed"); },
                 name -> false, (name, password) -> {
                     registrations.add(name);
@@ -572,7 +572,7 @@ class CommitBeforeGrantTest {
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(session(true, false));
             List<String> registrations = new ArrayList<>();
-            AuthMeLoginListener listener = listener(storage, sessions, ignored -> { }, ignored -> { },
+            LoginListener listener = listener(storage, sessions, ignored -> { }, ignored -> { },
                 name -> false, (name, password) -> {
                     registrations.add(name);
                     return true;
@@ -604,7 +604,7 @@ class CommitBeforeGrantTest {
         try (Storage storage = new Storage(temporaryDirectory.resolve("login-fail.db"))) {
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(session(true, false));
-            AuthMeLoginListener listener = listener(storage, sessions, ignored -> { }, ignored -> { },
+            LoginListener listener = listener(storage, sessions, ignored -> { }, ignored -> { },
                 name -> false, (name, password) -> false);
             AsyncPlayerPreLoginEvent event = event();
             listener.onAsyncPreLogin(event);
@@ -621,7 +621,7 @@ class CommitBeforeGrantTest {
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(session(true, false));
             AuthState authState = new AuthState();
-            AuthMeLoginListener listener = listener(authState, storage, sessions, ignored -> { }, ignored -> { },
+            LoginListener listener = listener(authState, storage, sessions, ignored -> { }, ignored -> { },
                 name -> false, (name, password) -> false);
             AsyncPlayerPreLoginEvent preLogin = event();
 
@@ -655,7 +655,7 @@ class CommitBeforeGrantTest {
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(session());
             AuthState authState = new AuthState();
-            AuthMeLoginListener listener = listener(authState, storage, sessions, ignored -> { },
+            LoginListener listener = listener(authState, storage, sessions, ignored -> { },
                 name -> { throw new RuntimeException("grant failed"); });
             AsyncPlayerPreLoginEvent event = event();
 
@@ -673,7 +673,7 @@ class CommitBeforeGrantTest {
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(passwordOnceSession());
             AuthState authState = new AuthState();
-            AuthMeLoginListener listener = listener(authState, storage, sessions, ignored -> { }, ignored -> { });
+            LoginListener listener = listener(authState, storage, sessions, ignored -> { }, ignored -> { });
 
             listener.onAsyncPreLogin(event());
             assertTrue(listener.onPasswordLogin(player()));
@@ -688,7 +688,7 @@ class CommitBeforeGrantTest {
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(session(true, false));
             List<String> registrationThreads = new ArrayList<>();
-            AuthMeLoginListener listener = new AuthMeLoginListener(plugin(), new AuthState(), storage, sessions,
+            LoginListener listener = new LoginListener(plugin(), new AuthState(), storage, sessions,
                 ignored -> { }, ignored -> { }, name -> false, (name, password) -> {
                     registrationThreads.add(Thread.currentThread().getName());
                     return true;
@@ -717,7 +717,7 @@ class CommitBeforeGrantTest {
             sessions.put(passwordOnceSession());
             List<Runnable> mainCallbacks = new ArrayList<>();
             AuthState authState = new AuthState();
-            AuthMeLoginListener listener = new AuthMeLoginListener(plugin(), authState, storage, sessions,
+            LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
                 ignored -> { }, ignored -> { }, name -> true, (name, password) -> true,
                 (name, address) -> false, mainCallbacks::add);
             List<String> kicks = new ArrayList<>();
@@ -758,7 +758,7 @@ class CommitBeforeGrantTest {
         sessions.put(passwordOnceSession());
         List<Runnable> mainCallbacks = new ArrayList<>();
         AuthState authState = new AuthState();
-        AuthMeLoginListener listener = new AuthMeLoginListener(plugin(), authState, storage, sessions,
+        LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
             ignored -> { }, ignored -> { }, name -> true, (name, password) -> true,
             (name, address) -> false, mainCallbacks::add);
         List<String> kicks = new ArrayList<>();
@@ -778,34 +778,34 @@ class CommitBeforeGrantTest {
         return new PlayerLoginEvent(player(), "127.0.0.1", InetAddress.getByName("127.0.0.1"));
     }
 
-    private static AuthMeLoginListener listener(Storage storage, VerifiedSessions sessions, List<String> grants) {
+    private static LoginListener listener(Storage storage, VerifiedSessions sessions, List<String> grants) {
         return listener(storage, sessions, ignored -> { }, grants::add, name -> true,
             (name, password) -> true);
     }
 
-    private static AuthMeLoginListener listener(Storage storage, VerifiedSessions sessions,
+    private static LoginListener listener(Storage storage, VerifiedSessions sessions,
                                                 Consumer<String> released, Consumer<String> grant) {
         return listener(storage, sessions, released, grant, name -> true, (name, password) -> true);
     }
 
-    private static AuthMeLoginListener listener(Storage storage, VerifiedSessions sessions,
+    private static LoginListener listener(Storage storage, VerifiedSessions sessions,
                                                 Consumer<String> released, Consumer<String> grant,
                                                 Predicate<String> isRegistered,
                                                 BiPredicate<String, String> register) {
         return listener(new AuthState(), storage, sessions, released, grant, isRegistered, register);
     }
 
-    private static AuthMeLoginListener listener(AuthState authState, Storage storage, VerifiedSessions sessions,
+    private static LoginListener listener(AuthState authState, Storage storage, VerifiedSessions sessions,
                                                 Consumer<String> released, Consumer<String> grant) {
         return listener(authState, storage, sessions, released, grant, name -> true,
             (name, password) -> true);
     }
 
-    private static AuthMeLoginListener listener(AuthState authState, Storage storage, VerifiedSessions sessions,
+    private static LoginListener listener(AuthState authState, Storage storage, VerifiedSessions sessions,
                                                 Consumer<String> released, Consumer<String> grant,
                                                 Predicate<String> isRegistered,
                                                 BiPredicate<String, String> register) {
-        return new AuthMeLoginListener(plugin(), authState, storage, sessions, released, grant, isRegistered, register,
+        return new LoginListener(plugin(), authState, storage, sessions, released, grant, isRegistered, register,
             (name, address) -> false, Runnable::run);
     }
 
@@ -857,8 +857,8 @@ class CommitBeforeGrantTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static Set<String> pendingRegistrations(AuthMeLoginListener listener) throws Exception {
-        Field field = AuthMeLoginListener.class.getDeclaredField("pendingRegistrations");
+    private static Set<String> pendingRegistrations(LoginListener listener) throws Exception {
+        Field field = LoginListener.class.getDeclaredField("pendingRegistrations");
         field.setAccessible(true);
         return (Set<String>) field.get(listener);
     }

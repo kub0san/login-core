@@ -21,10 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class LegacyAuthMeImportTest {
+class LegacyAccountImportTest {
 
     private static final Path BUNDLED = Path.of("src", "main", "resources", "config.yml");
-    private static final Logger LOGGER = Logger.getLogger(LegacyAuthMeImportTest.class.getName());
+    private static final Logger LOGGER = Logger.getLogger(LegacyAccountImportTest.class.getName());
     private static final String LEGACY_CONFIG = """
         DataSource:
           backend: MYSQL
@@ -48,7 +48,7 @@ class LegacyAuthMeImportTest {
         byte[] bundled = Files.readAllBytes(BUNDLED);
         Files.write(config, bundled);
 
-        LegacyAuthMeImport.ImportResult result = importIfNeeded(folder);
+        LegacyAccountImport.ImportResult result = importIfNeeded(folder);
 
         assertFalse(result.imported());
         assertEquals(0, result.droppedLegacyKeys());
@@ -66,7 +66,7 @@ class LegacyAuthMeImportTest {
         byte[] existing = "existing-db".getBytes(StandardCharsets.UTF_8);
         Files.write(folder.resolve("logincore.db"), existing);
 
-        LegacyAuthMeImport.ImportResult result = importIfNeeded(folder);
+        LegacyAccountImport.ImportResult result = importIfNeeded(folder);
 
         assertTrue(result.imported());
         assertFalse(result.databaseCopied());
@@ -93,7 +93,7 @@ class LegacyAuthMeImportTest {
             "mySQLDatabase: custom");
         Files.writeString(absent.resolve("config.yml"), sqliteConfig, StandardCharsets.UTF_8);
 
-        LegacyAuthMeImport.ImportResult first = importIfNeeded(absent);
+        LegacyAccountImport.ImportResult first = importIfNeeded(absent);
 
         assertTrue(first.imported());
         assertFalse(first.databaseCopied(), "logincore.db already exists, so no handoff");
@@ -107,7 +107,7 @@ class LegacyAuthMeImportTest {
         Files.write(fresh.resolve("custom.db-wal"), "wal".getBytes(StandardCharsets.UTF_8));
         Files.write(fresh.resolve("custom.db-shm"), "shm".getBytes(StandardCharsets.UTF_8));
 
-        LegacyAuthMeImport.ImportResult second = importIfNeeded(fresh);
+        LegacyAccountImport.ImportResult second = importIfNeeded(fresh);
 
         assertTrue(second.imported());
         assertTrue(second.databaseCopied());
@@ -141,7 +141,7 @@ class LegacyAuthMeImportTest {
         Files.createDirectories(folder);
         Files.writeString(folder.resolve("config.yml"), LEGACY_CONFIG, StandardCharsets.UTF_8);
 
-        LegacyAuthMeImport.ImportResult result = importIfNeeded(folder);
+        LegacyAccountImport.ImportResult result = importIfNeeded(folder);
 
         assertTrue(result.imported());
         // DataSource.backend, DataSource.mySQLDatabase, DataSource.username, settings.foo, Security.password.
@@ -155,13 +155,13 @@ class LegacyAuthMeImportTest {
         Files.writeString(folder.resolve("config.yml"), LEGACY_CONFIG, StandardCharsets.UTF_8);
 
         assertTrue(importIfNeeded(folder).imported());
-        LegacyAuthMeImport.ImportResult second = importIfNeeded(folder);
+        LegacyAccountImport.ImportResult second = importIfNeeded(folder);
         assertFalse(second.imported());
     }
 
-    private LegacyAuthMeImport.ImportResult importIfNeeded(Path folder) throws IOException {
+    private LegacyAccountImport.ImportResult importIfNeeded(Path folder) throws IOException {
         try (InputStream defaults = Files.newInputStream(BUNDLED)) {
-            return LegacyAuthMeImport.importIfNeeded(folder, defaults, LOGGER);
+            return LegacyAccountImport.importIfNeeded(folder, defaults, LOGGER);
         }
     }
 

@@ -1,6 +1,6 @@
 package com.hizeric.logincore;
 
-import com.hizeric.logincore.authme.AuthMePasswords;
+import com.hizeric.logincore.auth.PasswordHasher;
 import com.hizeric.logincore.storage.Storage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -17,7 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class AuthMeCompatTest {
+class PasswordCompatibilityTest {
 
     // Upstream AuthMeReloaded 56e9a66b BCryptTest / BCrypt2yTest vectors for "password".
     private static final String BCRYPT_A = "$2a$10$6iATmYgwJVc3YONhVcZFve3Cfb5GnwvKhJ20r.hMjmcNkIT9.Uh9K";
@@ -28,23 +28,23 @@ class AuthMeCompatTest {
 
     @Test
     void bcryptHashFromUpstreamVectorVerifies() {
-        assertTrue(AuthMePasswords.isSupported(BCRYPT_A));
-        assertTrue(AuthMePasswords.verify("password", BCRYPT_A));
-        assertFalse(AuthMePasswords.verify("wrong-password", BCRYPT_A));
+        assertTrue(PasswordHasher.isSupported(BCRYPT_A));
+        assertTrue(PasswordHasher.verify("password", BCRYPT_A));
+        assertFalse(PasswordHasher.verify("wrong-password", BCRYPT_A));
 
-        assertTrue(AuthMePasswords.isSupported(BCRYPT_2Y));
-        assertTrue(AuthMePasswords.verify("password", BCRYPT_2Y));
-        assertTrue(AuthMePasswords.isSupported("$2b$10$01234567890123456789012345678901234567890123456789012"));
+        assertTrue(PasswordHasher.isSupported(BCRYPT_2Y));
+        assertTrue(PasswordHasher.verify("password", BCRYPT_2Y));
+        assertTrue(PasswordHasher.isSupported("$2b$10$01234567890123456789012345678901234567890123456789012"));
     }
 
     @Test
     void argon2HashIsRejectedAsUnsupported() {
         String argon2id = "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$bm90LWEtcmVhbC1oYXNo";
-        assertFalse(AuthMePasswords.isSupported(argon2id));
-        assertFalse(AuthMePasswords.verify("password", argon2id));
-        assertFalse(AuthMePasswords.isSupported("$argon2i$v=19$m=65536,t=3,p=4$c2FsdA$hYXNo"));
-        assertFalse(AuthMePasswords.isSupported("$argon2$v=19$m=65536,t=3,p=4$c2FsdA$hYXNo"));
-        assertFalse(AuthMePasswords.verify("password", "$argon2id$anything"));
+        assertFalse(PasswordHasher.isSupported(argon2id));
+        assertFalse(PasswordHasher.verify("password", argon2id));
+        assertFalse(PasswordHasher.isSupported("$argon2i$v=19$m=65536,t=3,p=4$c2FsdA$hYXNo"));
+        assertFalse(PasswordHasher.isSupported("$argon2$v=19$m=65536,t=3,p=4$c2FsdA$hYXNo"));
+        assertFalse(PasswordHasher.verify("password", "$argon2id$anything"));
     }
 
     @Test

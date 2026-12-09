@@ -15,13 +15,13 @@ import java.time.format.DateTimeFormatter;
 import java.util.logging.Logger;
 
 /** One-time, enable-time conversion of an AuthMe-shaped config into a login-core config. */
-public final class LegacyAuthMeImport {
+public final class LegacyAccountImport {
 
     public record ImportResult(boolean imported, int droppedLegacyKeys, boolean databaseCopied, Path backup) {}
 
     private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
 
-    private LegacyAuthMeImport() {
+    private LegacyAccountImport() {
     }
 
     public static ImportResult importIfNeeded(Path dataFolder, InputStream bundledDefaults, Logger logger) throws IOException {
