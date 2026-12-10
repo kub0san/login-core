@@ -19,7 +19,13 @@ public final class PendingHandshakeThrottle {
     private final Map<String, Map<String, Integer>> byIp = new HashMap<>();
     private final Object lock = new Object();
 
+    /** Max concurrent attempts sharing one (ip, name) slot; bounds same-name floods. */
+    private static final int MAX_REFERENCES_PER_NAME = 2;
+
     public boolean reserve(String ip, String normalizedName, int limit) {
+        if (ip == null || normalizedName == null) {
+            return false;
+        }
         synchronized (lock) {
             Map<String, Integer> names = byIp.get(ip);
             if (names == null) {
@@ -28,6 +34,9 @@ public final class PendingHandshakeThrottle {
             } else {
                 Integer references = names.get(normalizedName);
                 if (references != null) {
+                    if (references >= MAX_REFERENCES_PER_NAME) {
+                        return false;
+                    }
                     names.put(normalizedName, references + 1);
                     return true;
                 }
@@ -41,6 +50,9 @@ public final class PendingHandshakeThrottle {
     }
 
     public void release(String ip, String normalizedName) {
+        if (ip == null || normalizedName == null) {
+            return;
+        }
         synchronized (lock) {
             Map<String, Integer> names = byIp.get(ip);
             if (names == null) {

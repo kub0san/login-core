@@ -33,6 +33,8 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
     private final BiFunction<String, String, LookupResult> nameLookup;
     private final RateBudget rateBudget;
     private final Consumer<Runnable> onMain;
+    /** Snapshot at construction (main thread): FileConfiguration is not safe to read from workers. */
+    private final boolean cookieEnabled;
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
 
     /** Test seam: runs main-thread callbacks inline; production wiring passes a scheduling seam. */
@@ -54,6 +56,7 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
         this.nameLookup = nameLookup;
         this.rateBudget = rateBudget;
         this.onMain = onMain;
+        this.cookieEnabled = plugin.getConfig().getBoolean("cookie-enabled", true);
     }
 
     @Override
@@ -139,7 +142,7 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
 
     /** Best-effort: a missing token or cookie failure must never fail registration. */
     private void storeAccountCookie(Player player) {
-        if (!plugin.getConfig().getBoolean("cookie-enabled", true)) {
+        if (!cookieEnabled) {
             return;
         }
         try {

@@ -74,15 +74,16 @@ class PendingHandshakeThrottleTest {
 
         assertTrue(throttle.reserve(ip, "alpha", 2));
         assertTrue(throttle.reserve(ip, "alpha", 2));
-        assertTrue(throttle.reserve(ip, "alpha", 2));
-        assertEquals(1, throttle.count(ip), "three connections for one name still count as one name");
+        assertFalse(throttle.reserve(ip, "alpha", 2),
+            "same-name references are capped so one IP cannot flood handshakes for a single name");
+        assertEquals(1, throttle.count(ip), "two connections for one name still count as one name");
 
         assertTrue(throttle.reserve(ip, "beta", 2));
         assertEquals(2, throttle.count(ip));
         assertFalse(throttle.reserve(ip, "gamma", 2), "the limit is on distinct names, not connections");
 
-        assertTrue(throttle.reserve(ip, "alpha", 2),
-            "re-reservation does not re-check the limit when distinct-name count is unchanged");
+        assertFalse(throttle.reserve(ip, "alpha", 2),
+            "re-reservation stays capped even when the distinct-name count is unchanged");
         assertEquals(2, throttle.count(ip));
     }
 

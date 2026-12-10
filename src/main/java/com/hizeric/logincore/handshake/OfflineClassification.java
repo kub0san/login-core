@@ -28,8 +28,12 @@ final class OfflineClassification {
                     warn.accept("Classification for " + name
                         + " changed during login; refusing offline pass-through");
                     disconnect.accept("account-conflict");
-                } else {
+                } else if (result == Storage.ClassificationResult.SET
+                        || result == Storage.ClassificationResult.ALREADY_SAME) {
                     passThrough.run();
+                } else {
+                    warn.accept("Unexpected classification result for " + name + ": " + result);
+                    disconnect.accept("verify-failed");
                 }
             });
     }

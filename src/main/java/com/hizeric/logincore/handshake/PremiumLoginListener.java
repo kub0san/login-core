@@ -60,6 +60,14 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
     private final Set<String> activeNames = ConcurrentHashMap.newKeySet();
     private final PendingHandshakeThrottle pendingByIp = new PendingHandshakeThrottle();
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
+    // Config snapshot taken in the ctor (main thread): packet/worker threads must not
+    // read FileConfiguration, which is not safe against concurrent reloadConfig().
+    private final int handshakeTimeoutSeconds;
+    private final int maxPendingPerIp;
+    private final boolean debug;
+    private final boolean shadowMode;
+    private final String existingAccountPolicy;
+    private final Map<String, String> messages;
 
     public PremiumLoginListener(JavaPlugin plugin, Storage storage,
                                 VerifiedSessions verifiedSessions, MojangClient mojang,
@@ -71,6 +79,23 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         this.workers = workers;
         this.encryptionKeys = encryptionKeys;
         this.metrics = metrics;
+        var config = plugin.getConfig();
+        this.handshakeTimeoutSeconds = Math.max(1, config.getInt("handshake-timeout-seconds", 10));
+        this.maxPendingPerIp = config.getInt("throttle.max-pending-handshakes-per-ip", 2);
+        this.debug = config.getBoolean("debug", false);
+        this.shadowMode = "SHADOW".equalsIgnoreCase(config.getString("mode", "ENFORCE"));
+        this.existingAccountPolicy = config.getString("existing-account-policy", "REQUIRE_PASSWORD_ONCE");
+        Map<String, String> snapshot = new java.util.HashMap<>();
+        var section = config.getConfigurationSection("messages");
+        if (section != null) {
+            for (String key : section.getKeys(false)) {
+                String value = section.getString(key);
+                if (value != null) {
+                    snapshot.put(key, value);
+                }
+            }
+        }
+        this.messages = Map.copyOf(snapshot);
     }
 
     @Override
@@ -125,7 +150,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         attempts.put(attempt.channelId, attempt);
         channel.closeFuture().addListener(ignored -> release(connectionId, true));
 
-        int timeoutSeconds = Math.max(5, getConfigInt("handshake-timeout-seconds", 10));
+        int timeoutSeconds = Math.max(5, handshakeTimeoutSeconds);
         attempt.timeout = channel.eventLoop().schedule(
             () -> disconnect(attempt, "lookup-unavailable"), timeoutSeconds, TimeUnit.SECONDS);
         try {
@@ -187,8 +212,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             return false;
         }
         attempt.nameReserved = true;
-        if (!pendingByIp.reserve(attempt.remoteIp, attempt.normalizedName,
-            getConfigInt("throttle.max-pending-handshakes-per-ip", 2))) {
+        if (!pendingByIp.reserve(attempt.remoteIp, attempt.normalizedName, maxPendingPerIp)) {
             // The attempt is not in attempts yet, so disconnect -> removeAttempt cannot free the
             // name reservation; roll it back here before the rejected connection is closed.
             activeNames.remove(attempt.normalizedName);
@@ -273,7 +297,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         }
         attempt.token = encryptionKeys.generateToken();
         attempt.phase = LoginFlowState.HANDSHAKE_PENDING;
-        int timeoutSeconds = Math.max(1, getConfigInt("handshake-timeout-seconds", 10));
+        int timeoutSeconds = Math.max(1, handshakeTimeoutSeconds);
         attempt.timeout = attempt.channel.eventLoop().schedule(
             () -> disconnect(attempt, "verify-failed"), timeoutSeconds, TimeUnit.SECONDS);
         try {
@@ -449,14 +473,14 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             attempt.signatureData,
             attempt.uuidHint
         ));
-        if (getConfigBoolean("debug", false)) {
+        if (debug) {
             plugin.getLogger().info("Verified premium session for " + attempt.name + " (UUID " + result.uuid() + ")");
         }
     }
 
     /** An unrecognised existing-account-policy warns and falls back to REQUIRE_PASSWORD_ONCE. */
     private LoginDecisionEngine.ExistingAccountPolicy existingAccountPolicy() {
-        String configured = getConfigString("existing-account-policy", "REQUIRE_PASSWORD_ONCE");
+        String configured = existingAccountPolicy;
         try {
             return LoginDecisionEngine.ExistingAccountPolicy.valueOf(configured.toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException ex) {
@@ -670,7 +694,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
     }
 
     private net.kyori.adventure.text.Component message(String key) {
-        String text = plugin.getConfig().getString("messages." + key);
+        String text = messages.get(key);
         if (text == null || text.isBlank()) {
             text = "<red>Login verification failed.";
         }
@@ -678,19 +702,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
     }
 
     private boolean isShadowMode() {
-        return getConfigString("mode", "ENFORCE").equalsIgnoreCase("SHADOW");
-    }
-
-    private String getConfigString(String key, String fallback) {
-        return plugin.getConfig().getString(key, fallback);
-    }
-
-    private boolean getConfigBoolean(String key, boolean fallback) {
-        return plugin.getConfig().getBoolean(key, fallback);
-    }
-
-    private int getConfigInt(String key, int fallback) {
-        return plugin.getConfig().getInt(key, fallback);
+        return shadowMode;
     }
 
     private Channel channel(Object channel) {
