@@ -1085,12 +1085,32 @@ public final class Storage implements AutoCloseable {
      * archives any cracked squatter holding the new name, then writes the premium link,
      * classification and account row. Conflicts roll the whole migration back.
      */
+    /**
+     * Stable offline UUID for a pending premium rename (use-premium-uuid:false): when the
+     * Mojang UUID is linked to a different (old) name and that name has an offline identity,
+     * returns it so the rename login loads the premium player's existing offline data instead
+     * of a fresh temp identity. Read-only; {@link #migratePremiumRename} moves the row.
+     */
+    public CompletableFuture<Optional<UUID>> premiumRenameStableUuid(String mojangUuid, String currentName) {
+        return submit(() -> {
+            Optional<Link> linked = findLinkByUuid(mojangUuid);
+            if (linked.isEmpty() || linked.orElseThrow().name().equalsIgnoreCase(currentName)) {
+                return Optional.empty();
+            }
+            return findIdentityByName(linked.orElseThrow().name())
+                .map(OfflineIdentity::stableUuid);
+        });
+    }
+
     public CompletableFuture<RenameMigrationResult> migratePremiumRename(String oldName, String newName,
                                                                           String mojangUuid, String newToken) {
         String oldKey = classificationKey(oldName);
         String newKey = classificationKey(newName);
         String canonical = newName.trim();
         return submit(() -> inTransaction(() -> {
+            // The premium player's stable offline identity under the old name (present when
+            // they previously joined with use-premium-uuid:false). Captured before any deletes.
+            Optional<OfflineIdentity> previousOfflineIdentity = findIdentityByName(oldKey);
             // Release the old name. Classification uses DELETE because it is immutable.
             try (PreparedStatement statement = connection.prepareStatement(
                 "DELETE FROM links WHERE name_lower = ?")) {
@@ -1157,6 +1177,54 @@ public final class Storage implements AutoCloseable {
                 statement.setString(5, mojangUuid);
                 statement.setString(6, newToken);
                 statement.executeUpdate();
+            }
+            // Offline identity continuity (use-premium-uuid:false): move the premium player's
+            // previous stable identity to the new name so their offline-UUID data follows the
+            // rename and the old name stops resolving to it. Any identity currently at the new
+            // name is the squatter's (deleted) or this login's temp row from pre-login.
+            Long premiumAccountId = accountIdByName(newKey);
+            Optional<OfflineIdentity> atNewName = findIdentityByName(newKey);
+            if (previousOfflineIdentity.isPresent()) {
+                if (atNewName.isPresent()) {
+                    try (PreparedStatement delete = connection.prepareStatement(
+                        "DELETE FROM offline_player_identities WHERE stable_uuid = ?")) {
+                        delete.setString(1, atNewName.orElseThrow().stableUuid().toString());
+                        delete.executeUpdate();
+                    }
+                }
+                try (PreparedStatement update = connection.prepareStatement("""
+                    UPDATE offline_player_identities
+                    SET current_name_lower = ?, account_id = ?, updated_at = ?
+                    WHERE stable_uuid = ?
+                    """)) {
+                    update.setString(1, newKey);
+                    if (premiumAccountId == null) {
+                        update.setNull(2, java.sql.Types.INTEGER);
+                    } else {
+                        update.setLong(2, premiumAccountId);
+                    }
+                    update.setLong(3, now);
+                    update.setString(4, previousOfflineIdentity.orElseThrow().stableUuid().toString());
+                    update.executeUpdate();
+                }
+            } else if (atNewName.isPresent() && archived == 0 && premiumAccountId != null) {
+                // No previous identity: keep this login's fresh row at the new name, bound to
+                // the new premium account. (With a squatter archived, that row was theirs.)
+                try (PreparedStatement update = connection.prepareStatement("""
+                    UPDATE offline_player_identities SET account_id = ?, updated_at = ?
+                    WHERE stable_uuid = ?
+                    """)) {
+                    update.setLong(1, premiumAccountId);
+                    update.setLong(2, now);
+                    update.setString(3, atNewName.orElseThrow().stableUuid().toString());
+                    update.executeUpdate();
+                }
+            } else if (atNewName.isPresent() && archived > 0) {
+                try (PreparedStatement delete = connection.prepareStatement(
+                    "DELETE FROM offline_player_identities WHERE stable_uuid = ?")) {
+                    delete.setString(1, atNewName.orElseThrow().stableUuid().toString());
+                    delete.executeUpdate();
+                }
             }
             // The premium identity now owns newKey: live restore tokens for it must not
             // restore over the premium account, except the evicted squatter's recovery token.

@@ -18,6 +18,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
 /**
@@ -36,6 +40,12 @@ public final class EnderPearlPersistence {
     private final boolean persist;
     private final long maxAgeMillis;
     private final Map<UUID, List<PearlState>> pending = new ConcurrentHashMap<>();
+    // Disk writes run here, never on the main thread; snapshots are taken before queueing.
+    private final ExecutorService saver = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "login-core-pearls");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     public EnderPearlPersistence(JavaPlugin plugin) {
         this.plugin = plugin;
@@ -74,9 +84,7 @@ public final class EnderPearlPersistence {
         }
         if (!states.isEmpty()) {
             pending.merge(player.getUniqueId(), states, (a, b) -> { a.addAll(b); return a; });
-            if (persist) {
-                saveToDisk();
-            }
+            saveAsync();
         }
     }
 
@@ -107,21 +115,28 @@ public final class EnderPearlPersistence {
                     "Failed to restore ender pearl for " + player.getName(), t);
             }
         }
-        if (persist) {
-            saveToDisk();
-        }
+        saveAsync();
     }
 
     public void forget(UUID uuid) {
-        if (pending.remove(uuid) != null && persist) {
-            saveToDisk();
+        if (pending.remove(uuid) != null) {
+            saveAsync();
         }
     }
 
     public void shutdown() {
-        if (persist) {
-            saveToDisk();
+        saver.shutdown();
+        try {
+            if (!saver.awaitTermination(5, TimeUnit.SECONDS)) {
+                saver.shutdownNow();
+            }
+        } catch (InterruptedException ex) {
+            saver.shutdownNow();
+            Thread.currentThread().interrupt();
         }
+        // Final synchronous write on the disable thread: queued snapshots may have been
+        // dropped by shutdownNow, and durability at shutdown beats the async rule.
+        saveToDisk();
     }
 
     private void loadFromDisk() {
@@ -156,10 +171,36 @@ public final class EnderPearlPersistence {
         }
     }
 
+    /** Queues a disk write of a snapshot; never blocks the caller on file IO. */
+    private void saveAsync() {
+        if (!persist) {
+            return;
+        }
+        Map<UUID, List<PearlState>> snapshot = snapshotPending();
+        try {
+            saver.execute(() -> writeSnapshot(snapshot));
+        } catch (RejectedExecutionException ex) {
+            // Saver stopped (disable race): fall back to a direct write rather than losing state.
+            writeSnapshot(snapshot);
+        }
+    }
+
     private void saveToDisk() {
+        if (persist) {
+            writeSnapshot(snapshotPending());
+        }
+    }
+
+    private Map<UUID, List<PearlState>> snapshotPending() {
+        Map<UUID, List<PearlState>> snapshot = new LinkedHashMap<>();
+        pending.forEach((id, list) -> snapshot.put(id, new ArrayList<>(list)));
+        return snapshot;
+    }
+
+    private void writeSnapshot(Map<UUID, List<PearlState>> state) {
         YamlConfiguration cfg = new YamlConfiguration();
         ConfigurationSection root = cfg.createSection("pearls");
-        pending.forEach((id, list) -> {
+        state.forEach((id, list) -> {
             List<Map<String, Object>> rows = new ArrayList<>(list.size());
             for (PearlState s : list) {
                 Map<String, Object> m = new LinkedHashMap<>();

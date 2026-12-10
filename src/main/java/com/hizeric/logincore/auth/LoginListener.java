@@ -207,6 +207,24 @@ public final class LoginListener implements Listener {
         if (!stableOfflineUuid) {
             return;
         }
+        // Verified-premium rename with use-premium-uuid:false: resolve the stable identity
+        // recorded under the linked old name, so THIS login already loads the player's
+        // existing offline data. migratePremiumRename (HIGHEST) moves the row to the new
+        // name in the same transaction as the account/link migration; if it conflicts there,
+        // the login is denied anyway.
+        if (pending.isPresent() && migrationEnabled) {
+            VerifiedSession session = pending.get();
+            if (session.link().isEmpty()
+                    && session.mojangSession().status() == MojangClient.SessionStatus.VERIFIED
+                    && session.mojangSession().uuid() != null) {
+                Optional<UUID> renamedUuid = storage.premiumRenameStableUuid(
+                    session.mojangSession().uuid().toString(), event.getName()).join();
+                if (renamedUuid.isPresent()) {
+                    event.setPlayerProfile(profileFactory.apply(renamedUuid.get(), event.getName()));
+                    return;
+                }
+            }
+        }
         // Offline path (cracked, or verified premium with use-premium-uuid:false): resolve the
         // persistent identity. A conflict/failure fails closed; never fall back to a name-derived
         // UUID for a name that already has a mapping.

@@ -211,6 +211,52 @@ class OfflineIdentityTest {
         return rows;
     }
 
+    private static final UUID MOJANG = UUID.fromString("44444444-4444-4444-4444-444444444444");
+
+    @Test
+    void premiumRenameMovesOfflineIdentityAndRetiresOldName() throws Exception {
+        Path database = temporaryDirectory.resolve("premium-rename.db");
+        try (Storage storage = new Storage(database)) {
+            // Premium player previously joined with use-premium-uuid:false: identity + account.
+            storage.commitPremiumIdentity("OldName", MOJANG.toString(), "OldName", "AUTO").get();
+            storage.resolveOfflineIdentity("OldName", FIRST).get();
+            assertTrue(storage.registerPlayer("OldName", "password123").get());
+            // Cracked squatter holding the new name.
+            storage.resolveOfflineIdentity("NewName", OTHER).get();
+            assertTrue(storage.registerOffline("NewName", "password999").get());
+
+            assertEquals(Storage.RenameMigrationResult.COMMITTED,
+                storage.migratePremiumRename("OldName", "NewName", MOJANG.toString(), "new-token").get());
+
+            // Exactly one identity survives: the premium player's, now under the new name.
+            assertEquals(List.of(FIRST + ":newname"), identityRows(database));
+            assertEquals(FIRST,
+                storage.resolveOfflineIdentity("NewName", THIRD).get().stableUuid().orElseThrow());
+            // The released old name must not keep resolving to the premium player's UUID.
+            assertEquals(Storage.OfflineResolveStatus.CONFLICT,
+                storage.resolveOfflineIdentity("OldName", FIRST).get().status());
+        }
+    }
+
+    @Test
+    void premiumRenameWithoutPreviousIdentityBindsFreshIdentity() throws Exception {
+        Path database = temporaryDirectory.resolve("premium-rename-fresh.db");
+        try (Storage storage = new Storage(database)) {
+            storage.commitPremiumIdentity("OldName", MOJANG.toString(), "OldName", "AUTO").get();
+            assertTrue(storage.registerPlayer("OldName", "password123").get());
+            // No identity for OldName (always used premium UUID mode). LOWEST created a temp
+            // identity for this rename login under the new name.
+            storage.resolveOfflineIdentity("NewName", OTHER).get();
+
+            assertEquals(Storage.RenameMigrationResult.COMMITTED,
+                storage.migratePremiumRename("OldName", "NewName", MOJANG.toString(), "new-token").get());
+
+            assertEquals(List.of(OTHER + ":newname"), identityRows(database));
+            assertEquals(OTHER,
+                storage.resolveOfflineIdentity("NewName", THIRD).get().stableUuid().orElseThrow());
+        }
+    }
+
     @Test
     void concurrentFirstResolveStaysConsistent() throws Exception {
         try (Storage storage = new Storage(temporaryDirectory.resolve("race.db"))) {

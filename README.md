@@ -55,11 +55,11 @@ A legacy AuthMe-shaped `config.yml` carried over by the folder move is converted
 
 Breaking change: downstream plugins that declared `depend: [AuthMe]` no longer resolve against this build — update the dependency to `LoginCore`. login-core provides no `AuthMeApi` façade and no binary compatibility with `fr.xephi.authme.events.*`; plugins using the AuthMe API or events must be rebuilt against login-core. `com.hizeric.logincore.events.LoginEvent` fires after successful password login and premium auto-login; `RegisterEvent` fires after `/register` and premium auto-registration.
 
-The generated config controls Mojang lookup endpoints, lookup-failure behavior, existing-account policy, throttles, premium UUID mode, timeouts, and kick messages (`name-reserved`, `verify-failed`, `lookup-unavailable`, `account-conflict`, `rename-conflict`, `throttled`). `rename-conflict` tells a renamed premium player that their UUID is linked under another name and that an administrator must resolve it; the old link is never moved automatically. Skin forwarding is intentionally not provided; use a dedicated skin-restoration plugin.
+The generated config controls Mojang lookup endpoints, lookup-failure behavior, existing-account policy, throttles, premium UUID mode, timeouts, and kick messages (`name-reserved`, `verify-failed`, `lookup-unavailable`, `account-conflict`, `rename-conflict`, `throttled`). `rename-conflict` tells a renamed premium player that their UUID is linked under another name and that an administrator must resolve it when automatic premium-rename migration does not apply (for example, when `migration-enabled` is off). Skin forwarding is intentionally not provided; use a dedicated skin-restoration plugin.
 
 ### Premium UUID mode
 
-`use-premium-uuid` defaults to `true`. Successfully verified premium players use their Mojang UUID; cracked and normal password logins keep Paper's offline UUID. This does not migrate existing player data: inventories and other plugin state stored under a premium player's former offline UUID may appear missing. Back up the server and plan any needed data conversion before deployment.
+`use-premium-uuid` defaults to `true`. Successfully verified premium players use their Mojang UUID; cracked logins use the stable offline identity below (initially Paper's offline UUID). This does not migrate existing player data between a premium player's Mojang UUID and offline UUID: inventories and other plugin state stored under the other UUID may appear missing. Back up the server and plan any needed data conversion before deployment.
 
 ### Stable offline UUIDs (`stable-offline-uuid`, default true)
 
