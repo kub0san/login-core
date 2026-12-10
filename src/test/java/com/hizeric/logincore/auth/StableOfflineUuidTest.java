@@ -70,6 +70,47 @@ class StableOfflineUuidTest {
         }
     }
 
+    @Test
+    void profileFailureFailsClosedInsteadOfLettingLoginContinue() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("profile-fails.db"))) {
+            AtomicReference<UUID> applied = new AtomicReference<>();
+            LoginListener listener = listener(storage, applied);
+            listener.profileFactory = (uuid, name) -> {
+                throw new IllegalStateException("profile boom");
+            };
+
+            AsyncPlayerPreLoginEvent event = event("OldName", offlineUuid("OldName"));
+            listener.onAsyncPreLoginProfile(event);
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, event.getLoginResult());
+            assertTrue(applied.get() == null);
+        }
+    }
+
+    @Test
+    void configIsSnapshottedAtConstructionNotReadPerEvent() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("snapshot.db"))) {
+            TestPlugin plugin = TestPlugin.create();
+            plugin.getConfig().set("messages.identity-conflict", "<red>identity-conflict</red>");
+            plugin.getConfig().set("stable-offline-uuid", true);
+            plugin.getConfig().set("use-premium-uuid", true);
+            AtomicReference<UUID> applied = new AtomicReference<>();
+            LoginListener listener = new LoginListener(plugin, new AuthState(), storage, new VerifiedSessions(),
+                ignored -> { }, ignored -> { }, name -> false, (name, password) -> true,
+                (name, address) -> false, Runnable::run);
+            listener.profileFactory = (uuid, name) -> {
+                applied.set(uuid);
+                return profile(name, uuid);
+            };
+            // Flipping the live config after construction must not affect the async handler.
+            plugin.getConfig().set("stable-offline-uuid", false);
+
+            listener.onAsyncPreLoginProfile(event("OldName", offlineUuid("OldName")));
+
+            assertEquals(offlineUuid("OldName"), applied.get());
+        }
+    }
+
     private static LoginListener listener(Storage storage, AtomicReference<UUID> applied) {
         LoginListener listener = new LoginListener(plugin(), new AuthState(), storage, new VerifiedSessions(),
             ignored -> { }, ignored -> { }, name -> false, (name, password) -> true,

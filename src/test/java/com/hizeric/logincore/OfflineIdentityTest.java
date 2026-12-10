@@ -1,10 +1,18 @@
 package com.hizeric.logincore;
 
+import com.hizeric.logincore.auth.BCrypt;
 import com.hizeric.logincore.storage.Storage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -94,6 +102,113 @@ class OfflineIdentityTest {
             assertEquals(Storage.OfflineTransferResult.NOT_FOUND,
                 storage.transferOfflineIdentity("Ghost", "NewName").get());
         }
+    }
+
+    @Test
+    void v6MigrationBackfillsLegacyOfflineAccountsButNotPremium() throws Exception {
+        Path database = temporaryDirectory.resolve("legacy-v5.db");
+        createLegacyV5Database(database);
+        try (Storage storage = new Storage(database)) {
+            // The renamed player never joined under the old name since v6: /claim must still work.
+            storage.resolveOfflineIdentity("NewName", OTHER).get();
+            assertTrue(storage.verifyPassword("OldName", "password123").get());
+            assertEquals(Storage.OfflineTransferResult.COMMITTED,
+                storage.transferOfflineIdentity("OldName", "NewName").get());
+        }
+        assertEquals(List.of("11111111-1111-1111-1111-111111111111:newname"),
+            identityRows(database), "only the offline account is backfilled/transferred; premium gets none");
+    }
+
+    @Test
+    void transferSynthesizesMissingIdentityRow() throws Exception {
+        Path database = temporaryDirectory.resolve("legacy-synthesize.db");
+        createLegacyV5Database(database);
+        try (Storage storage = new Storage(database)) {
+            // Migration backfilled the row; delete it to exercise the synthesis path.
+        }
+        try (Connection connection = open(database);
+             PreparedStatement delete = connection.prepareStatement(
+                 "DELETE FROM offline_player_identities WHERE current_name_lower = 'oldname'")) {
+            delete.executeUpdate();
+        }
+        try (Storage storage = new Storage(database)) {
+            storage.resolveOfflineIdentity("NewName", OTHER).get();
+            assertEquals(Storage.OfflineTransferResult.COMMITTED,
+                storage.transferOfflineIdentity("OldName", "NewName").get());
+            assertEquals(FIRST,
+                storage.resolveOfflineIdentity("NewName", THIRD).get().stableUuid().orElseThrow());
+        }
+    }
+
+    /** A v5 database: one offline account (OldName) and one premium account (PremiumGuy, linked). */
+    private static void createLegacyV5Database(Path database) throws Exception {
+        Class.forName("org.sqlite.JDBC");
+        String hash = BCrypt.hashpw("password123", BCrypt.gensalt(12));
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database.toAbsolutePath());
+             Statement statement = connection.createStatement()) {
+            statement.executeUpdate("""
+                CREATE TABLE accounts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username VARCHAR(255) NOT NULL UNIQUE,
+                    password VARCHAR(255) NOT NULL,
+                    regdate BIGINT NOT NULL,
+                    realname VARCHAR(255) NOT NULL DEFAULT 'Player',
+                    playerUUID VARCHAR(36)
+                )
+                """);
+            statement.executeUpdate("""
+                CREATE TABLE links (
+                    name_lower TEXT PRIMARY KEY,
+                    mojang_uuid TEXT NOT NULL,
+                    canonical_name TEXT,
+                    linked_at INTEGER NOT NULL,
+                    last_verified_at INTEGER NOT NULL,
+                    source TEXT NOT NULL
+                )
+                """);
+            try (PreparedStatement insert = connection.prepareStatement("""
+                INSERT INTO accounts (username, password, regdate, realname, playerUUID)
+                VALUES (?, ?, 1, ?, ?)
+                """)) {
+                insert.setString(1, "oldname");
+                insert.setString(2, hash);
+                insert.setString(3, "OldName");
+                insert.setString(4, FIRST.toString());
+                insert.executeUpdate();
+                insert.clearParameters();
+                insert.setString(1, "premiumguy");
+                insert.setString(2, hash);
+                insert.setString(3, "PremiumGuy");
+                insert.setString(4, OTHER.toString());
+                insert.executeUpdate();
+            }
+            try (PreparedStatement insert = connection.prepareStatement("""
+                INSERT INTO links (name_lower, mojang_uuid, canonical_name, linked_at, last_verified_at, source)
+                VALUES ('premiumguy', ?, 'PremiumGuy', 0, 0, 'AUTO')
+                """)) {
+                insert.setString(1, OTHER.toString());
+                insert.executeUpdate();
+            }
+            statement.execute("PRAGMA user_version = 5");
+        }
+    }
+
+    private static Connection open(Path database) throws Exception {
+        Class.forName("org.sqlite.JDBC");
+        return DriverManager.getConnection("jdbc:sqlite:" + database.toAbsolutePath());
+    }
+
+    private static List<String> identityRows(Path database) throws Exception {
+        List<String> rows = new ArrayList<>();
+        try (Connection connection = open(database);
+             Statement statement = connection.createStatement();
+             ResultSet result = statement.executeQuery(
+                 "SELECT stable_uuid, current_name_lower FROM offline_player_identities ORDER BY current_name_lower")) {
+            while (result.next()) {
+                rows.add(result.getString(1) + ":" + result.getString(2));
+            }
+        }
+        return rows;
     }
 
     @Test

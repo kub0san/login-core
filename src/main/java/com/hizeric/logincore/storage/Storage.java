@@ -266,9 +266,29 @@ public final class Storage implements AutoCloseable {
                             "DELETE FROM restore_tokens WHERE expires_at <= " + Instant.now().toEpochMilli());
                         // Exemptions are never re-imported: classification is the only identity signal.
                         statement.executeUpdate("DROP TABLE IF EXISTS exempt");
+                        // v6: backfill stable identities for pre-existing offline accounts so a
+                        // player who renamed before v6 can still /claim. Premium accounts (a
+                        // link row, or PREMIUM classification) are excluded: their playerUUID
+                        // column may hold a Mojang UUID and they must never get an offline identity.
+                        // Very old legacy tables may lack the columns the backfill reads.
+                        java.util.Set<String> accountColumns = new java.util.HashSet<>();
+                        try (ResultSet result = statement.executeQuery("PRAGMA table_info(accounts)")) {
+                            while (result.next()) {
+                                accountColumns.add(result.getString("name"));
+                            }
+                        }
+                        if (!accountColumns.contains("playerUUID")) {
+                            statement.executeUpdate("ALTER TABLE accounts ADD COLUMN playerUUID VARCHAR(36)");
+                        }
+                        if (!accountColumns.contains("realname")) {
+                            statement.executeUpdate(
+                                "ALTER TABLE accounts ADD COLUMN realname VARCHAR(255) NOT NULL DEFAULT 'Player'");
+                        }
+                        int identitiesBackfilled = backfillOfflineIdentities();
                         LOGGER.info("login-core storage migration complete: "
                             + countRows("evicted_accounts") + " archived account(s), "
-                            + countRows("restore_tokens") + " restore token(s)");
+                            + countRows("restore_tokens") + " restore token(s), "
+                            + identitiesBackfilled + " offline identity(ies) backfilled");
                         // Stamped last, inside the same transaction, so a partial migration is never marked done.
                         statement.execute("PRAGMA user_version = " + CURRENT_SCHEMA_VERSION);
                         connection.commit();
@@ -651,6 +671,57 @@ public final class Storage implements AutoCloseable {
         return java.util.UUID.nameUUIDFromBytes(("OfflinePlayer:" + name).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
     }
 
+    /** Stable UUID for a legacy account row: its stored playerUUID, else the name-derived offline UUID. */
+    private static UUID legacyStableUuid(String playerUuid, String basisName) {
+        if (playerUuid != null && !playerUuid.isBlank()) {
+            try {
+                return UUID.fromString(playerUuid.trim());
+            } catch (IllegalArgumentException ignored) {
+                // Fall through to the derived UUID below.
+            }
+        }
+        return UUID.nameUUIDFromBytes(("OfflinePlayer:" + basisName).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    /** One INSERT OR IGNORE per pre-existing offline account lacking an identity row. Runs inside the migration transaction. */
+    private int backfillOfflineIdentities() throws SQLException {
+        List<String[]> candidates = new ArrayList<>();
+        try (PreparedStatement query = connection.prepareStatement("""
+            SELECT a.id, a.username, a.realname, a.playerUUID FROM accounts a
+            WHERE NOT EXISTS (SELECT 1 FROM links l WHERE l.name_lower = lower(a.username))
+              AND COALESCE((SELECT classification FROM account_classification c
+                            WHERE c.name_lower = lower(a.username)), 'OFFLINE') <> 'PREMIUM'
+              AND NOT EXISTS (SELECT 1 FROM offline_player_identities i
+                              WHERE i.current_name_lower = lower(a.username))
+            """);
+             ResultSet result = query.executeQuery()) {
+            while (result.next()) {
+                candidates.add(new String[]{
+                    result.getString(1), result.getString(2), result.getString(3), result.getString(4)});
+            }
+        }
+        long now = Instant.now().toEpochMilli();
+        int inserted = 0;
+        try (PreparedStatement insert = connection.prepareStatement("""
+            INSERT OR IGNORE INTO offline_player_identities
+                (stable_uuid, current_name_lower, account_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """)) {
+            for (String[] row : candidates) {
+                String username = row[1];
+                String realname = row[2];
+                String basis = realname != null && !realname.isBlank() ? realname : username;
+                insert.setString(1, legacyStableUuid(row[3], basis).toString());
+                insert.setString(2, username.trim().toLowerCase(Locale.ROOT));
+                insert.setLong(3, Long.parseLong(row[0]));
+                insert.setLong(4, now);
+                insert.setLong(5, now);
+                inserted += insert.executeUpdate();
+            }
+        }
+        return inserted;
+    }
+
     /**
      * Resolves the stable offline UUID for a login name. An existing mapping wins (this is the
      * rename case: the name was repointed by {@link #transferOfflineIdentity}); otherwise the
@@ -734,14 +805,21 @@ public final class Storage implements AutoCloseable {
                 connection.rollback();
                 return OfflineTransferResult.CONFLICT;
             }
-            Optional<OfflineIdentity> identity = findIdentityByName(oldKey);
             Long accountId = accountIdByName(oldKey);
-            if (identity.isEmpty() || accountId == null) {
+            if (accountId == null) {
                 connection.rollback();
                 return OfflineTransferResult.NOT_FOUND;
             }
-            if (identity.orElseThrow().accountId().isPresent()
-                    && !accountId.equals(identity.orElseThrow().accountId().orElseThrow())) {
+            Optional<OfflineIdentity> found = findIdentityByName(oldKey);
+            // Accounts created outside pre-login (legacy rows the v6 backfill missed, restored
+            // evicted accounts) may have no identity row yet: synthesize it from the account
+            // row so /claim still works. The row is inserted below, inside this transaction.
+            boolean synthesized = found.isEmpty();
+            OfflineIdentity identity = synthesized
+                ? new OfflineIdentity(legacyStableUuidForAccount(accountId), oldKey, Optional.of(accountId))
+                : found.orElseThrow();
+            if (identity.accountId().isPresent()
+                    && !accountId.equals(identity.accountId().orElseThrow())) {
                 connection.rollback();
                 return OfflineTransferResult.CONFLICT;
             }
@@ -776,7 +854,7 @@ public final class Storage implements AutoCloseable {
                 """)) {
                 update.setString(1, newKey);
                 update.setString(2, canonicalNew);
-                update.setString(3, identity.orElseThrow().stableUuid().toString());
+                update.setString(3, identity.stableUuid().toString());
                 update.setLong(4, accountId);
                 if (update.executeUpdate() == 0) {
                     connection.rollback();
@@ -793,16 +871,31 @@ public final class Storage implements AutoCloseable {
                 connection.rollback();
                 return OfflineTransferResult.CONFLICT;
             }
-            try (PreparedStatement update = connection.prepareStatement("""
-                UPDATE offline_player_identities
-                SET current_name_lower = ?, account_id = ?, updated_at = ?
-                WHERE stable_uuid = ?
-                """)) {
-                update.setString(1, newKey);
-                update.setLong(2, accountId);
-                update.setLong(3, now);
-                update.setString(4, identity.orElseThrow().stableUuid().toString());
-                update.executeUpdate();
+            if (synthesized) {
+                try (PreparedStatement insert = connection.prepareStatement("""
+                    INSERT INTO offline_player_identities
+                        (stable_uuid, current_name_lower, account_id, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """)) {
+                    insert.setString(1, identity.stableUuid().toString());
+                    insert.setString(2, newKey);
+                    insert.setLong(3, accountId);
+                    insert.setLong(4, now);
+                    insert.setLong(5, now);
+                    insert.executeUpdate();
+                }
+            } else {
+                try (PreparedStatement update = connection.prepareStatement("""
+                    UPDATE offline_player_identities
+                    SET current_name_lower = ?, account_id = ?, updated_at = ?
+                    WHERE stable_uuid = ?
+                    """)) {
+                    update.setString(1, newKey);
+                    update.setLong(2, accountId);
+                    update.setLong(3, now);
+                    update.setString(4, identity.stableUuid().toString());
+                    update.executeUpdate();
+                }
             }
             // Restore tokens are bound to the old name; they must not survive the rename.
             try (PreparedStatement consume = connection.prepareStatement("""
@@ -861,6 +954,23 @@ public final class Storage implements AutoCloseable {
             update.setLong(2, Instant.now().toEpochMilli());
             update.setString(3, stableUuid.toString());
             update.executeUpdate();
+        }
+    }
+
+    /** Derives the stable UUID for an account row that has no identity row yet. */
+    private UUID legacyStableUuidForAccount(long accountId) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT username, realname, playerUUID FROM accounts WHERE id = ?")) {
+            statement.setLong(1, accountId);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw new SQLException("Account row vanished during identity transfer: " + accountId);
+                }
+                String username = result.getString("username");
+                String realname = result.getString("realname");
+                String basis = realname != null && !realname.isBlank() ? realname : username;
+                return legacyStableUuid(result.getString("playerUUID"), basis);
+            }
         }
     }
 

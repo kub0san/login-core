@@ -60,6 +60,12 @@ public final class LoginListener implements Listener {
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
     private boolean migrationEnabled = true;
     private boolean cookieEnabled = true;
+    // Snapshotted at construction: pre-login handlers run on async threads and must not read
+    // FileConfiguration there. There is no config-reload command, so a restart picks up changes.
+    private final boolean usePremiumUuid;
+    private final boolean stableOfflineUuid;
+    private final String identityConflictMessage;
+    private final String accountConflictMessage;
 
     /** Production wiring: LoginCore supplies the effective (Q7-reconciled) config toggles. */
     public LoginListener(Plugin plugin, AuthState authState, Storage storage,
@@ -102,6 +108,10 @@ public final class LoginListener implements Listener {
                         Predicate<String> isRegistered, BiPredicate<String, String> register,
                         BiPredicate<String, InetAddress> isBanned, Consumer<Runnable> onMain) {
         this.plugin = plugin;
+        this.usePremiumUuid = plugin.getConfig().getBoolean("use-premium-uuid", true);
+        this.stableOfflineUuid = plugin.getConfig().getBoolean("stable-offline-uuid", true);
+        this.identityConflictMessage = plugin.getConfig().getString("messages.identity-conflict");
+        this.accountConflictMessage = plugin.getConfig().getString("messages.account-conflict");
         this.authState = authState;
         this.accountCookie = new AccountCookie(plugin);
         this.storage = storage;
@@ -170,8 +180,23 @@ public final class LoginListener implements Listener {
      */
     @EventHandler(priority = EventPriority.LOWEST)
     public void onAsyncPreLoginProfile(AsyncPlayerPreLoginEvent event) {
+        // Fail closed on ANY failure here: an exception escaping an event handler is logged by
+        // Bukkit and login continues with Paper's original profile — the wrong UUID, silently.
+        try {
+            resolveLoginProfile(event);
+        } catch (RuntimeException ex) {
+            plugin.getLogger().severe("Could not resolve the login profile for " + event.getName()
+                + "; refusing login: " + ex.getMessage());
+            try {
+                event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("identity-conflict"));
+            } catch (RuntimeException ignored) {
+                // Already failing the login; nothing more can be done on this path.
+            }
+        }
+    }
+
+    private void resolveLoginProfile(AsyncPlayerPreLoginEvent event) {
         Optional<VerifiedSession> pending = verifiedSessions.find(event.getName(), event.getAddress());
-        boolean usePremiumUuid = plugin.getConfig().getBoolean("use-premium-uuid", true);
         Optional<UUID> premiumUuid = pending.flatMap(session -> session.playerUuid(usePremiumUuid));
         if (premiumUuid.isPresent()) {
             VerifiedSession session = pending.get();
@@ -179,7 +204,7 @@ public final class LoginListener implements Listener {
                 premiumUuid.get(), session.mojangSession().canonicalName()));
             return;
         }
-        if (!plugin.getConfig().getBoolean("stable-offline-uuid", true)) {
+        if (!stableOfflineUuid) {
             return;
         }
         // Offline path (cracked, or verified premium with use-premium-uuid:false): resolve the
@@ -514,7 +539,12 @@ public final class LoginListener implements Listener {
     }
 
     private Component message(String key) {
-        String text = plugin.getConfig().getString("messages." + key);
+        // Async pre-login paths use the construction-time snapshots; other keys fall back to config.
+        String text = switch (key) {
+            case "identity-conflict" -> identityConflictMessage;
+            case "account-conflict" -> accountConflictMessage;
+            default -> plugin.getConfig().getString("messages." + key);
+        };
         if (text == null || text.isBlank()) {
             text = "<red>Login verification failed.";
         }

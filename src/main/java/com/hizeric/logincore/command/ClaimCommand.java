@@ -80,8 +80,10 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
             message(sender, "<red>Too many attempts. Please wait a moment.");
             return true;
         }
+        // Capture the name here (command thread); the worker must not read Bukkit player state.
+        String currentName = player.getName();
         try {
-            workers.execute(() -> claim(sender, player, playerId, args[0].trim(), args[1]));
+            workers.execute(() -> claim(sender, player, playerId, currentName, args[0].trim(), args[1]));
         } catch (RejectedExecutionException ex) {
             if (playerId != null) inFlight.remove(playerId);
             message(sender, "<red>Server is busy. Please try again.");
@@ -94,9 +96,9 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
         return List.of();
     }
 
-    private void claim(CommandSender sender, Player player, UUID playerId, String oldName, String password) {
+    private void claim(CommandSender sender, Player player, UUID playerId, String currentName,
+                       String oldName, String password) {
         try {
-            String currentName = player.getName();
             if (oldName.toLowerCase(Locale.ROOT).equals(currentName.toLowerCase(Locale.ROOT))) {
                 onMain.accept(() -> message(sender, "<red>Your current name is already that account's name."));
                 return;
@@ -126,7 +128,7 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
                     "<red>That name or identity is already taken. Please contact an administrator."));
             }
         } catch (Exception ex) {
-            plugin.getLogger().log(Level.WARNING, "Claim failed for " + player.getName(), ex);
+            plugin.getLogger().log(Level.WARNING, "Claim failed for " + currentName, ex);
             onMain.accept(() -> message(sender, "<red>Claim failed. Please try again."));
         } finally {
             if (playerId != null) {
