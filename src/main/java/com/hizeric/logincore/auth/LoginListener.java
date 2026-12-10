@@ -53,6 +53,9 @@ public final class LoginListener implements Listener {
     private final Set<String> pendingRegistrations = ConcurrentHashMap.newKeySet();
     /** Seam for tests: resolves an online squatter; production uses Bukkit#getPlayerExact. */
     Function<String, Player> onlinePlayerLookup;
+    /** Seam for tests: exact-profile creation needs a live server; production uses Paper's API. */
+    java.util.function.BiFunction<UUID, String, com.destroystokyo.paper.profile.PlayerProfile> profileFactory =
+        Bukkit::createProfileExact;
     private final SecureRandom secureRandom = new SecureRandom();
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
     private boolean migrationEnabled = true;
@@ -168,13 +171,42 @@ public final class LoginListener implements Listener {
     @EventHandler(priority = EventPriority.LOWEST)
     public void onAsyncPreLoginProfile(AsyncPlayerPreLoginEvent event) {
         Optional<VerifiedSession> pending = verifiedSessions.find(event.getName(), event.getAddress());
-        if (pending.isEmpty()) {
+        boolean usePremiumUuid = plugin.getConfig().getBoolean("use-premium-uuid", true);
+        Optional<UUID> premiumUuid = pending.flatMap(session -> session.playerUuid(usePremiumUuid));
+        if (premiumUuid.isPresent()) {
+            VerifiedSession session = pending.get();
+            event.setPlayerProfile(Bukkit.createProfile(
+                premiumUuid.get(), session.mojangSession().canonicalName()));
             return;
         }
-        VerifiedSession session = pending.get();
-        session.playerUuid(plugin.getConfig().getBoolean("use-premium-uuid", true))
-            .ifPresent(uuid -> event.setPlayerProfile(Bukkit.createProfile(
-                uuid, session.mojangSession().canonicalName())));
+        if (!plugin.getConfig().getBoolean("stable-offline-uuid", true)) {
+            return;
+        }
+        // Offline path (cracked, or verified premium with use-premium-uuid:false): resolve the
+        // persistent identity. A conflict/failure fails closed; never fall back to a name-derived
+        // UUID for a name that already has a mapping.
+        UUID original = event.getPlayerProfile() == null ? null : event.getPlayerProfile().getId();
+        if (original == null) {
+            original = event.getUniqueId();
+        }
+        Storage.OfflineIdentityResult resolved;
+        try {
+            if (original == null) {
+                throw new IllegalStateException("no offline UUID supplied by Paper");
+            }
+            resolved = storage.resolveOfflineIdentity(event.getName(), original).join();
+        } catch (CompletionException | RejectedExecutionException | IllegalStateException ex) {
+            plugin.getLogger().severe("Offline identity resolution failed for " + event.getName()
+                + ": " + ex.getMessage());
+            event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("identity-conflict"));
+            return;
+        }
+        if (resolved.status() == Storage.OfflineResolveStatus.CONFLICT || resolved.stableUuid().isEmpty()) {
+            plugin.getLogger().warning("Offline identity conflict for " + event.getName() + "; refusing login");
+            event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("identity-conflict"));
+            return;
+        }
+        event.setPlayerProfile(profileFactory.apply(resolved.stableUuid().orElseThrow(), event.getName()));
     }
 
     /**

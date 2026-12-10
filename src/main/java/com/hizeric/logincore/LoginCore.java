@@ -3,6 +3,7 @@ package com.hizeric.logincore;
 import com.hizeric.logincore.auth.LoginListener;
 import com.hizeric.logincore.command.AdminCommand;
 import com.hizeric.logincore.command.ChangepasswordCommand;
+import com.hizeric.logincore.command.ClaimCommand;
 import com.hizeric.logincore.command.LoginCommand;
 import com.hizeric.logincore.command.RegisterCommand;
 import com.hizeric.logincore.config.ConfigUpdater;
@@ -248,6 +249,9 @@ public final class LoginCore extends JavaPlugin {
             getCommand("register").setTabCompleter(registerCommand);
             getCommand("changepassword").setExecutor(changepasswordCommand);
             getCommand("changepassword").setTabCompleter(changepasswordCommand);
+            ClaimCommand claimCommand = new ClaimCommand(this, workers, storage, authState, authBudget, onMain);
+            getCommand("claim").setExecutor(claimCommand);
+            getCommand("claim").setTabCompleter(claimCommand);
             getServer().getPluginManager().registerEvents(
                 new PreAuthRestrictionListener(this, authState, storage, workers, onMain), this);
 

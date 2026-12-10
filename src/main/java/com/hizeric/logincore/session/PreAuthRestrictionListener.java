@@ -65,8 +65,10 @@ import java.util.function.Consumer;
 /** Restricts players until they are authenticated. */
 public final class PreAuthRestrictionListener implements Listener {
 
+    // "claim" verifies the old account's password itself and never grants a session, so it is
+    // safe to allow pre-auth (the player is by definition not logged in under the new name).
     private static final Set<String> ALLOWED_COMMANDS =
-        Set.of("login", "register");
+        Set.of("login", "register", "claim");
     private static final long TIMEOUT_MILLIS = 60_000L;
     private static final long CHECK_PERIOD_TICKS = 100L; // 5 seconds at 20 TPS
     private static final MiniMessage MINI_MESSAGE = MiniMessage.miniMessage();

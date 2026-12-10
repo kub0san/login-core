@@ -7,6 +7,10 @@ handshake-timeout-seconds: 10
 # Verified premium players use their Mojang UUID instead of their offline UUID.
 # Premium UUID mode can orphan existing UUID-based inventories and plugin data; those are not migrated.
 use-premium-uuid: true
+# Stable offline UUIDs: an offline player's first Paper offline UUID is recorded as their
+# persistent identity, so a password-verified rename (/claim) keeps their Minecraft and
+# plugin data. Has no effect on verified premium players when use-premium-uuid is true.
+stable-offline-uuid: true
 # Automatic premium-rename migration (premium priority): evicts a cracked squatter but
 # preserves their login-core account via a cookie token (see docs/issues/premium-offline-conflicts.md).
 migration-enabled: true
@@ -47,4 +51,5 @@ messages:
   verify-failed: "<red>Couldn't verify your Minecraft session.\n<gray>Restart your launcher, make sure you're signed in, and try again."
   lookup-unavailable: "<red>Authentication services are temporarily unavailable.\n<gray>Please try again in a minute."
   account-conflict: "<red>This username is linked to a different Minecraft account.\n<gray>Please contact an administrator."
+  identity-conflict: "<red>Your offline identity could not be verified.\n<gray>Please reconnect, or contact an administrator if this keeps happening."
   throttled: "<red>Too many connection attempts. Please wait a moment."

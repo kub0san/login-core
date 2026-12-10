@@ -22,6 +22,9 @@ commands:
   changepassword:
     description: Change your offline account password
     usage: /changepassword <old> <new>
+  claim:
+    description: Move your offline account and data to your current (new) username
+    usage: /claim <old-username> <password>
 permissions:
   logincore.admin:
     description: Allows administration of login-core

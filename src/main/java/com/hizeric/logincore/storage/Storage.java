@@ -34,7 +34,7 @@ import java.util.logging.Logger;
 
 public final class Storage implements AutoCloseable {
 
-    private static final int CURRENT_SCHEMA_VERSION = 5;
+    private static final int CURRENT_SCHEMA_VERSION = 6;
     private static final Duration DEFAULT_RESTORE_TTL = Duration.ofDays(7);
     private static final Logger LOGGER = Logger.getLogger(Storage.class.getName());
 
@@ -135,6 +135,18 @@ public final class Storage implements AutoCloseable {
                         hasSession INT NOT NULL DEFAULT '0',
                         premiumUUID VARCHAR(36),
                         playerUUID VARCHAR(36)
+                    )
+                    """);
+
+                // v6: stable offline identities. Created unconditionally (fresh installs never
+                // enter the migration block below with user_version 0 already handled there).
+                statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS offline_player_identities (
+                        stable_uuid TEXT PRIMARY KEY,
+                        current_name_lower TEXT NOT NULL UNIQUE,
+                        account_id INTEGER UNIQUE REFERENCES accounts(id) ON DELETE SET NULL,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
                     )
                     """);
 
@@ -524,7 +536,22 @@ public final class Storage implements AutoCloseable {
                 matches = result.next() ? result.getInt(1) : 0;
             }
         }
-        return matches <= 1;
+        if (matches > 1) {
+            return false;
+        }
+        // Bind a pre-login-created offline identity (if any) to the new account row.
+        try (PreparedStatement bind = connection.prepareStatement("""
+            UPDATE offline_player_identities
+            SET account_id = (SELECT id FROM accounts WHERE username = ? COLLATE NOCASE),
+                updated_at = ?
+            WHERE current_name_lower = ? AND account_id IS NULL
+            """)) {
+            bind.setString(1, normalized);
+            bind.setLong(2, Instant.now().toEpochMilli());
+            bind.setString(3, normalized);
+            bind.executeUpdate();
+        }
+        return true;
     }
 
     private static boolean isUniqueViolation(SQLException ex) {
@@ -622,6 +649,239 @@ public final class Storage implements AutoCloseable {
     private static String offlineUuid(String name) {
         // Paper's offline UUID: UUID.nameUUIDFromBytes("OfflinePlayer:" + name)
         return java.util.UUID.nameUUIDFromBytes(("OfflinePlayer:" + name).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    }
+
+    /**
+     * Resolves the stable offline UUID for a login name. An existing mapping wins (this is the
+     * rename case: the name was repointed by {@link #transferOfflineIdentity}); otherwise the
+     * Paper-generated offline UUID becomes the new stable identity, so existing player data
+     * stays attached. {@code CONFLICT} means the UUID already belongs to another name (or the
+     * identity is bound to a different live account) and callers must fail closed.
+     */
+    public CompletableFuture<OfflineIdentityResult> resolveOfflineIdentity(String name, UUID originalOfflineUuid) {
+        if (name == null || name.isBlank() || originalOfflineUuid == null) {
+            return CompletableFuture.completedFuture(
+                new OfflineIdentityResult(OfflineResolveStatus.CONFLICT, Optional.empty()));
+        }
+        String key = classificationKey(name);
+        return submit(() -> inTransaction(() -> {
+            Long accountId = accountIdByName(key);
+            Optional<OfflineIdentity> byName = findIdentityByName(key);
+            if (byName.isPresent()) {
+                OfflineIdentity identity = byName.orElseThrow();
+                if (accountId != null && identity.accountId().isEmpty()) {
+                    bindIdentityAccount(identity.stableUuid(), accountId);
+                } else if (accountId != null && !accountId.equals(identity.accountId().orElseThrow())
+                        && accountExists(identity.accountId().orElseThrow())) {
+                    connection.rollback();
+                    return new OfflineIdentityResult(OfflineResolveStatus.CONFLICT, Optional.empty());
+                } else if (accountId != null && !accountId.equals(identity.accountId().orElse(null))) {
+                    // Bound account row is gone (deleted/recreated): rebind to the live one.
+                    bindIdentityAccount(identity.stableUuid(), accountId);
+                }
+                connection.commit();
+                return new OfflineIdentityResult(OfflineResolveStatus.EXISTING,
+                    Optional.of(identity.stableUuid()));
+            }
+            if (findIdentityByUuid(originalOfflineUuid).isPresent()) {
+                connection.rollback();
+                return new OfflineIdentityResult(OfflineResolveStatus.CONFLICT, Optional.empty());
+            }
+            long now = Instant.now().toEpochMilli();
+            try (PreparedStatement insert = connection.prepareStatement("""
+                INSERT INTO offline_player_identities
+                    (stable_uuid, current_name_lower, account_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """)) {
+                insert.setString(1, originalOfflineUuid.toString());
+                insert.setString(2, key);
+                if (accountId == null) {
+                    insert.setNull(3, java.sql.Types.INTEGER);
+                } else {
+                    insert.setLong(3, accountId);
+                }
+                insert.setLong(4, now);
+                insert.setLong(5, now);
+                insert.executeUpdate();
+            } catch (SQLException ex) {
+                if (isUniqueViolation(ex)) {
+                    connection.rollback();
+                    return new OfflineIdentityResult(OfflineResolveStatus.CONFLICT, Optional.empty());
+                }
+                throw ex;
+            }
+            connection.commit();
+            return new OfflineIdentityResult(OfflineResolveStatus.CREATED, Optional.of(originalOfflineUuid));
+        }));
+    }
+
+    /**
+     * Transfers an offline account + its stable identity to a new name in one transaction.
+     * Callers must verify the old account password before invoking this. A temporary identity
+     * created for the new name during this session's pre-login (unbound to any account) is
+     * deleted; a new name owned by any account/identity is a conflict. On commit the caller
+     * must disconnect the player so Paper reconstructs them with the stable UUID.
+     */
+    public CompletableFuture<OfflineTransferResult> transferOfflineIdentity(String oldName, String newName) {
+        if (oldName == null || oldName.isBlank() || newName == null || newName.isBlank()) {
+            return CompletableFuture.completedFuture(OfflineTransferResult.CONFLICT);
+        }
+        String oldKey = classificationKey(oldName);
+        String newKey = classificationKey(newName);
+        String canonicalNew = newName.trim();
+        return submit(() -> inTransaction(() -> {
+            if (oldKey.equals(newKey)) {
+                connection.rollback();
+                return OfflineTransferResult.CONFLICT;
+            }
+            Optional<OfflineIdentity> identity = findIdentityByName(oldKey);
+            Long accountId = accountIdByName(oldKey);
+            if (identity.isEmpty() || accountId == null) {
+                connection.rollback();
+                return OfflineTransferResult.NOT_FOUND;
+            }
+            if (identity.orElseThrow().accountId().isPresent()
+                    && !accountId.equals(identity.orElseThrow().accountId().orElseThrow())) {
+                connection.rollback();
+                return OfflineTransferResult.CONFLICT;
+            }
+            if ("PREMIUM".equals(storedClassification(oldKey))) {
+                connection.rollback();
+                return OfflineTransferResult.CONFLICT;
+            }
+            if (accountIdByName(newKey) != null) {
+                connection.rollback();
+                return OfflineTransferResult.CONFLICT;
+            }
+            Optional<OfflineIdentity> atNew = findIdentityByName(newKey);
+            if (atNew.isPresent() && atNew.orElseThrow().accountId().isPresent()) {
+                connection.rollback();
+                return OfflineTransferResult.CONFLICT;
+            }
+            String newClassification = storedClassification(newKey);
+            if (newClassification != null && !"OFFLINE".equals(newClassification)) {
+                connection.rollback();
+                return OfflineTransferResult.CONFLICT;
+            }
+            long now = Instant.now().toEpochMilli();
+            if (atNew.isPresent()) {
+                try (PreparedStatement delete = connection.prepareStatement(
+                    "DELETE FROM offline_player_identities WHERE stable_uuid = ?")) {
+                    delete.setString(1, atNew.orElseThrow().stableUuid().toString());
+                    delete.executeUpdate();
+                }
+            }
+            try (PreparedStatement update = connection.prepareStatement("""
+                UPDATE accounts SET username = ?, realname = ?, playerUUID = ? WHERE id = ?
+                """)) {
+                update.setString(1, newKey);
+                update.setString(2, canonicalNew);
+                update.setString(3, identity.orElseThrow().stableUuid().toString());
+                update.setLong(4, accountId);
+                if (update.executeUpdate() == 0) {
+                    connection.rollback();
+                    return OfflineTransferResult.CONFLICT;
+                }
+            }
+            try (PreparedStatement delete = connection.prepareStatement(
+                "DELETE FROM account_classification WHERE name_lower = ?")) {
+                delete.setString(1, oldKey);
+                delete.executeUpdate();
+            }
+            if (insertClassification(newKey, "OFFLINE") == 0
+                    && !"OFFLINE".equals(storedClassification(newKey))) {
+                connection.rollback();
+                return OfflineTransferResult.CONFLICT;
+            }
+            try (PreparedStatement update = connection.prepareStatement("""
+                UPDATE offline_player_identities
+                SET current_name_lower = ?, account_id = ?, updated_at = ?
+                WHERE stable_uuid = ?
+                """)) {
+                update.setString(1, newKey);
+                update.setLong(2, accountId);
+                update.setLong(3, now);
+                update.setString(4, identity.orElseThrow().stableUuid().toString());
+                update.executeUpdate();
+            }
+            // Restore tokens are bound to the old name; they must not survive the rename.
+            try (PreparedStatement consume = connection.prepareStatement("""
+                UPDATE restore_tokens SET consumed_at = ?
+                WHERE name_lower = ? AND consumed_at IS NULL AND replaced_by IS NULL
+                """)) {
+                consume.setLong(1, now);
+                consume.setString(2, oldKey);
+                consume.executeUpdate();
+            }
+            connection.commit();
+            return OfflineTransferResult.COMMITTED;
+        }));
+    }
+
+    private Optional<OfflineIdentity> findIdentityByName(String key) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+            SELECT stable_uuid, account_id FROM offline_player_identities WHERE current_name_lower = ?
+            """)) {
+            statement.setString(1, key);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? Optional.of(readIdentity(result, key)) : Optional.empty();
+            }
+        }
+    }
+
+    private Optional<OfflineIdentity> findIdentityByUuid(UUID stableUuid) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+            SELECT current_name_lower, account_id FROM offline_player_identities WHERE stable_uuid = ?
+            """)) {
+            statement.setString(1, stableUuid.toString());
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    return Optional.empty();
+                }
+                long accountId = result.getLong("account_id");
+                boolean accountNull = result.wasNull();
+                return Optional.of(new OfflineIdentity(stableUuid, result.getString(1),
+                    accountNull ? Optional.empty() : Optional.of(accountId)));
+            }
+        }
+    }
+
+    private static OfflineIdentity readIdentity(ResultSet result, String key) throws SQLException {
+        long accountId = result.getLong("account_id");
+        boolean accountNull = result.wasNull();
+        return new OfflineIdentity(UUID.fromString(result.getString("stable_uuid")), key,
+            accountNull ? Optional.empty() : Optional.of(accountId));
+    }
+
+    private void bindIdentityAccount(UUID stableUuid, long accountId) throws SQLException {
+        try (PreparedStatement update = connection.prepareStatement("""
+            UPDATE offline_player_identities SET account_id = ?, updated_at = ? WHERE stable_uuid = ?
+            """)) {
+            update.setLong(1, accountId);
+            update.setLong(2, Instant.now().toEpochMilli());
+            update.setString(3, stableUuid.toString());
+            update.executeUpdate();
+        }
+    }
+
+    private Long accountIdByName(String normalizedName) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT id FROM accounts WHERE username = ? COLLATE NOCASE")) {
+            statement.setString(1, normalizedName);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? result.getLong(1) : null;
+            }
+        }
+    }
+
+    private boolean accountExists(long accountId) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT 1 FROM accounts WHERE id = ?")) {
+            statement.setLong(1, accountId);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        }
     }
 
     public CompletableFuture<ClassificationResult> setClassification(String name, String classification) {
@@ -1194,6 +1454,17 @@ public final class Storage implements AutoCloseable {
     public enum RenameMigrationResult { COMMITTED, CONFLICT }
 
     public enum RestoreResult { RESTORED, COLLISION, NOT_FOUND }
+
+    /** One persistent offline identity: a stable UUID owned by exactly one current name. */
+    public record OfflineIdentity(UUID stableUuid, String currentNameLower, Optional<Long> accountId) {
+    }
+
+    public enum OfflineResolveStatus { EXISTING, CREATED, CONFLICT }
+
+    public record OfflineIdentityResult(OfflineResolveStatus status, Optional<UUID> stableUuid) {
+    }
+
+    public enum OfflineTransferResult { COMMITTED, CONFLICT, NOT_FOUND }
 
     /** Archived cracked account data, keyed by the stable account token. */
     public record EvictedAccount(String token, String oldUsername, String password,

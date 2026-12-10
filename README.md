@@ -61,6 +61,10 @@ The generated config controls Mojang lookup endpoints, lookup-failure behavior, 
 
 `use-premium-uuid` defaults to `true`. Successfully verified premium players use their Mojang UUID; cracked and normal password logins keep Paper's offline UUID. This does not migrate existing player data: inventories and other plugin state stored under a premium player's former offline UUID may appear missing. Back up the server and plan any needed data conversion before deployment.
 
+### Stable offline UUIDs (`stable-offline-uuid`, default true)
+
+An offline player's first Paper-generated offline UUID is recorded as their persistent identity (`offline_player_identities`, schema v6), so existing player data is preserved with no file migration. If a cracked player changes username, they join under the new name (with a temporary UUID and pre-auth restrictions), run `/claim <old-username> <password>` to prove ownership of the old account, and reconnect; the account and stable UUID transfer in one transaction, so the reconnect loads their original inventory, position, advancements, and UUID-keyed plugin data. The old name stops resolving to that identity. Verified premium players with `use-premium-uuid: true` are unaffected (Mojang UUID wins); premium players with it `false` resolve through the same offline identity. No automatic merging between premium and offline identities is performed.
+
 Without PacketEvents there is no premium-client handshake: stored PREMIUM identities fail closed (the player is kicked, with no password fallback). In ENFORCE mode a new, unclassified name can only be registered after a PacketEvents-free Mojang lookup returns NOT_PREMIUM; a premium or unavailable lookup is refused.
 
 ### Existing legacy accounts
