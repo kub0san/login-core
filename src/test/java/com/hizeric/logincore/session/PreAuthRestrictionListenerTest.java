@@ -69,8 +69,9 @@ class PreAuthRestrictionListenerTest {
         assertTrue(PreAuthRestrictionListener.isCommandAllowed("/login secret"));
         assertTrue(PreAuthRestrictionListener.isCommandAllowed("/LOGIN secret"));
         assertTrue(PreAuthRestrictionListener.isCommandAllowed("  /register pass pass"));
-        assertTrue(PreAuthRestrictionListener.isCommandAllowed("/changepassword old new"));
-        assertTrue(PreAuthRestrictionListener.isCommandAllowed("/logincore status"));
+        assertTrue(PreAuthRestrictionListener.isCommandAllowed("/logincore:login secret"));
+        assertFalse(PreAuthRestrictionListener.isCommandAllowed("/changepassword old new"));
+        assertFalse(PreAuthRestrictionListener.isCommandAllowed("/logincore status"));
 
         assertFalse(PreAuthRestrictionListener.isCommandAllowed("/logout"));
         assertFalse(PreAuthRestrictionListener.isCommandAllowed("/loginanything pass"));
@@ -210,7 +211,7 @@ class PreAuthRestrictionListenerTest {
 
         listener.onCommandSend(restrictedEvent);
 
-        assertEquals(Set.of("login", "minecraft:register", "LogInCore"),
+        assertEquals(Set.of("login", "minecraft:register"),
             new HashSet<>(restrictedEvent.getCommands()));
 
         state.authenticate(TestUuids.of("AuthGuy"));
@@ -239,15 +240,15 @@ class PreAuthRestrictionListenerTest {
     }
 
     @Test
-    void logincoreSubcommandPassesListenerButAdminCommandDeniesIt() {
+    void logincoreSubcommandIsBlockedPreAuthAndAdminCommandDeniesIt() {
         List<String> messages = new CopyOnWriteArrayList<>();
         Player restricted = commandPlayer("RestrictedGuy", false, messages);
         PlayerCommandPreprocessEvent event = new PlayerCommandPreprocessEvent(restricted, "/logincore status");
 
         listener.onCommand(event);
 
-        assertFalse(event.isCancelled(), "the allowlist controls command allowance, not admin permissions");
-        assertTrue(messages.isEmpty(), messages.toString());
+        assertTrue(event.isCancelled(), "admin commands are not on the pre-auth allowlist");
+        assertTrue(messages.stream().anyMatch(text -> text.contains("Log in first")), messages.toString());
 
         AdminCommand admin = new AdminCommand(null, null, null, null, null);
         assertTrue(admin.onCommand(restricted, null, "logincore", new String[]{"status"}));

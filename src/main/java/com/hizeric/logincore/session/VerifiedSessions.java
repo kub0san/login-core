@@ -34,6 +34,8 @@ public final class VerifiedSessions {
                 if (live != null && !live.expiresAt().isBefore(Instant.now())) {
                     return false;
                 }
+                // Expired/missing predecessor: drop its byConnection entry so it cannot leak.
+                byConnection.remove(existing);
             }
             Entry entry = new Entry(session, Instant.now().plus(TTL));
             byConnection.put(session.connectionId(), entry);

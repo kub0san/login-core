@@ -66,7 +66,7 @@ import java.util.function.Consumer;
 public final class PreAuthRestrictionListener implements Listener {
 
     private static final Set<String> ALLOWED_COMMANDS =
-        Set.of("login", "register", "changepassword", "logincore");
+        Set.of("login", "register");
     private static final long TIMEOUT_MILLIS = 60_000L;
     private static final long CHECK_PERIOD_TICKS = 100L; // 5 seconds at 20 TPS
     private static final MiniMessage MINI_MESSAGE = MiniMessage.miniMessage();
@@ -219,7 +219,7 @@ public final class PreAuthRestrictionListener implements Listener {
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerKick(PlayerKickEvent event) {
         onKick(event.getPlayer());
     }
@@ -267,6 +267,10 @@ public final class PreAuthRestrictionListener implements Listener {
             return false;
         }
         String label = trimmed.substring(1).split("\\s", 2)[0];
+        int colon = label.indexOf(':');
+        if (colon >= 0) {
+            label = label.substring(colon + 1);
+        }
         return ALLOWED_COMMANDS.contains(label.toLowerCase(Locale.ROOT));
     }
 
@@ -289,8 +293,14 @@ public final class PreAuthRestrictionListener implements Listener {
             if (!isTimedOut(entry.getValue(), now, TIMEOUT_MILLIS)) {
                 continue;
             }
-            Player player = Bukkit.getPlayer(name);
-            if (!isRestricted(player)) {
+            UUID uuid = joinedUuids.get(name);
+            Player player = uuid != null ? Bukkit.getPlayer(uuid) : Bukkit.getPlayerExact(name);
+            if (player != null && !isRestricted(player)) {
+                // Authenticated: stop scanning this player every 5s. Prune join tracking
+                // only — cleanup() would also log them out.
+                joinedAt.remove(name);
+                joinedUuids.remove(name);
+                moveWarned.remove(name);
                 continue;
             }
             cleanup(name, player != null ? player.getUniqueId() : joinedUuids.get(name));

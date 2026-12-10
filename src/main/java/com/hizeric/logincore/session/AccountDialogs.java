@@ -7,7 +7,6 @@ import io.papermc.paper.registry.data.dialog.body.DialogBody;
 import io.papermc.paper.registry.data.dialog.input.DialogInput;
 import io.papermc.paper.registry.data.dialog.action.DialogAction;
 import io.papermc.paper.registry.data.dialog.type.DialogType;
-import net.kyori.adventure.dialog.DialogLike;
 import net.kyori.adventure.text.Component;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
@@ -23,6 +22,10 @@ public final class AccountDialogs {
     // closed. Command handlers additionally reject control characters in every argument.
     static final String REGISTER_TEMPLATE = "register $(password) $(confirm)";
     static final String LOGIN_TEMPLATE = "login $(password)";
+
+    // Loaded reflectively: a direct DialogLike.class reference fails class init with
+    // NoClassDefFoundError on runtimes whose Adventure build predates the dialog API.
+    private static final Class<?> DIALOG_LIKE = loadDialogLike();
 
     private static final boolean SUPPORTED = detectDialogApi();
     // Paper exposes Player#showDialog(DialogLike) only on newer Adventure builds; our 1.21.11
@@ -49,7 +52,7 @@ public final class AccountDialogs {
         try {
             io.papermc.paper.registry.data.dialog.DialogInstancesProvider.instance();
             return true;
-        } catch (RuntimeException ex) {
+        } catch (LinkageError | RuntimeException ex) {
             return false;
         }
     }
@@ -100,26 +103,37 @@ public final class AccountDialogs {
             .type(DialogType.multiAction(List.of(button)).columns(1).build()));
     }
 
+    private static Class<?> loadDialogLike() {
+        try {
+            return Class.forName("net.kyori.adventure.dialog.DialogLike");
+        } catch (ClassNotFoundException | LinkageError ex) {
+            return null;
+        }
+    }
+
     private static boolean detectDialogApi() {
         try {
             Class.forName("io.papermc.paper.dialog.Dialog");
             return true;
-        } catch (ClassNotFoundException ex) {
+        } catch (ClassNotFoundException | LinkageError ex) {
             return false;
         }
     }
 
     private static Method findShowDialog() {
+        if (DIALOG_LIKE == null) {
+            return null;
+        }
         try {
-            return Player.class.getMethod("showDialog", DialogLike.class);
-        } catch (NoSuchMethodException ignored) {
+            return Player.class.getMethod("showDialog", DIALOG_LIKE);
+        } catch (NoSuchMethodException | LinkageError ignored) {
             // Fall through to a name/arity scan for runtimes with a differently typed parameter.
         }
         for (Method method : Player.class.getMethods()) {
             if (method.getName().equals("showDialog") && method.getParameterCount() == 1) {
                 Class<?> parameter = method.getParameterTypes()[0];
-                if (parameter.isAssignableFrom(DialogLike.class)
-                    || DialogLike.class.isAssignableFrom(parameter)) {
+                if (parameter.isAssignableFrom(DIALOG_LIKE)
+                    || DIALOG_LIKE.isAssignableFrom(parameter)) {
                     return method;
                 }
             }

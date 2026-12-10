@@ -101,12 +101,13 @@ class PreAuthRestrictionBypassTest {
     void onlyAllowlistedCommandsPassPreAuth() {
         Player restricted = player("RestrictedGuy");
         for (String message : List.of("/login secret", "/register secret secret",
-            "/changepassword old new", "/logincore status")) {
+            "/logincore:login secret", "  /LOGIN secret")) {
             PlayerCommandPreprocessEvent event = new PlayerCommandPreprocessEvent(restricted, message);
             listener.onCommand(event);
             assertFalse(event.isCancelled(), message);
         }
-        for (String message : List.of("/home", "/spawn", "/logincoreX status")) {
+        for (String message : List.of("/home", "/spawn", "/logincoreX status",
+            "/changepassword old new", "/logincore status")) {
             PlayerCommandPreprocessEvent event = new PlayerCommandPreprocessEvent(restricted, message);
             listener.onCommand(event);
             assertTrue(event.isCancelled(), message);
