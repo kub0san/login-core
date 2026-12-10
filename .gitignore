@@ -32,3 +32,8 @@ hs_err_pid*.log
 replay_pid*.log
 # upstream behavioural reference (read-only, local-only)
 AuthMeReloaded-ref/
+
+# Eclipse metadata / stray archives
+.classpath
+.project
+src/src.zip

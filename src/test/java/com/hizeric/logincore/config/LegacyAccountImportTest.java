@@ -59,7 +59,7 @@ class LegacyAccountImportTest {
     }
 
     @Test
-    void nonSqliteBackendSkipsDatabaseCopyAndStillConvertsConfig() throws Exception {
+    void nonSqliteBackendSkipsImportAndLeavesConfigUntouched() throws Exception {
         Path folder = temporaryDirectory.resolve("mysql");
         Files.createDirectories(folder);
         Files.writeString(folder.resolve("config.yml"), LEGACY_CONFIG, StandardCharsets.UTF_8);
@@ -68,16 +68,11 @@ class LegacyAccountImportTest {
 
         LegacyAccountImport.ImportResult result = importIfNeeded(folder);
 
-        assertTrue(result.imported());
+        assertFalse(result.imported());
         assertFalse(result.databaseCopied());
+        assertNull(result.backup());
         assertArrayEquals(existing, Files.readAllBytes(folder.resolve("logincore.db")));
-        assertNotNull(result.backup());
-        assertTrue(Files.exists(result.backup()));
-        assertEquals(LEGACY_CONFIG, Files.readString(result.backup(), StandardCharsets.UTF_8));
-        YamlConfiguration yaml = parse(folder.resolve("config.yml"));
-        assertEquals(1, yaml.getInt("config-version"));
-        assertFalse(yaml.contains("DataSource.backend"));
-        assertEquals("ENFORCE", yaml.getString("mode"));
+        assertEquals(LEGACY_CONFIG, Files.readString(folder.resolve("config.yml"), StandardCharsets.UTF_8));
     }
 
     @Test
@@ -139,7 +134,8 @@ class LegacyAccountImportTest {
     void droppedKeyCountCountsOnlyLeavesUnderLegacyPrefixes() throws Exception {
         Path folder = temporaryDirectory.resolve("counts");
         Files.createDirectories(folder);
-        Files.writeString(folder.resolve("config.yml"), LEGACY_CONFIG, StandardCharsets.UTF_8);
+        Files.writeString(folder.resolve("config.yml"),
+            LEGACY_CONFIG.replace("MYSQL", "SQLITE"), StandardCharsets.UTF_8);
 
         LegacyAccountImport.ImportResult result = importIfNeeded(folder);
 
@@ -152,7 +148,8 @@ class LegacyAccountImportTest {
     void legacyConfigIsNotImportedTwice() throws Exception {
         Path folder = temporaryDirectory.resolve("once");
         Files.createDirectories(folder);
-        Files.writeString(folder.resolve("config.yml"), LEGACY_CONFIG, StandardCharsets.UTF_8);
+        Files.writeString(folder.resolve("config.yml"),
+            LEGACY_CONFIG.replace("MYSQL", "SQLITE"), StandardCharsets.UTF_8);
 
         assertTrue(importIfNeeded(folder).imported());
         LegacyAccountImport.ImportResult second = importIfNeeded(folder);

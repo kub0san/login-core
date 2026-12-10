@@ -35,7 +35,7 @@ public final class EncryptionKeys {
             Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
             cipher.init(Cipher.DECRYPT_MODE, keyPair.getPrivate());
             return cipher.doFinal(encryptedData);
-        } catch (Exception ex) {
+        } catch (GeneralSecurityException ex) {
             throw new IllegalArgumentException("Invalid encrypted login response", ex);
         }
     }
@@ -45,6 +45,7 @@ public final class EncryptionKeys {
         if (sharedSecret.length != 16) {
             throw new IllegalArgumentException("AES shared secret must be exactly 16 bytes");
         }
-        return new SecretKeySpec(sharedSecret.clone(), "AES");
+        // SecretKeySpec clones the key material internally; no extra copy needed.
+        return new SecretKeySpec(sharedSecret, "AES");
     }
 }

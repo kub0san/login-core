@@ -27,7 +27,11 @@ public final class ServerHash {
         System.arraycopy(serverIdBytes, 0, input, 0, serverIdBytes.length);
         System.arraycopy(sharedSecret, 0, input, serverIdBytes.length, sharedSecret.length);
         System.arraycopy(publicKey, 0, input, serverIdBytes.length + sharedSecret.length, publicKey.length);
-        return signedHex(sha1(input));
+        try {
+            return signedHex(sha1(input));
+        } finally {
+            java.util.Arrays.fill(input, (byte) 0);
+        }
     }
 
     private static byte[] sha1(byte[] value) {

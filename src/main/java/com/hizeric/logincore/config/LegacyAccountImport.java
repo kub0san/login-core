@@ -89,7 +89,11 @@ public final class LegacyAccountImport {
                 }
             }
         } else {
-            logger.warning("Legacy backend '" + backend + "' is not SQLite; database import skipped.");
+            // No data migration is possible for this backend; leave config.yml untouched
+            // (ConfigUpdater still reconciles login-core keys) rather than overwriting it
+            // with bundled defaults pointing at an empty SQLite database.
+            logger.warning("Legacy backend '" + backend + "' is not SQLite; legacy import skipped, config left untouched.");
+            return new ImportResult(false, 0, false, null);
         }
 
         String stamp = LocalDateTime.now().format(STAMP);
@@ -103,7 +107,8 @@ public final class LegacyAccountImport {
     private static void copySibling(Path legacyDb, Path logincoreDb, String suffix) throws IOException {
         Path source = legacyDb.resolveSibling(legacyDb.getFileName() + suffix);
         if (Files.exists(source)) {
-            Files.copy(source, logincoreDb.resolveSibling(logincoreDb.getFileName() + suffix));
+            Files.copy(source, logincoreDb.resolveSibling(logincoreDb.getFileName() + suffix),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         }
     }
 

@@ -76,30 +76,33 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
             message(sender, "<green>You are already logged in.");
             return true;
         }
-        if (!inFlight.add(player.getUniqueId())) {
+        UUID playerId = player.getUniqueId();
+        boolean tracked = playerId != null;
+        if (tracked && !inFlight.add(playerId)) {
             message(sender, "<yellow>Login already in progress.");
             return true;
         }
         if (args.length != 1) {
-            inFlight.remove(player.getUniqueId());
+            if (tracked) inFlight.remove(playerId);
             message(sender, "<yellow>Usage: /login <password>");
             return true;
         }
         if (InputSanitizer.hasControlChars(args[0])) {
+            if (tracked) inFlight.remove(playerId);
             message(sender, "<red>Invalid password.");
             return true;
         }
         // Consume before scheduling work so a rotated username cannot bypass the IP budget.
         // Atomic: a rejection on either budget spends neither token.
         if (!rateBudget.tryAcquireBoth(remoteIp(player))) {
-            inFlight.remove(player.getUniqueId());
+            if (tracked) inFlight.remove(playerId);
             message(sender, THROTTLED);
             return true;
         }
         try {
-            workers.execute(() -> login(sender, player, normalize(player.getName()), args[0]));
+            workers.execute(() -> login(sender, player, playerId, normalize(player.getName()), args[0]));
         } catch (RejectedExecutionException ex) {
-            inFlight.remove(player.getUniqueId());
+            if (tracked) inFlight.remove(playerId);
             // Pool is shutting down: keep the failure user-facing instead of throwing on the command thread.
             message(sender, SERVER_BUSY);
         }
@@ -111,7 +114,7 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
         return List.of();
     }
 
-    private void login(CommandSender sender, Player player, String name, String password) {
+    private void login(CommandSender sender, Player player, UUID playerId, String name, String password) {
         try {
             if ("PREMIUM".equalsIgnoreCase(storage.classification(name).get().orElse(null))) {
                 onMain.accept(() -> message(sender, "<red>Premium accounts do not use passwords."));
@@ -167,7 +170,9 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
         } finally {
             // Queued after any outcome callback above, so the guard lifts only once
             // the main thread has applied (or dropped) that outcome.
-            onMain.accept(() -> inFlight.remove(player.getUniqueId()));
+            if (playerId != null) {
+                onMain.accept(() -> inFlight.remove(playerId));
+            }
         }
     }
 

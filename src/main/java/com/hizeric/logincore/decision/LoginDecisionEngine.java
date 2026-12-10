@@ -72,7 +72,8 @@ public final class LoginDecisionEngine {
             return Decision.HANDSHAKE_REQUIRED;
         }
         if (input.lookupResult() != null && input.lookupResult().isUnknown() && !input.hasLink()) {
-            return Decision.KICK_VERIFY_FAILED;
+            // Shadow mode only observes: an inconclusive lookup must not kick there.
+            return input.shadowMode() ? Decision.PASS_THROUGH : Decision.KICK_VERIFY_FAILED;
         }
         if (input.lookupResult() != null && input.lookupResult().isPremium()) {
             if (input.uuidHint() != null && !input.uuidHint().equals(input.lookupResult().mojangUuid())) {
@@ -121,6 +122,7 @@ public final class LoginDecisionEngine {
         if (linkedUuid != null) {
             return PostVerifyAction.AUTO_LOGIN;
         }
+        java.util.Objects.requireNonNull(policy, "policy");
         return switch (policy) {
             case REQUIRE_PASSWORD_ONCE -> PostVerifyAction.REQUIRE_PASSWORD_ONCE;
             case DENY -> PostVerifyAction.DENY;

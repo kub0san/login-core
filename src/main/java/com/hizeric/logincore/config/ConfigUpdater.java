@@ -60,9 +60,20 @@ public final class ConfigUpdater {
             }
         }
 
+        // Prune sections left empty by obsolete-leaf removal (deepest first).
+        java.util.List<String> allKeys = new ArrayList<>(current.getKeys(true));
+        for (int i = allKeys.size() - 1; i >= 0; i--) {
+            String key = allKeys.get(i);
+            var section = current.getConfigurationSection(key);
+            if (section != null && section.getKeys(false).isEmpty()) {
+                current.set(key, null);
+            }
+        }
+
         int added = 0;
         for (String key : bundled.getKeys(true)) {
-            if (bundled.isConfigurationSection(key) || current.get(key) != null) {
+            // contains() (not get()!=null) so an explicitly-set null value is preserved.
+            if (bundled.isConfigurationSection(key) || current.contains(key)) {
                 continue;
             }
             current.set(key, bundled.get(key));
@@ -70,8 +81,9 @@ public final class ConfigUpdater {
         }
 
         boolean versionStamped = false;
-        if (!(current.get("config-version") instanceof Integer version && version == 1)) {
-            current.set("config-version", 1);
+        int bundledVersion = bundled.getInt("config-version", 1);
+        if (!(current.get("config-version") instanceof Integer version && version == bundledVersion)) {
+            current.set("config-version", bundledVersion);
             versionStamped = true;
         }
         if (added == 0 && removed == 0 && !versionStamped) {
