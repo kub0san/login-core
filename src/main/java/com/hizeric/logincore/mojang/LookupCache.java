@@ -14,6 +14,9 @@ public final class LookupCache {
     private final Map<String, CompletableFuture<LookupResult>> inFlight = new ConcurrentHashMap<>();
 
     public Optional<LookupResult> get(String normalizedName) {
+        if (normalizedName == null) {
+            return Optional.empty();
+        }
         CacheEntry entry = cache.get(normalizedName);
         if (entry == null) {
             return Optional.empty();
@@ -26,37 +29,44 @@ public final class LookupCache {
     }
 
     public CompletableFuture<LookupResult> getInFlight(String normalizedName) {
-        return inFlight.get(normalizedName);
+        return normalizedName == null ? null : inFlight.get(normalizedName);
     }
 
     public CompletableFuture<LookupResult> putIfAbsentInFlight(String normalizedName, CompletableFuture<LookupResult> future) {
-        return inFlight.putIfAbsent(normalizedName, future);
+        return normalizedName == null || future == null ? null : inFlight.putIfAbsent(normalizedName, future);
     }
 
     public void removeInFlight(String normalizedName) {
-        inFlight.remove(normalizedName);
+        if (normalizedName != null) {
+            inFlight.remove(normalizedName);
+        }
     }
 
     /** Removes only the caller's own flight, so a timed-out leader cannot evict its successor. */
     public void removeInFlight(String normalizedName, CompletableFuture<LookupResult> future) {
-        inFlight.remove(normalizedName, future);
+        if (normalizedName != null && future != null) {
+            inFlight.remove(normalizedName, future);
+        }
     }
 
     public void put(String normalizedName, LookupResult result, Duration ttl) {
         if (normalizedName == null || normalizedName.isBlank()) {
             return;
         }
-        if (!cache.containsKey(normalizedName) && cache.size() >= MAX_CACHE_ENTRIES) {
-            Instant now = Instant.now();
-            cache.entrySet().removeIf(entry -> entry.getValue().expiresAt().isBefore(now));
-            if (cache.size() >= MAX_CACHE_ENTRIES) {
-                String firstKey = cache.keySet().stream().findFirst().orElse(null);
-                if (firstKey != null) {
-                    cache.remove(firstKey);
+        // Evict-then-insert atomically so concurrent puts cannot both skip the bound.
+        synchronized (cache) {
+            if (!cache.containsKey(normalizedName) && cache.size() >= MAX_CACHE_ENTRIES) {
+                Instant now = Instant.now();
+                cache.entrySet().removeIf(entry -> entry.getValue().expiresAt().isBefore(now));
+                if (cache.size() >= MAX_CACHE_ENTRIES) {
+                    String firstKey = cache.keySet().stream().findFirst().orElse(null);
+                    if (firstKey != null) {
+                        cache.remove(firstKey);
+                    }
                 }
             }
+            cache.put(normalizedName, new CacheEntry(result, Instant.now().plus(ttl)));
         }
-        cache.put(normalizedName, new CacheEntry(result, Instant.now().plus(ttl)));
     }
 
     public int size() {

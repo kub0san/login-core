@@ -86,7 +86,7 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
             return true;
         }
         // One token per attempt caps both registrations and name lookups from the same IP.
-        if (!rateBudget.tryConsumeForIp(remoteIp(player)) || !rateBudget.tryConsumeGlobal()) {
+        if (!rateBudget.tryAcquireBoth(remoteIp(player))) {
             message(sender, LoginCommand.THROTTLED);
             return true;
         }

@@ -30,6 +30,14 @@ public final class RateBudget {
         if (perIpLimit <= 0) {
             throw new IllegalArgumentException("perIpLimit must be positive");
         }
+        java.util.Objects.requireNonNull(globalWindow, "globalWindow");
+        java.util.Objects.requireNonNull(perIpWindow, "perIpWindow");
+        if (globalWindow.isZero() || globalWindow.isNegative()) {
+            throw new IllegalArgumentException("globalWindow must be positive");
+        }
+        if (perIpWindow.isZero() || perIpWindow.isNegative()) {
+            throw new IllegalArgumentException("perIpWindow must be positive");
+        }
         this.globalLimit = globalLimit;
         this.globalWindow = globalWindow;
         this.perIpLimit = perIpLimit;
@@ -42,7 +50,7 @@ public final class RateBudget {
             if (globalTimestamps.size() >= globalLimit) {
                 return false;
             }
-            globalTimestamps.addLast(Instant.now().toEpochMilli());
+            globalTimestamps.addLast(System.nanoTime());
             return true;
         }
     }
@@ -53,28 +61,51 @@ public final class RateBudget {
     }
 
     public boolean tryConsumeForIp(String ip) {
-        String bucket = normalizeIp(ip);
         synchronized (lock) {
-            if (!perIpTimestamps.containsKey(bucket) && perIpTimestamps.size() >= MAX_TRACKED_IPS) {
-                perIpTimestamps.entrySet().removeIf(entry -> {
-                    prune(entry.getValue(), perIpWindow);
-                    return entry.getValue().isEmpty();
-                });
-                // Expired buckets are gone; evict the LRU one rather than denying every new IP.
-                if (perIpTimestamps.size() >= MAX_TRACKED_IPS) {
-                    Iterator<String> iterator = perIpTimestamps.keySet().iterator();
-                    iterator.next();
-                    iterator.remove();
-                }
-            }
-            Deque<Long> timestamps = perIpTimestamps.computeIfAbsent(bucket, ignored -> new ArrayDeque<>());
+            Deque<Long> timestamps = bucketFor(normalizeIp(ip));
             prune(timestamps, perIpWindow);
             if (timestamps.size() >= perIpLimit) {
                 return false;
             }
-            timestamps.addLast(Instant.now().toEpochMilli());
+            timestamps.addLast(System.nanoTime());
             return true;
         }
+    }
+
+    /**
+     * Consumes one global and one per-IP token atomically: a rejection on either
+     * budget spends neither, so throttled IPs cannot burn global quota (and vice versa).
+     */
+    public boolean tryAcquireBoth(String ip) {
+        synchronized (lock) {
+            prune(globalTimestamps, globalWindow);
+            Deque<Long> timestamps = bucketFor(normalizeIp(ip));
+            prune(timestamps, perIpWindow);
+            if (globalTimestamps.size() >= globalLimit || timestamps.size() >= perIpLimit) {
+                return false;
+            }
+            long now = System.nanoTime();
+            globalTimestamps.addLast(now);
+            timestamps.addLast(now);
+            return true;
+        }
+    }
+
+    /** Caller must hold {@link #lock}. Creates the bucket, evicting expired/LRU buckets at capacity. */
+    private Deque<Long> bucketFor(String bucket) {
+        if (!perIpTimestamps.containsKey(bucket) && perIpTimestamps.size() >= MAX_TRACKED_IPS) {
+            perIpTimestamps.entrySet().removeIf(entry -> {
+                prune(entry.getValue(), perIpWindow);
+                return entry.getValue().isEmpty();
+            });
+            // Expired buckets are gone; evict the LRU one rather than denying every new IP.
+            if (perIpTimestamps.size() >= MAX_TRACKED_IPS) {
+                Iterator<String> iterator = perIpTimestamps.keySet().iterator();
+                iterator.next();
+                iterator.remove();
+            }
+        }
+        return perIpTimestamps.computeIfAbsent(bucket, ignored -> new ArrayDeque<>());
     }
 
     /** Drop idle per-IP buckets and stale global entries. Call from a periodic async task. */
@@ -89,7 +120,8 @@ public final class RateBudget {
     }
 
     private void prune(Deque<Long> timestamps, Duration window) {
-        long cutoff = Instant.now().minusMillis(window.toMillis()).toEpochMilli();
+        // Monotonic clock: wall-clock jumps (NTP/admin) must not extend or erase windows.
+        long cutoff = System.nanoTime() - window.toNanos();
         while (!timestamps.isEmpty() && timestamps.peekFirst() <= cutoff) {
             timestamps.removeFirst();
         }

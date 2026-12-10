@@ -137,9 +137,8 @@ public final class MojangClient {
             if (timedOut) {
                 return LookupResult.unknown("lookup-timeout");
             }
-            LookupResult result = LookupResult.unknown("interrupted");
-            lookupCache.put(normalizedName, result, UNKNOWN_TTL);
-            return result;
+            // Never cache an interruption: one thread's interrupt must not poison the shared name.
+            return LookupResult.unknown("interrupted");
         } catch (RuntimeException e) {
             return completeAsLeader(normalizedName, inFlight,
                 LookupResult.unknown("lookup-error:" + e.getClass().getSimpleName()), UNKNOWN_TTL);

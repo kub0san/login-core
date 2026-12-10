@@ -90,7 +90,8 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
             return true;
         }
         // Consume before scheduling work so a rotated username cannot bypass the IP budget.
-        if (!rateBudget.tryConsumeGlobal() || !rateBudget.tryConsumeForIp(remoteIp(player))) {
+        // Atomic: a rejection on either budget spends neither token.
+        if (!rateBudget.tryAcquireBoth(remoteIp(player))) {
             inFlight.remove(player.getUniqueId());
             message(sender, THROTTLED);
             return true;

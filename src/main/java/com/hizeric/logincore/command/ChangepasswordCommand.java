@@ -78,8 +78,12 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
             message(sender, "<red>New password must be different from your current password.");
             return true;
         }
+        if (!authState.isAuthenticated(player.getUniqueId())) {
+            message(sender, "<red>Log in first: /login or /register.");
+            return true;
+        }
         String ip = remoteIp(player);
-        if (!rateBudget.tryConsumeGlobal() || !rateBudget.tryConsumeForIp(ip)) {
+        if (!rateBudget.tryAcquireBoth(ip)) {
             message(sender, LoginCommand.THROTTLED);
             return true;
         }
@@ -111,7 +115,8 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
             }
             if (storage.changePassword(name, oldPassword, newPassword).get()) {
                 failures.remove(normalize(name));
-                ipFailures.remove(ip);
+                // Deliberately keep ipFailures: one success must not reset counts shared by
+                // every user behind the same NAT/proxy IP.
                 onMain.accept(() -> message(sender, "<green>Your password changed."));
             } else if (tooManyFailures(normalize(name), ip)) {
                 onMain.accept(() -> player.kick(miniMessage.deserialize(

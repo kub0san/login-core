@@ -101,6 +101,7 @@ class ChangepasswordCommandTest {
     void premiumClassificationRejectsPasswordChange() throws Exception {
         storage.setClassification("PremiumGuy", "PREMIUM").get();
         storage.registerPlayer("PremiumGuy", "secret12").get();
+        state.authenticate(TestUuids.of("PremiumGuy"));
         Recorder player = PasswordCommandTestSupport.player("PremiumGuy");
 
         assertTrue(command.onCommand(player.player(), null, "changepassword",
