@@ -165,4 +165,45 @@ class AdminCommandTest {
         }
     }
 
+    // #10 pin: status/register/login all key by lowercase name; no UUID alignment.
+    @Test
+    void statusReportsRegisteredOfflineAccountCaseInsensitively() throws Exception {
+        Path database = temporaryDirectory.resolve("registered-offline-status.db");
+        try (Storage storage = new Storage(database)) {
+            assertTrue(storage.registerOffline("AgentView", "password").get());
+
+            String line = AdminCommand.statusLine(storage.account("AgentView").get(),
+                storage.isRegistered("AGENTVIEW").get(), storage.classification("agentview").get());
+
+            assertTrue(line.contains("Registered: true"), line);
+            assertTrue(line.contains("classification: OFFLINE"), line);
+        }
+    }
+
+    @Test
+    void statusReportsUnregisteredAndUnclassifiedForUnknownName() throws Exception {
+        Path database = temporaryDirectory.resolve("unknown-status.db");
+        try (Storage storage = new Storage(database)) {
+            String line = AdminCommand.statusLine(storage.account("Nobody").get(),
+                storage.isRegistered("NOBODY").get(), storage.classification("nobody").get());
+
+            assertTrue(line.contains("Registered: false"), line);
+            assertTrue(line.contains("classification: UNCLASSIFIED"), line);
+        }
+    }
+
+    @Test
+    void statusReportsUnregisteredDespiteClassificationAlone() throws Exception {
+        Path database = temporaryDirectory.resolve("classified-not-registered.db");
+        try (Storage storage = new Storage(database)) {
+            storage.setClassification("Ghost", "OFFLINE").get();
+
+            String line = AdminCommand.statusLine(storage.account("Ghost").get(),
+                storage.isRegistered("GHOST").get(), storage.classification("ghost").get());
+
+            assertTrue(line.contains("Registered: false"), line);
+            assertTrue(line.contains("classification: OFFLINE"), line);
+        }
+    }
+
 }
