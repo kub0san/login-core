@@ -23,8 +23,10 @@ class PlatformBaselineTest {
         var build = Files.readString(Path.of("build.gradle.kts"), StandardCharsets.UTF_8);
         assertTrue(build.contains("paper-api:1.21.11-R0.1-SNAPSHOT"),
                 "build.gradle.kts must compile against paper-api:1.21.11-R0.1-SNAPSHOT");
-        assertTrue(build.contains("mockbukkit-v1.21:4.116.3"),
-                "build.gradle.kts must test against mockbukkit-v1.21:4.116.3");
+        assertTrue(build.contains("packetevents-spigot:2.15.0"),
+                "build.gradle.kts must use packetevents-spigot:2.15.0");
+        assertTrue(build.contains("mockbukkit-v26.3:4.124.0"),
+                "build.gradle.kts must test against mockbukkit-v26.3:4.124.0");
     }
 
     @Test

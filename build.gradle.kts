@@ -19,15 +19,18 @@ base {
 
 dependencies {
     compileOnly("io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT")
-    compileOnly("com.github.retrooper:packetevents-spigot:2.14.0")
+    compileOnly("com.github.retrooper:packetevents-spigot:2.15.0")
 
     testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
-    testImplementation("io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT")
-    testImplementation("com.github.retrooper:packetevents-spigot:2.14.0")
-    testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v1.21:4.116.3")
-    testImplementation("io.netty:netty-transport:4.1.141.Final")
-    testImplementation("io.netty:netty-codec:4.1.141.Final")
+    // MockBukkit v26.3 is built against Paper 26.3 and refuses to boot on the 1.21.11
+    // registry, so test code compiles and runs on 26.3 while the shipped plugin still
+    // compiles against the 1.21.11 floor above.
+    testImplementation("io.papermc.paper:paper-api:26.3.build.200-stable")
+    testImplementation("com.github.retrooper:packetevents-spigot:2.15.0")
+    testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v26.3:4.124.0")
+    testImplementation("io.netty:netty-transport:4.1.142.Final")
+    testImplementation("io.netty:netty-codec:4.1.142.Final")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.1.3")
     testRuntimeOnly("com.google.code.gson:gson:2.15.0")
     testRuntimeOnly("org.xerial:sqlite-jdbc:3.54.1.0")
@@ -47,7 +50,7 @@ tasks {
 
     shadowJar {
         archiveClassifier.set("")
-        // do not relocate org.sqlite — JNI loads by class name
+        // do not relocate org.sqlite -- JNI loads by class name
     }
 
     named("build") { dependsOn("shadowJar") }
@@ -90,9 +93,18 @@ tasks {
         useJUnitPlatform()
     }
 
+    // run-paper's jar detection targets the 'jar' task, which this project disables,
+    // so point the run lanes at the shaded jar explicitly.
     runServer {
         minecraftVersion("26.3")
         jvmArgs("-Xms2G", "-Xmx2G")
+        pluginJars(named("shadowJar"))
+    }
+
+    register<xyz.jpenilla.runpaper.task.RunServer>("runServer264") {
+        minecraftVersion("26.4")
+        jvmArgs("-Xms2G", "-Xmx2G")
+        pluginJars(named("shadowJar"))
     }
 
     processResources {

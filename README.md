@@ -26,7 +26,7 @@ login-core securely verifies Mojang account ownership on offline-mode Paper serv
 ## Requirements
 
 - Paper 1.21.11+ and a Java 25 runtime. The jar emits Java 25 bytecode, so Java 25 is required even on Paper 1.21.11 (which on its own would allow Java 21). `plugin.yml` has no Java-version field; the requirement is documented here and in the ADRs.
-- PacketEvents 2.14.0 is optional (`softdepend: [packetevents]`). Password login/registration works without it; only the premium-client handshake needs it.
+- PacketEvents 2.15.0 is optional (`softdepend: [packetevents]`). Password login/registration works without it; only the premium-client handshake needs it.
 - `online-mode=false` in `server.properties`
 - Existing AuthMe SQLite `authme` rows are migrated into the `accounts` table and read for password verification; Argon2 hashes are rejected with a reset-password message
 
@@ -35,7 +35,7 @@ login-core is for a direct Paper server, not a proxy network. An offline-mode se
 ## Install and configure
 
 1. Back up the server and any existing `plugins/LoginCore` data (and legacy `plugins/AuthMe` data, if present).
-2. Remove any old jar and place `login-core-1.0-SNAPSHOT.jar` in the server's `plugins` directory. AuthMe does not need to be installed. Install PacketEvents 2.14.0 only if you want automatic premium handshakes.
+2. Remove any old jar and place `login-core-1.0-SNAPSHOT.jar` in the server's `plugins` directory. AuthMe does not need to be installed. Install PacketEvents 2.15.0 only if you want automatic premium handshakes.
 3. Set `online-mode=false`.
 4. Start the server once to create `plugins/LoginCore/config.yml`. Very old dev installs that still have `data.db` (plus `-wal`/`-shm` siblings) must rename those files to `authme.db` in the legacy `plugins/AuthMe` folder before the first start; from there the one-time migrations below take over automatically. The database file is `logincore.db`.
 5. Start with `mode: SHADOW` and review the server log before enabling enforcement. SHADOW performs name lookups and logs decisions but does not start the premium handshake or block the login.
@@ -101,7 +101,7 @@ The built plugin jar is in `build/libs/`. The automated suite covers the decisio
 
 ## Verification limits
 
-Automated verification for the hardening pass is recorded in [docs/reports/2026-11-27-hardening-verification.md](./docs/reports/2026-11-27-hardening-verification.md). A **live premium-client handshake is unverified** (no premium account available), and **live Paper 1.21.11 end-to-end testing is unverified** (no local 1.21.11 server; the pinned 26.3 `runServer` is a local/dev test server only). Paper profile propagation and compatibility with UUID-keyed plugins are likewise not covered by automated tests. See [docs/SPIKE_RESULTS.md](./docs/SPIKE_RESULTS.md) and [docs/DEVIATIONS.md](./docs/DEVIATIONS.md).
+Automated verification for the hardening pass is recorded in [docs/reports/2026-11-27-hardening-verification.md](./docs/reports/2026-11-27-hardening-verification.md). A **live premium-client handshake is unverified** (no premium account available), and **live Paper 1.21.11 end-to-end testing is unverified** (no local 1.21.11 server; the pinned 26.3 `runServer` / 26.4 `runServer264` lanes are local/dev test servers only). Paper profile propagation and compatibility with UUID-keyed plugins are likewise not covered by automated tests. See [docs/SPIKE_RESULTS.md](./docs/SPIKE_RESULTS.md) and [docs/DEVIATIONS.md](./docs/DEVIATIONS.md).
 
 ## Credits
 

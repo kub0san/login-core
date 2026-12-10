@@ -275,7 +275,7 @@ class PreAuthRestrictionListenerTest {
         PlayerBedEnterEvent bedEnter = new PlayerBedEnterEvent(
             subject, null, PlayerBedEnterEvent.BedEnterResult.OK, sleepingBed());
         PlayerFishEvent fish = new PlayerFishEvent(subject, null, null, PlayerFishEvent.State.FISHING);
-        HangingBreakByEntityEvent hanging = new HangingBreakByEntityEvent(null, subject);
+        HangingBreakByEntityEvent hanging = new HangingBreakByEntityEvent(null, subject, null);
 
         for (Case testCase : List.of(
             new Case("teleport", teleport, active -> active.onTeleport(teleport)),

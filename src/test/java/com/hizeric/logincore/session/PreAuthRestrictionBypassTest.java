@@ -124,7 +124,7 @@ class PreAuthRestrictionBypassTest {
         PlayerBedEnterEvent bedEnter = new PlayerBedEnterEvent(
             subject, null, PlayerBedEnterEvent.BedEnterResult.OK, sleepingBed());
         PlayerFishEvent fish = new PlayerFishEvent(subject, null, null, PlayerFishEvent.State.FISHING);
-        HangingBreakByEntityEvent hanging = new HangingBreakByEntityEvent(null, subject);
+        HangingBreakByEntityEvent hanging = new HangingBreakByEntityEvent(null, subject, null);
         PlayerInteractEvent interact = new PlayerInteractEvent(subject, Action.RIGHT_CLICK_AIR, null, block(), null);
         PlayerInteractEntityEvent interactEntity = new PlayerInteractEntityEvent(subject, null);
         PlayerDropItemEvent dropItem = new PlayerDropItemEvent(subject, null);
