@@ -4,6 +4,8 @@ import com.hizeric.logincore.session.AccountCookie;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -451,16 +453,17 @@ public final class Storage implements AutoCloseable {
         if (name == null || name.isBlank() || password == null || password.isBlank()) {
             return CompletableFuture.completedFuture(false);
         }
-        String hashed = hashPassword(password);
         String normalized = normalize(name);
-        return submit(() -> inTransaction(() -> {
+        // BCrypt off the caller thread; only the insert touches the SQL connection.
+        return CompletableFuture.supplyAsync(() -> hashPassword(password), workers)
+            .thenCompose(hashed -> submit(() -> inTransaction(() -> {
             if (!insertAccountRow(normalized, name, hashed)) {
                 connection.rollback();
                 return false;
             }
             connection.commit();
             return true;
-        }));
+        })));
     }
 
     /**
@@ -471,9 +474,9 @@ public final class Storage implements AutoCloseable {
         if (name == null || name.isBlank() || password == null || password.isBlank()) {
             return CompletableFuture.completedFuture(false);
         }
-        String hashed = hashPassword(password);
         String normalized = classificationKey(name);
-        return submit(() -> inTransaction(() -> {
+        return CompletableFuture.supplyAsync(() -> hashPassword(password), workers)
+            .thenCompose(hashed -> submit(() -> inTransaction(() -> {
             int inserted = insertClassification(normalized, "OFFLINE");
             if (inserted == 0 && !"OFFLINE".equals(storedClassification(normalized))) {
                 connection.rollback();
@@ -485,7 +488,7 @@ public final class Storage implements AutoCloseable {
             }
             connection.commit();
             return true;
-        }));
+        })));
     }
 
     private static String hashPassword(String password) {
@@ -815,9 +818,32 @@ public final class Storage implements AutoCloseable {
         throws SQLException {
         String hash = AccountCookie.hash(rawToken);
         if (tokenState(hash, rawToken, name, remoteIp) == TokenState.REJECTED) {
-            return Optional.empty();
+            return legacyEvictedRow(rawToken);
         }
         return findEvictedByKey(hash);
+    }
+
+    /**
+     * Legacy fallback: pre-restore_tokens accounts were archived under their raw UUID
+     * account_token, which never got a restore_tokens record. Accept only a UUID-shaped
+     * presented token that constant-time matches the archived token.
+     */
+    private Optional<EvictedAccount> legacyEvictedRow(String rawToken) throws SQLException {
+        if (rawToken == null || rawToken.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            UUID.fromString(rawToken.trim());
+        } catch (IllegalArgumentException ex) {
+            return Optional.empty();
+        }
+        Optional<EvictedAccount> row = findEvictedByKey(rawToken);
+        if (row.isPresent() && row.get().token() != null && MessageDigest.isEqual(
+                rawToken.getBytes(StandardCharsets.UTF_8),
+                row.get().token().getBytes(StandardCharsets.UTF_8))) {
+            return row;
+        }
+        return Optional.empty();
     }
 
     private Optional<EvictedAccount> findEvictedByKey(String token) throws SQLException {
@@ -903,11 +929,9 @@ public final class Storage implements AutoCloseable {
         String remoteIp = remoteIp(address);
         return submit(() -> inTransaction(() -> {
             TokenState state = tokenState(hash, rawToken, joiningName, remoteIp);
-            if (state == TokenState.REJECTED) {
-                connection.rollback();
-                return RestoreResult.NOT_FOUND;
-            }
-            Optional<EvictedAccount> archived = findEvictedByKey(hash);
+            Optional<EvictedAccount> archived = state == TokenState.REJECTED
+                ? legacyEvictedRow(rawToken)
+                : findEvictedByKey(hash);
             if (archived.isEmpty()) {
                 connection.rollback();
                 return RestoreResult.NOT_FOUND;
@@ -925,7 +949,7 @@ public final class Storage implements AutoCloseable {
                 statement.setString(1, normalized);
                 statement.setString(2, row.password());
                 statement.setLong(3, row.regdate());
-                statement.setString(4, row.realname() == null ? newName.trim() : row.realname());
+                statement.setString(4, newName.trim());
                 statement.setString(5, offlineUuid(newName));
                 statement.setString(6, row.token());
                 statement.executeUpdate();

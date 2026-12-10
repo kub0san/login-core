@@ -132,19 +132,24 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
             sender.sendMessage(ChatColor.RED + "Storage is unavailable.");
             return;
         }
+        if (workers == null) {
+            // Never run the Mojang network lookup on the calling (main) thread.
+            sender.sendMessage(SERVER_BUSY);
+            return;
+        }
         CompletableFuture<Boolean> registered = storage.isRegistered(name);
         CompletableFuture<Optional<String>> classification = storage.classification(name);
         CompletableFuture<Storage.AccountState> account = storage.account(name);
         try {
-            Executor executor = workers == null ? Runnable::run : workers;
+            Executor executor = workers;
             // A renamed premium name has no link of its own; resolve its UUID to surface the stale link.
             // shortcut: without a Mojang client (tests/offline builds) skip the UUID lookup instead of NPE.
             CompletableFuture<Optional<Storage.Link>> uuidLink = mojang == null
                 ? CompletableFuture.completedFuture(Optional.empty())
-                : CompletableFuture.supplyAsync(() -> {
-                    UUID uuid = mojang.lookupName(name).mojangUuid();
-                    return uuid == null ? Optional.empty() : storage.linkByUuid(uuid.toString()).join();
-                }, executor);
+                : CompletableFuture.supplyAsync(() -> mojang.lookupName(name).mojangUuid(), executor)
+                    .thenCompose(uuid -> uuid == null
+                        ? CompletableFuture.completedFuture(Optional.empty())
+                        : storage.linkByUuid(uuid.toString()));
             CompletableFuture.allOf(account, registered, classification, uuidLink)
                 .thenApplyAsync(ignored -> statusLine(account.join(), registered.join(), classification.join(),
                     uuidLink.join()), executor)
