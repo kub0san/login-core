@@ -193,10 +193,12 @@ public final class LoginListener implements Listener {
         }
         VerifiedSession session = pending.get();
         if (event.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED) {
+            verifiedSessions.consume(event.getName(), event.getAddress());
             authState.logout(event.getUniqueId());
             return;
         }
         if (isBanned.test(event.getName(), event.getAddress()) || isUuidBanned(event.getUniqueId())) {
+            verifiedSessions.consume(event.getName(), event.getAddress());
             authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, "You are banned from this server.");
             return;
@@ -207,6 +209,7 @@ public final class LoginListener implements Listener {
             // The existing account must still exist, but no identity write is allowed before the
             // password; the session survives to the password login for the commit.
             if (!isRegistered.test(event.getName())) {
+                verifiedSessions.consume(event.getName(), event.getAddress());
                 event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
                     "Your account changed during login. Please reconnect.");
             }
@@ -214,6 +217,7 @@ public final class LoginListener implements Listener {
         }
         if (!session.autoLogin()) {
             // Fail closed: no other policy may be granted before a password is proven.
+            verifiedSessions.consume(event.getName(), event.getAddress());
             authState.logout(event.getUniqueId());
             return;
         }
@@ -221,6 +225,14 @@ public final class LoginListener implements Listener {
         verifiedSessions.consume(event.getName(), event.getAddress());
 
         try {
+            // Reject an already-registered name BEFORE committing identity, unless a premium
+            // rename migration applies (that path replaces the squatter's row instead).
+            if (session.shouldRegister() && isRegistered.test(event.getName()) && !migrationApplies(session)) {
+                authState.logout(event.getUniqueId());
+                event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
+                    "An account with this name already exists. Please reconnect or contact an administrator.");
+                return;
+            }
             // Single transactional commit, on the async pre-login thread: never on the main thread.
             CommitResult result = commitIdentity(session);
             if (result == CommitResult.CONFLICT) {
@@ -262,6 +274,22 @@ public final class LoginListener implements Listener {
             authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
                 "Authentication could not be completed. Please try again later.");
+        }
+    }
+
+    /** Mirrors commitIdentity's migration precondition, for the pre-commit registration guard. */
+    private boolean migrationApplies(VerifiedSession session) {
+        if (session.link().isPresent() || !migrationEnabled
+                || session.mojangSession().status() != MojangClient.SessionStatus.VERIFIED
+                || session.mojangSession().uuid() == null) {
+            return false;
+        }
+        try {
+            return storage.linkByUuid(session.mojangSession().uuid().toString()).join()
+                .map(byUuid -> !byUuid.name().equalsIgnoreCase(session.name()))
+                .orElse(false);
+        } catch (CompletionException | RejectedExecutionException ex) {
+            return false;
         }
     }
 

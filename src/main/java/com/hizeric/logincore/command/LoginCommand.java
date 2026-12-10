@@ -17,6 +17,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
@@ -43,6 +45,8 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
     private final Consumer<Runnable> onMain;
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
     private final ConcurrentMap<String, Failures> failures = new ConcurrentHashMap<>();
+    /** One password login per player at a time; cleared on main after the outcome is applied. */
+    private final Set<UUID> inFlight = ConcurrentHashMap.newKeySet();
 
     /** Test seam: runs main-thread callbacks inline; production wiring passes a scheduling seam. */
     public LoginCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
@@ -72,7 +76,12 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
             message(sender, "<green>You are already logged in.");
             return true;
         }
+        if (!inFlight.add(player.getUniqueId())) {
+            message(sender, "<yellow>Login already in progress.");
+            return true;
+        }
         if (args.length != 1) {
+            inFlight.remove(player.getUniqueId());
             message(sender, "<yellow>Usage: /login <password>");
             return true;
         }
@@ -82,12 +91,14 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
         }
         // Consume before scheduling work so a rotated username cannot bypass the IP budget.
         if (!rateBudget.tryConsumeGlobal() || !rateBudget.tryConsumeForIp(remoteIp(player))) {
+            inFlight.remove(player.getUniqueId());
             message(sender, THROTTLED);
             return true;
         }
         try {
             workers.execute(() -> login(sender, player, normalize(player.getName()), args[0]));
         } catch (RejectedExecutionException ex) {
+            inFlight.remove(player.getUniqueId());
             // Pool is shutting down: keep the failure user-facing instead of throwing on the command thread.
             message(sender, SERVER_BUSY);
         }
@@ -120,11 +131,14 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
                     onMain.accept(() -> message(sender, LOGIN_FAILED));
                     return;
                 }
-                if (!granted) {
+                if (!granted || !player.isOnline()) {
                     return;
                 }
                 storage.setLoggedIn(name).get();
                 onMain.accept(() -> {
+                    if (!player.isOnline()) {
+                        return;
+                    }
                     failures.remove(name);
                     authState.authenticate(player.getUniqueId());
                     message(sender, "<green>You are now logged in.");
@@ -149,6 +163,10 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
         } catch (Exception ex) {
             plugin.getLogger().log(Level.WARNING, "Login failed for " + name, ex);
             onMain.accept(() -> message(sender, LOGIN_FAILED));
+        } finally {
+            // Queued after any outcome callback above, so the guard lifts only once
+            // the main thread has applied (or dropped) that outcome.
+            onMain.accept(() -> inFlight.remove(player.getUniqueId()));
         }
     }
 

@@ -233,7 +233,7 @@ class RegisterCommandTest {
     }
 
     @Test
-    void lookupFailureTextIsMiniMessageEscaped() {
+    void lookupFailureUsesGenericPlayerMessage() {
         command = commandWithLookup((name, ip) -> {
             throw new IllegalStateException("<red>INJECTED</red>");
         });
@@ -242,7 +242,8 @@ class RegisterCommandTest {
         assertTrue(command.onCommand(player.player(), null, "register", new String[]{"secret12", "secret12"}));
 
         assertFalse(state.isAuthenticated(TestUuids.of("injectionguy")));
-        assertTrue(player.said("<red>INJECTED</red>"), player.transcript());
+        assertTrue(player.said("Registration failed. Please try again."), player.transcript());
+        assertFalse(player.said("INJECTED"), player.transcript());
     }
 
     @Test

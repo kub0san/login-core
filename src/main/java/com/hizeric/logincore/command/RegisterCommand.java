@@ -65,6 +65,10 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
             message(sender, "<red>Players only.");
             return true;
         }
+        if (authState.isAuthenticated(player.getUniqueId())) {
+            message(sender, "<green>You are already logged in.");
+            return true;
+        }
         if (args.length != 2) {
             message(sender, "<yellow>Usage: /register <password> <password>");
             return true;
@@ -130,13 +134,16 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
             storage.setLoggedIn(name).get();
             storeAccountCookie(player);
             onMain.accept(() -> {
+                if (!player.isOnline()) {
+                    return;
+                }
                 authState.authenticate(player.getUniqueId());
                 plugin.getServer().getPluginManager().callEvent(new RegisterEvent(player));
                 message(sender, "<green>Account registered. You are now logged in.");
             });
         } catch (Exception ex) {
-            onMain.accept(() -> message(sender, "<red>Registration failed: "
-                + InputSanitizer.escapeMiniMessage(ex.getMessage())));
+            plugin.getLogger().log(java.util.logging.Level.WARNING, "Registration failed for " + name, ex);
+            onMain.accept(() -> message(sender, "<red>Registration failed. Please try again."));
         }
     }
 
