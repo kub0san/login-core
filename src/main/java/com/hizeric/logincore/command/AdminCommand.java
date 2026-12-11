@@ -2,6 +2,7 @@ package com.hizeric.logincore.command;
 
 import com.hizeric.logincore.handshake.LoginMetrics;
 import com.hizeric.logincore.mojang.MojangClient;
+import com.hizeric.logincore.session.SessionStore;
 import com.hizeric.logincore.storage.Storage;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
@@ -25,7 +26,7 @@ import java.util.concurrent.RejectedExecutionException;
 
 public final class AdminCommand implements CommandExecutor, TabCompleter {
 
-    private static final List<String> ROOT_ARGUMENTS = List.of("status");
+    private static final List<String> ROOT_ARGUMENTS = List.of("status", "sessions");
     private static final String SERVER_BUSY = ChatColor.RED + "Server is busy. Please try again.";
 
     private final JavaPlugin plugin;
@@ -33,20 +34,45 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
     private final MojangClient mojang;
     private final ExecutorService workers;
     private final LoginMetrics loginMetrics;
+    private final SessionStore sessions;
 
     public AdminCommand(JavaPlugin plugin, Storage storage, MojangClient mojang,
                         ExecutorService workers, LoginMetrics loginMetrics) {
+        this(plugin, storage, mojang, workers, loginMetrics, null);
+    }
+
+    public AdminCommand(JavaPlugin plugin, Storage storage, MojangClient mojang,
+                        ExecutorService workers, LoginMetrics loginMetrics, SessionStore sessions) {
         this.plugin = plugin;
         this.storage = storage;
         this.mojang = mojang;
         this.workers = workers;
         this.loginMetrics = loginMetrics;
+        this.sessions = sessions;
     }
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (!sender.hasPermission("logincore.admin")) {
             sender.sendMessage(ChatColor.RED + "You do not have permission to use this command.");
+            return true;
+        }
+        if (args.length >= 1 && "sessions".equalsIgnoreCase(args[0])) {
+            if (args.length == 2) {
+                if (!InputSanitizer.validName(args[1])) {
+                    sender.sendMessage(ChatColor.RED + "Invalid player name.");
+                    return true;
+                }
+                listSessions(sender, args[1]);
+            } else if (args.length == 3 && "revoke".equalsIgnoreCase(args[1])) {
+                if (!InputSanitizer.validName(args[2])) {
+                    sender.sendMessage(ChatColor.RED + "Invalid player name.");
+                    return true;
+                }
+                revokeSessions(sender, args[2]);
+            } else {
+                usage(sender);
+            }
             return true;
         }
         if (args.length == 0 || "status".equalsIgnoreCase(args[0])) {
@@ -78,8 +104,17 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
         if (args.length == 2) {
             return switch (args[0].toLowerCase(Locale.ROOT)) {
                 case "status" -> matching(knownPlayerNames(), args[1]);
+                case "sessions" -> {
+                    List<String> candidates = new ArrayList<>(knownPlayerNames());
+                    candidates.add("revoke");
+                    yield matching(candidates, args[1]);
+                }
                 default -> List.of();
             };
+        }
+        if (args.length == 3 && "sessions".equalsIgnoreCase(args[0])
+                && "revoke".equalsIgnoreCase(args[1])) {
+            return matching(knownPlayerNames(), args[2]);
         }
         return List.of();
     }
@@ -166,6 +201,50 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
         }
     }
 
+    /** Lists live sessions (ids/IP keys/timestamps only — never tokens or hashes). */
+    private void listSessions(CommandSender sender, String name) {
+        if (sessions == null) {
+            sender.sendMessage(ChatColor.RED + "Sessions are unavailable.");
+            return;
+        }
+        String nameLower = name.toLowerCase(Locale.ROOT);
+        sessions.listLive(nameLower, System.currentTimeMillis())
+            .whenComplete((live, error) -> onMain(sender, () -> {
+                if (error != null) {
+                    reportError(sender, error);
+                    return;
+                }
+                if (live.isEmpty()) {
+                    sender.sendMessage(ChatColor.GRAY + "No live sessions for " + name + ".");
+                    return;
+                }
+                sender.sendMessage(ChatColor.GOLD + "Live sessions for " + name + ":");
+                for (SessionStore.LiveSession session : live) {
+                    sender.sendMessage(ChatColor.GRAY + " #" + session.id()
+                        + " ip_key=" + session.ipKey() + " ip_match=" + session.ipMatch()
+                        + " last_seen=" + java.time.Instant.ofEpochMilli(session.lastSeenAt())
+                        + " expires=" + java.time.Instant.ofEpochMilli(session.expiresAt()));
+                }
+            }));
+    }
+
+    private void revokeSessions(CommandSender sender, String name) {
+        if (sessions == null) {
+            sender.sendMessage(ChatColor.RED + "Sessions are unavailable.");
+            return;
+        }
+        String nameLower = name.toLowerCase(Locale.ROOT);
+        sessions.revokeAll(nameLower, "ADMIN_REVOKE", System.currentTimeMillis())
+            .whenComplete((revoked, error) -> onMain(sender, () -> {
+                if (error != null) {
+                    reportError(sender, error);
+                    return;
+                }
+                sender.sendMessage(ChatColor.GREEN + "Revoked " + revoked
+                    + " session(s) for " + name + ".");
+            }));
+    }
+
     /** Read-only status text; classification is reported, never written here. */
     static String statusLine(Storage.AccountState account, boolean registered, Optional<String> classification) {
         return statusLine(account, registered, classification, Optional.empty());
@@ -207,5 +286,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
 
     private void usage(CommandSender sender) {
         sender.sendMessage(ChatColor.YELLOW + "/logincore status [name]");
+        sender.sendMessage(ChatColor.YELLOW + "/logincore sessions <name>");
+        sender.sendMessage(ChatColor.YELLOW + "/logincore sessions revoke <name>");
     }
 }

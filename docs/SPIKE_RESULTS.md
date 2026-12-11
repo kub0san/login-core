@@ -81,9 +81,18 @@ Geyser/Floodgate lane exists); the evidence below is the basis for the fail-clos
   `asInput()` reads (labels are not visible entries). Cumulus inputs are plain text and cannot be
   masked. Form thread semantics remain runtime-unverified; submissions hop to the worker pool.
 - **V5 OPEN/UNVERIFIED** — jar inspection of the pinned 1.21.11 paper-api shows no `Player#showDialog` method (reflection retained in `AccountDialogs` per A10); live-server confirmation still pending.
-- **V6 OPEN/UNVERIFIED** — cookie availability (`retrieveCookie`/`storeCookie` vs pre-login event) not confirmed.
+- **V6 PARTIAL (Phase C, 2026-12-12)** — no pre-login cookie event is used: session cookies are read/written
+  post-join via `Player#retrieveCookie`/`storeCookie` (`session/AccountCookie.java:45,49-50` for the
+  `session` key; the older `acct` restore-token key at `:36,40`). The restore chain runs one tick after
+  `PlayerJoinEvent` (`session/PreAuthRestrictionListener.java:163` scheduling, session read at `:246`),
+  so cookie-mode restore is necessarily post-join while the player is restricted — exactly the guide C3
+  design. The same post-join cookie mechanism already carries the live-verified evicted-account restore
+  (see DEVIATIONS schema-v6 bullet); live timing of the new session-cookie read/rotate on a real
+  1.21.11 client remains UNVERIFIED (no local 1.21.11 server).
 - **V7 PARTIAL** — logger name for `issued server command:` lines unconfirmed on the 1.21.11 lane; the Phase A Log4j2 filter therefore attaches to the root logger config and matches on the formatted message, denying and re-logging masked (unit-tested masking; live-server verification pending).
-- **V8 OPEN/UNVERIFIED** — `Player#getAddress()` for Geyser/Floodgate sessions not tested live.
+- **V8 OPEN/UNVERIFIED** — `Player#getAddress()` for Geyser/Floodgate sessions not tested live. Phase C
+  therefore excludes Bedrock players from session issuance and restore entirely (V8 exclusion in
+  `SessionStore.eligibleForSession` callers) until a Geyser lane answers it.
 - **V9 SOURCE-REASONED, runtime UNVERIFIED** — same evidence as V2: registration happens at
   Floodgate's HANDSHAKE handling, before LOGIN_START; the remote address PacketEvents sees is the
   Geyser socket address (which is why the B3 bypass also requires `bedrock.trusted-addresses`).

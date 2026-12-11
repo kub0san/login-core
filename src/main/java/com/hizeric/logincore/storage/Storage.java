@@ -31,9 +31,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 
-public final class Storage implements AutoCloseable {
+public final class Storage implements AutoCloseable, Db {
 
-    private static final int CURRENT_SCHEMA_VERSION = 6;
+    private static final int CURRENT_SCHEMA_VERSION = 7;
     private static final Duration DEFAULT_RESTORE_TTL = Duration.ofDays(7);
     private static final Logger LOGGER = Logger.getLogger(Storage.class.getName());
 
@@ -296,10 +296,30 @@ public final class Storage implements AutoCloseable {
                             statement.executeUpdate(
                                 "ALTER TABLE accounts ADD COLUMN realname VARCHAR(255) NOT NULL DEFAULT 'Player'");
                         }
+                        // v7: persistent login sessions (hash-only tokens; see SessionStore).
+                        statement.executeUpdate("""
+                            CREATE TABLE IF NOT EXISTS login_sessions (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                token_hash TEXT NOT NULL UNIQUE,
+                                account_name_lower TEXT NOT NULL,
+                                ip_key TEXT,
+                                ip_match TEXT NOT NULL,
+                                created_at INTEGER NOT NULL,
+                                last_seen_at INTEGER NOT NULL,
+                                expires_at INTEGER NOT NULL,
+                                revoked_at INTEGER,
+                                revoke_reason TEXT
+                            )
+                            """);
+                        statement.executeUpdate("""
+                            CREATE INDEX IF NOT EXISTS idx_sessions_account
+                            ON login_sessions(account_name_lower)
+                            """);
                         int identitiesBackfilled = backfillOfflineIdentities();
                         LOGGER.info("login-core storage migration complete: "
                             + countRows("evicted_accounts") + " archived account(s), "
                             + countRows("restore_tokens") + " restore token(s), "
+                            + countRows("login_sessions") + " login session(s), "
                             + identitiesBackfilled + " offline identity(ies) backfilled");
                         // Stamped last, inside the same transaction, so a partial migration is never marked done.
                         statement.execute("PRAGMA user_version = " + CURRENT_SCHEMA_VERSION);
@@ -711,6 +731,7 @@ public final class Storage implements AutoCloseable {
                         statement.setString(2, classificationKey(name));
                         statement.executeUpdate();
                     }
+                    revokeLiveSessions(classificationKey(name), "PASSWORD_CHANGED", now);
                     connection.commit();
                     return true;
                 })));
@@ -957,6 +978,9 @@ public final class Storage implements AutoCloseable {
                 consume.setString(2, oldKey);
                 consume.executeUpdate();
             }
+            // Persistent sessions are bound to the old name; neither name may keep one (Phase C5 CLAIM).
+            revokeLiveSessions(oldKey, "CLAIM", now);
+            revokeLiveSessions(newKey, "CLAIM", now);
             connection.commit();
             return OfflineTransferResult.COMMITTED;
         }));
@@ -1022,6 +1046,19 @@ public final class Storage implements AutoCloseable {
                 String basis = realname != null && !realname.isBlank() ? realname : username;
                 return legacyStableUuid(result.getString("playerUUID"), basis);
             }
+        }
+    }
+
+    /** Revokes live {@code login_sessions} for a name inside the caller's transaction (Phase C5). */
+    private void revokeLiveSessions(String nameLower, String reason, long now) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+            UPDATE login_sessions SET revoked_at = ?, revoke_reason = ?
+            WHERE account_name_lower = ? AND revoked_at IS NULL
+            """)) {
+            statement.setLong(1, now);
+            statement.setString(2, reason);
+            statement.setString(3, nameLower);
+            statement.executeUpdate();
         }
     }
 
@@ -1288,6 +1325,9 @@ public final class Storage implements AutoCloseable {
                 statement.setString(2, newKey);
                 statement.executeUpdate();
             }
+            // Persistent sessions must not survive a premium rename on either name (Phase C5).
+            revokeLiveSessions(oldKey, "PREMIUM_RENAME", now);
+            revokeLiveSessions(newKey, "PREMIUM_RENAME", now);
             connection.commit();
             return RenameMigrationResult.COMMITTED;
         }));
@@ -1495,7 +1535,8 @@ public final class Storage implements AutoCloseable {
 
     private int countRows(String table) throws SQLException {
         if (!"links".equals(table) && !"account_classification".equals(table)
-            && !"evicted_accounts".equals(table) && !"restore_tokens".equals(table)) {
+            && !"evicted_accounts".equals(table) && !"restore_tokens".equals(table)
+            && !"login_sessions".equals(table)) {
             throw new IllegalArgumentException("Unsupported table name");
         }
         try (Statement statement = connection.createStatement();
@@ -1588,6 +1629,21 @@ public final class Storage implements AutoCloseable {
                 return Optional.of(new Link(result.getString(1), mojangUuid, result.getString(2), result.getString(3)));
             }
         }
+    }
+
+    /**
+     * {@link Db} seam on the single SQLite thread. Commit convention (see {@link Db}): the work
+     * itself calls {@code connection.commit()}/{@code rollback()}; {@link #inTransaction} rolls
+     * back on any throw and restores auto-commit, and never commits.
+     */
+    @Override
+    public <T> CompletableFuture<T> run(SqlWork<T> work) {
+        return submit(() -> work.run(connection));
+    }
+
+    @Override
+    public <T> CompletableFuture<T> runInTransaction(SqlWork<T> work) {
+        return submit(() -> inTransaction(() -> work.run(connection)));
     }
 
     /** Rolls back on any Throwable, then restores the prior auto-commit state. */

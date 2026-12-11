@@ -79,6 +79,20 @@ Bedrock support is **disabled by default** (`bedrock.enabled: false`) and stays 
 
 Bedrock accounts keep their Floodgate UUID/profile as the account key, classify as OFFLINE, and use the password flow. Registered players get a Cumulus login form, new players a register form (config `bedrock.forms`, default true; closing the form reshows it up to `bedrock.reshow-limit` times, then a text `/login`/`/register` prompt). **Cumulus password inputs are plain text and are not masked on Bedrock clients** — anyone looking at the screen can read the password while it is typed; set `forms: false` if that is unacceptable. `bedrock.auth-mode` defaults to `PASSWORD`. `TRUSTED` (Floodgate-linked players skip the password prompt) is honoured only with `bedrock.linked-only: true`, warns at startup whenever it is in effect, and is a deliberate security trade-off — read the warning before enabling it. Bedrock behaviour is not yet verified on a live Geyser lane (see `docs/SPIKE_RESULTS.md` V1–V4/V9 and the manual runbook there).
 
+### Persistent sessions ("stay logged in")
+
+Optional and **disabled by default** (`session.enabled: false`). When enabled, a successful password login (or registration) issues a session: a high-entropy client cookie (only its SHA-256 hash is stored, in the `login_sessions` table, schema v7) bound to the account name and an IP key. On reconnect the session can authenticate the player without the password prompt, subject to an idle timeout (`session.timeout`, default 10m, clamped to at least 30s) and an absolute lifetime (`session.max-lifetime`, default 7d).
+
+Modes (`session.mode`):
+
+- `IP_AND_COOKIE` (default): cookie presented after join **and** IP key must match. Cookie restore is atomic: the presented session is consumed and rotated in one transaction, so a replayed or raced cookie cannot restore twice.
+- `COOKIE_ONLY`: cookie only; the IP is not checked (roaming players).
+- `IP`: name + IP only, no cookie secret — the weak AuthMe-style mode. It requires `session.allow-ip-only: true`; without it startup warns and downgrades to `IP_AND_COOKIE`. IP matching is `EXACT` or `SUBNET` (`/24` IPv4, `/64` IPv6) via `session.ip-match`.
+
+Safety rules: PREMIUM-classified accounts and Bedrock players never get sessions issued or restored (premium identity is the Mojang handshake's job; Bedrock session IPs are unverified, see spike V8). Sessions are revoked on password change, `/claim` transfer, premium-rename migration, IP change (when `session.revoke-on-ip-change` is true, the default), and by an admin (`/logincore sessions revoke <name>`, permission `logincore.admin`); `/logincore sessions <name>` lists live sessions (ids, IP keys and timestamps — never tokens). At most `session.max-sessions-per-account` (default 3) live sessions are kept per account, evicting the least recent.
+
+**Proxy warning:** do not rely on IP-based sessions behind Velocity/Bungee or similar proxies. The IP key comes from the socket address the server sees today (inheriting the known K-1 defect), so behind a proxy every player may present the proxy's address. login-core is a direct-Paper plugin, not a proxy-network plugin — see `docs/DEVIATIONS.md`.
+
 ### Existing legacy accounts
 
 `existing-account-policy` controls a verified premium owner whose username already has an account row but no premium link:
@@ -95,12 +109,14 @@ Only `/logincore` is gated by `logincore.admin` (default: operators); `/login`, 
 | Command | Permission | Description |
 |---|---|---|
 | `/logincore status [name]` | `logincore.admin` (default: op) | login-core administration; show status, optionally for one player |
+| `/logincore sessions <name>` | `logincore.admin` (default: op) | List live persistent sessions for an account (no tokens) |
+| `/logincore sessions revoke <name>` | `logincore.admin` (default: op) | Revoke all persistent sessions for an account |
 | `/login <password>` | — | Log in to an offline account |
 | `/register <password> <password>` | — | Register an offline account |
 | `/changepassword <old> <new>` | — | Change your offline account password |
 | `/claim <old-username> <password>` | — | Move your offline account and data to your current (new) username |
 
-Tab completion for `/logincore` offers `status` as the first argument and, after it, online player names.
+Tab completion for `/logincore` offers `status` and `sessions` as the first argument and, after them, online player names.
 
 login-core stores links, classifications and account state in `plugins/LoginCore/logincore.db`. Exemptions and the grandfather bypass are gone: there is no exemption command, table, or report field.
 

@@ -6,6 +6,10 @@ import com.hizeric.logincore.events.RegisterEvent;
 import com.hizeric.logincore.mojang.MojangClient;
 import com.hizeric.logincore.session.AccountCookie;
 import com.hizeric.logincore.session.AuthState;
+import com.hizeric.logincore.session.IpNormalizer;
+import com.hizeric.logincore.session.SessionPolicy;
+import com.hizeric.logincore.session.SessionSettings;
+import com.hizeric.logincore.session.SessionStore;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.session.VerifiedSessions.VerifiedSession;
 import com.hizeric.logincore.storage.Storage;
@@ -74,6 +78,14 @@ public final class LoginListener implements Listener {
     private final String accountConflictMessage;
     private final BedrockSupport bedrock;
     private final boolean bedrockEnabled;
+    private SessionStore sessions;
+    private SessionSettings sessionSettings = SessionSettings.disabled();
+
+    /** Phase C: enables pre-login IP-only session restore (mode IP + allow-ip-only only). */
+    public void configureSessions(SessionStore sessions, SessionSettings sessionSettings) {
+        this.sessions = sessions;
+        this.sessionSettings = sessionSettings != null ? sessionSettings : SessionSettings.disabled();
+    }
 
     /** Production wiring: LoginCore supplies the effective (Q7-reconciled) config toggles. */
     public LoginListener(Plugin plugin, AuthState authState, Storage storage,
@@ -304,6 +316,11 @@ public final class LoginListener implements Listener {
     public void onAsyncPreLogin(AsyncPlayerPreLoginEvent event) {
         Optional<VerifiedSession> pending = verifiedSessions.find(event.getName(), event.getAddress());
         if (pending.isEmpty()) {
+            // Phase C IP-only mode: a live IP-bound session may authenticate this connection
+            // pre-login (no cookie exists in this mode). PREMIUM/Bedrock are refused inside.
+            if (tryIpSessionRestore(event)) {
+                return;
+            }
             // No proof for this connection: a grant left by an aborted verified join must not
             // survive into it (e.g. cracked reconnect under use-premium-uuid:false).
             authState.logout(event.getUniqueId());
@@ -401,6 +418,65 @@ public final class LoginListener implements Listener {
             authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
                 "Authentication could not be completed. Please try again later.");
+        }
+    }
+
+    /**
+     * IP-only persistent-session restore at pre-login (Phase C3b). Runs on the async pre-login
+     * thread like the surrounding handler (storage waits via {@code join()} are the existing
+     * pattern here). The IP key comes from {@code event.getAddress()} — the same source
+     * {@link VerifiedSessions} uses — inheriting defect K-1; do not rely on this behind a proxy
+     * (see DEVIATIONS). Fail closed on every doubt; no cookie is presented in this mode.
+     */
+    private boolean tryIpSessionRestore(AsyncPlayerPreLoginEvent event) {
+        if (sessions == null || !sessionSettings.enabled()
+                || sessionSettings.mode() != SessionSettings.Mode.IP || !sessionSettings.allowIpOnly()) {
+            return false;
+        }
+        if (event.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED
+                || isBanned.test(event.getName(), event.getAddress())
+                || isUuidBanned(event.getUniqueId())) {
+            return false;
+        }
+        try {
+            String nameLower = event.getName().toLowerCase(Locale.ROOT);
+            String classification = storage.classification(event.getName()).join().orElse(null);
+            boolean bedrockPlayer = bedrock.isBedrock(event.getUniqueId());
+            if (!SessionStore.eligibleForSession(classification, bedrockPlayer)
+                    || !isRegistered.test(event.getName())) {
+                return false;
+            }
+            String ipKey = IpNormalizer.key(event.getAddress(), sessionSettings.ipMatch());
+            if (ipKey == null) {
+                return false;
+            }
+            Optional<SessionStore.Stored> found =
+                sessions.findByNameAndIp(nameLower, ipKey, sessionSettings.ipMatch()).join();
+            if (found.isEmpty()) {
+                return false;
+            }
+            SessionStore.Stored stored = found.orElseThrow();
+            long now = System.currentTimeMillis();
+            SessionPolicy.Verdict verdict = SessionPolicy.decide(sessionSettings, stored.candidate(),
+                false, ipKey, now);
+            switch (verdict) {
+                case RESTORE -> {
+                    sessions.touch(stored.id(), now).join();
+                    authState.authenticate(event.getUniqueId());
+                    return true;
+                }
+                case IP_CHANGED -> sessions.revoke(stored.id(), "IP_CHANGED", now).join();
+                case EXPIRED -> sessions.revoke(stored.id(), "EXPIRED", now).join();
+                case NONE -> {
+                    // No grant; leave the row for the normal password flow.
+                }
+            }
+            return false;
+        } catch (RuntimeException ex) {
+            plugin.getLogger().warning("IP session restore failed for " + event.getName()
+                + "; refusing session grant: " + ex.getMessage());
+            authState.logout(event.getUniqueId());
+            return false;
         }
     }
 

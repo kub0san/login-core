@@ -33,6 +33,20 @@ bedrock:
   forms: true
   # How often a closed Bedrock auth form is reshown before falling back to the text prompt.
   reshow-limit: 5
+session:
+  # Persistent sessions ("stay logged in"). Disabled by default: a session cookie (hashed at
+  # rest) plus an IP check lets a player skip the password prompt for up to max-lifetime.
+  # PREMIUM-classified names and Bedrock players never get sessions. Do not use IP mode behind
+  # a proxy (the IP source is the socket address; see docs/DEVIATIONS.md).
+  enabled: false
+  mode: IP_AND_COOKIE
+  # Required for mode IP (name+IP only, no cookie secret). IP without this warns + downgrades.
+  allow-ip-only: false
+  ip-match: EXACT
+  timeout: 10m
+  max-lifetime: 7d
+  revoke-on-ip-change: true
+  max-sessions-per-account: 3
 security:
   # Restore-token (account cookie) lifetime, e.g. 7d, 168h, 30m. Server-side expiry in restore_tokens.
   cookie-ttl: 7d

@@ -98,6 +98,8 @@ public final class PreAuthRestrictionListener implements Listener {
     private final BedrockSupport bedrock;
     private final BedrockSettings bedrockSettings;
     private final AuthService authService;
+    private final SessionStore sessions;
+    private final SessionSettings sessionSettings;
     private volatile BukkitTask timeoutTask;
 
     /** Test seam: runs main-thread callbacks inline; production wiring passes a scheduling seam. */
@@ -114,6 +116,15 @@ public final class PreAuthRestrictionListener implements Listener {
     public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers,
                                       Consumer<Runnable> onMain, BedrockSupport bedrock,
                                       AuthService authService, BedrockSettings bedrockSettings) {
+        this(plugin, authState, storage, workers, onMain, bedrock, authService, bedrockSettings,
+            null, SessionSettings.disabled());
+    }
+
+    /** Production wiring with persistent-session cookie restore (Phase C); null sessions = disabled. */
+    public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers,
+                                      Consumer<Runnable> onMain, BedrockSupport bedrock,
+                                      AuthService authService, BedrockSettings bedrockSettings,
+                                      SessionStore sessions, SessionSettings sessionSettings) {
         this.plugin = plugin;
         this.authState = authState;
         this.storage = storage;
@@ -123,6 +134,8 @@ public final class PreAuthRestrictionListener implements Listener {
         this.bedrock = bedrock != null ? bedrock : BedrockSupport.DISABLED;
         this.authService = authService;
         this.bedrockSettings = bedrockSettings != null ? bedrockSettings : BedrockSettings.disabled();
+        this.sessions = sessions;
+        this.sessionSettings = sessionSettings != null ? sessionSettings : SessionSettings.disabled();
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
@@ -191,11 +204,8 @@ public final class PreAuthRestrictionListener implements Listener {
                     }
                     return storage.isRegistered(name);
                 }, workers)
-                .thenAcceptAsync(registered -> {
-                    if (restoreAllowed(player, name)) {
-                        showPrompt(player, name, Boolean.TRUE.equals(registered));
-                    }
-                }, workers)
+                .thenComposeAsync(registered -> restoreSessionThenPrompt(player, name,
+                    Boolean.TRUE.equals(registered)), workers)
                 .exceptionally(ex -> {
                     Throwable cause = ex instanceof CompletionException && ex.getCause() != null
                         ? ex.getCause() : ex;
@@ -204,6 +214,121 @@ public final class PreAuthRestrictionListener implements Listener {
                 });
         } catch (RuntimeException ex) {
             plugin.getLogger().warning("Could not read account cookie for " + name + ": " + ex.getMessage());
+        }
+    }
+
+    /**
+     * Persistent-session cookie restore (Phase C3), inserted after the evicted-account restore
+     * and before the password prompt. PREMIUM-classified and Bedrock players are refused before
+     * any session lookup ({@link SessionStore#eligibleForSession}). A RESTORE verdict grants only
+     * through the atomic consume+rotate (the race gate); IP_CHANGED/EXPIRED revoke the presented
+     * session and fall through to the normal prompt. All storage work runs async via the Db
+     * thread/workers; authentication and the new cookie happen on main.
+     */
+    private CompletableFuture<Void> restoreSessionThenPrompt(Player player, String name, boolean registered) {
+        boolean bedrockPlayer = bedrock.isBedrock(player.getUniqueId());
+        if (sessions == null || !sessionSettings.enabled() || !sessionSettings.requiresCookie()
+                || bedrockPlayer || !restoreAllowed(player, name)) {
+            if (restoreAllowed(player, name)) {
+                showPrompt(player, name, registered);
+            }
+            return CompletableFuture.completedFuture(null);
+        }
+        return storage.classification(name)
+            .thenComposeAsync(classification -> {
+                if (!restoreAllowed(player, name)) {
+                    return CompletableFuture.completedFuture(null);
+                }
+                if (!SessionStore.eligibleForSession(classification.orElse(null), bedrockPlayer)) {
+                    showPrompt(player, name, registered);
+                    return CompletableFuture.completedFuture(null);
+                }
+                return accountCookie.readSession(player)
+                    .thenComposeAsync(raw -> sessionByCookie(player, name, registered, raw), workers);
+            }, workers)
+            .exceptionally(ex -> {
+                Throwable cause = ex instanceof CompletionException && ex.getCause() != null
+                    ? ex.getCause() : ex;
+                plugin.getLogger().warning("Session restore failed for " + name + ": " + cause.getMessage());
+                if (restoreAllowed(player, name)) {
+                    showPrompt(player, name, registered);
+                }
+                return null;
+            });
+    }
+
+    private CompletableFuture<Void> sessionByCookie(Player player, String name, boolean registered, String raw) {
+        if (!restoreAllowed(player, name) || raw == null || raw.isBlank()) {
+            if (restoreAllowed(player, name)) {
+                showPrompt(player, name, registered);
+            }
+            return CompletableFuture.completedFuture(null);
+        }
+        long now = System.currentTimeMillis();
+        String ipKey = sessionSettings.checksIp()
+            ? IpNormalizer.key(player.getAddress(), sessionSettings.ipMatch()) : null;
+        return sessions.findByCookie(raw, name)
+            .thenComposeAsync(found -> {
+                if (!restoreAllowed(player, name) || found.isEmpty()) {
+                    if (restoreAllowed(player, name)) {
+                        showPrompt(player, name, registered);
+                    }
+                    return CompletableFuture.completedFuture(null);
+                }
+                SessionStore.Stored stored = found.orElseThrow();
+                SessionPolicy.Verdict verdict = SessionPolicy.decide(sessionSettings, stored.candidate(),
+                    true, ipKey, now);
+                return switch (verdict) {
+                    case RESTORE -> sessions.consumeAndRotate(raw, name, now,
+                            now + sessionSettings.maxLifetime().toMillis(),
+                            sessionSettings.maxSessionsPerAccount())
+                        .thenComposeAsync(rotated -> {
+                            if (!restoreAllowed(player, name) || rotated.isEmpty()) {
+                                if (restoreAllowed(player, name)) {
+                                    showPrompt(player, name, registered);
+                                }
+                                return CompletableFuture.completedFuture(null);
+                            }
+                            return storage.setLoggedIn(name).thenAccept(ignored -> onMain.accept(() -> {
+                                if (!restoreAllowed(player, name)) {
+                                    return;
+                                }
+                                authState.authenticate(player.getUniqueId());
+                                try {
+                                    accountCookie.storeSession(player, rotated.orElseThrow().rawToken());
+                                } catch (RuntimeException ex) {
+                                    plugin.getLogger().warning("Could not store rotated session cookie for "
+                                        + name + ": " + ex.getMessage());
+                                }
+                                plugin.getServer().getPluginManager().callEvent(new LoginEvent(player));
+                                plugin.getLogger().info("restored session for " + name);
+                            }));
+                        }, workers);
+                    case IP_CHANGED -> sessions.revoke(stored.id(), "IP_CHANGED", now)
+                        .thenRun(() -> {
+                            if (restoreAllowed(player, name)) {
+                                onMain.accept(() -> {
+                                    if (player.isOnline()) {
+                                        player.sendMessage(MINI_MESSAGE.deserialize(
+                                            "<yellow>Your session expired. Log in again."));
+                                    }
+                                });
+                                showPrompt(player, name, registered);
+                            }
+                        });
+                    case EXPIRED -> sessions.revoke(stored.id(), "EXPIRED", now)
+                        .thenRun(() -> promptIfAllowed(player, name, registered));
+                    case NONE -> {
+                        promptIfAllowed(player, name, registered);
+                        yield CompletableFuture.completedFuture(null);
+                    }
+                };
+            }, workers);
+    }
+
+    private void promptIfAllowed(Player player, String name, boolean registered) {
+        if (restoreAllowed(player, name)) {
+            showPrompt(player, name, registered);
         }
     }
 

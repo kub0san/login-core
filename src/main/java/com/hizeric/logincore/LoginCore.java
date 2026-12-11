@@ -25,6 +25,8 @@ import com.hizeric.logincore.mojang.MojangClient;
 import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.session.PreAuthRestrictionListener;
+import com.hizeric.logincore.session.SessionSettings;
+import com.hizeric.logincore.session.SessionStore;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.storage.Storage;
 import org.bukkit.Bukkit;
@@ -67,6 +69,8 @@ public final class LoginCore extends JavaPlugin {
     private boolean cookieEnabled = true;
     private BedrockSupport bedrock = BedrockSupport.DISABLED;
     private BedrockSettings bedrockSettings = BedrockSettings.disabled();
+    private SessionSettings sessionSettings = SessionSettings.disabled();
+    private SessionStore sessionStore;
 
     /** 1-based, monotonic worker names so dumps and stack traces distinguish pooled threads. */
     static ThreadFactory workerThreadFactory(Logger logger) {
@@ -204,6 +208,7 @@ public final class LoginCore extends JavaPlugin {
             bcryptWorkers = Storage.newBcryptExecutor(bcryptThreads);
             storage = new Storage(getDataFolder().toPath().resolve("logincore.db"),
                 parseCookieTtl(getConfig().getString("security.cookie-ttl", "7d")), bcryptWorkers);
+            sessionStore = new SessionStore(storage);
             workers = newWorkerPool(getLogger());
 
             AuthState authState = new AuthState();
@@ -234,10 +239,11 @@ public final class LoginCore extends JavaPlugin {
                 new LoginListener(this, authState, storage, verifiedSessions,
                     premiumSupport.release()::releaseAfterAuth, migrationEnabled, cookieEnabled,
                     bedrock, bedrockSettings.enabled());
+            authListener.configureSessions(sessionStore, sessionSettings);
             getServer().getPluginManager().registerEvents(authListener, this);
 
             AdminCommand adminCommand =
-                new AdminCommand(this, storage, mojang, workers, loginMetrics);
+                new AdminCommand(this, storage, mojang, workers, loginMetrics, sessionStore);
             getCommand("logincore").setExecutor(adminCommand);
             getCommand("logincore").setTabCompleter(adminCommand);
 
@@ -253,6 +259,13 @@ public final class LoginCore extends JavaPlugin {
                 authBudget.evictIdle();
                 verifiedSessions.evictExpired();
                 authListener.sweepStalePendingRegistrations();
+                if (sessionStore != null) {
+                    sessionStore.purge(System.currentTimeMillis()).whenComplete((purged, error) -> {
+                        if (error != null) {
+                            getLogger().warning("Session purge failed: " + error.getMessage());
+                        }
+                    });
+                }
             }, cleanupSeconds * 20L, cleanupSeconds * 20L);
             Consumer<Runnable> onMain = mainThread(this);
             // One per-name failure budget shared by the password commands.
@@ -260,7 +273,8 @@ public final class LoginCore extends JavaPlugin {
             AuthService authService = new AuthService(this, workers, storage, authState,
                 authListener::onPasswordLogin, authBudget, onMain, failureTracker,
                 getConfig().getString("mode", "ENFORCE"), (name, ip) -> mojang.lookupName(name, ip),
-                cookieEnabled, uuid -> bedrockSettings.enabled() && bedrock.isBedrock(uuid));
+                cookieEnabled, uuid -> bedrockSettings.enabled() && bedrock.isBedrock(uuid),
+                sessionStore, sessionSettings);
             LoginCommand loginCommand = new LoginCommand(this, authState, authService);
             RegisterCommand registerCommand = new RegisterCommand(this, authState, authService);
             ChangepasswordCommand changepasswordCommand =
@@ -276,7 +290,7 @@ public final class LoginCore extends JavaPlugin {
             getCommand("claim").setTabCompleter(claimCommand);
             getServer().getPluginManager().registerEvents(
                 new PreAuthRestrictionListener(this, authState, storage, workers, onMain,
-                    bedrock, authService, bedrockSettings), this);
+                    bedrock, authService, bedrockSettings, sessionStore, sessionSettings), this);
 
             pearlPersistence = new EnderPearlPersistence(this);
             String restoreTiming = getConfig().getString("persistence.ender-pearls.restore-timing", "ON_POST_AUTH");
@@ -487,6 +501,9 @@ public final class LoginCore extends JavaPlugin {
             getLogger().severe(ex.getMessage());
             return false;
         }
+        // Session settings use the draft's fallback+WARN parsing (single parser, like BedrockSettings
+        // is the single parser for its section); invalid values never fail startup.
+        sessionSettings = SessionSettings.from(getConfig().getConfigurationSection("session"), getLogger());
         if (getCommand("logincore") == null) {
             getLogger().severe("The /logincore command is missing from plugin.yml.");
             return false;

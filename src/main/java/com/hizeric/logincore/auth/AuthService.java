@@ -8,6 +8,9 @@ import com.hizeric.logincore.mojang.LookupResult;
 import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AccountCookie;
 import com.hizeric.logincore.session.AuthState;
+import com.hizeric.logincore.session.IpNormalizer;
+import com.hizeric.logincore.session.SessionSettings;
+import com.hizeric.logincore.session.SessionStore;
 import com.hizeric.logincore.storage.Storage;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Bukkit;
@@ -57,6 +60,8 @@ public final class AuthService {
     private final boolean cookieEnabled;
     private final AccountCookie accountCookie;
     private final Predicate<UUID> bedrockPlayer;
+    private final SessionStore sessions;
+    private final SessionSettings sessionSettings;
     /** One password login per player at a time; cleared on main after the outcome is applied. */
     private final Set<UUID> inFlight = ConcurrentHashMap.newKeySet();
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
@@ -74,6 +79,17 @@ public final class AuthService {
                        Consumer<Runnable> onMain, FailureTracker failures,
                        String mode, BiFunction<String, String, LookupResult> nameLookup,
                        boolean cookieEnabled, Predicate<UUID> bedrockPlayer) {
+        this(plugin, workers, storage, authState, onPasswordLogin, rateBudget, onMain, failures,
+            mode, nameLookup, cookieEnabled, bedrockPlayer, null, SessionSettings.disabled());
+    }
+
+    /** Production wiring with the persistent-session issuer (Phase C); null sessions = disabled. */
+    public AuthService(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
+                       Predicate<Player> onPasswordLogin, RateBudget rateBudget,
+                       Consumer<Runnable> onMain, FailureTracker failures,
+                       String mode, BiFunction<String, String, LookupResult> nameLookup,
+                       boolean cookieEnabled, Predicate<UUID> bedrockPlayer,
+                       SessionStore sessions, SessionSettings sessionSettings) {
         this.plugin = plugin;
         this.workers = workers;
         this.storage = storage;
@@ -87,6 +103,8 @@ public final class AuthService {
         this.cookieEnabled = cookieEnabled;
         this.accountCookie = new AccountCookie(plugin);
         this.bedrockPlayer = bedrockPlayer != null ? bedrockPlayer : uuid -> false;
+        this.sessions = sessions;
+        this.sessionSettings = sessionSettings != null ? sessionSettings : SessionSettings.disabled();
     }
 
     /** Login-only seam used by {@code LoginCommand} test constructors. */
@@ -177,7 +195,8 @@ public final class AuthService {
 
     private void login(Player player, UUID playerId, String name, String password) {
         try {
-            if ("PREMIUM".equalsIgnoreCase(storage.classification(name).get(5, TimeUnit.SECONDS).orElse(null))) {
+            String classification = storage.classification(name).get(5, TimeUnit.SECONDS).orElse(null);
+            if ("PREMIUM".equalsIgnoreCase(classification)) {
                 onMain.accept(() -> message(player, "<red>Premium accounts do not use passwords."));
                 return;
             }
@@ -200,6 +219,7 @@ public final class AuthService {
                     return;
                 }
                 storage.setLoggedIn(name).get(5, TimeUnit.SECONDS);
+                issueSession(player, name, classification, bedrockPlayer.test(player.getUniqueId()));
                 onMain.accept(() -> {
                     if (!player.isOnline()) {
                         return;
@@ -264,6 +284,9 @@ public final class AuthService {
                 return;
             }
             storage.setLoggedIn(name).get(5, TimeUnit.SECONDS);
+            // Register auto-auth (just-set password) goes through this same AuthService success
+            // seam, so it issues a session exactly like a password login; Bedrock is excluded.
+            issueSession(player, normalize(name), classification, bedrock);
             storeAccountCookie(player);
             onMain.accept(() -> {
                 if (!player.isOnline()) {
@@ -279,6 +302,46 @@ public final class AuthService {
         } catch (Exception ex) {
             plugin.getLogger().log(Level.WARNING, "Registration failed for " + name, ex);
             onMain.accept(() -> message(player, "<red>Registration failed. Please try again."));
+        }
+    }
+
+    /**
+     * Issues a persistent session after a successful password login / register auto-auth
+     * (Phase C4). Runs on a worker; the row write itself runs on the Db thread. Fail closed on
+     * PREMIUM/Bedrock (see {@link SessionStore#eligibleForSession}) and on a null IP key when
+     * the mode checks IP. In IP mode the row is created but no cookie is stored. Best-effort:
+     * a failure never fails the login, and raw tokens are never logged.
+     */
+    private void issueSession(Player player, String nameLower, String classification, boolean bedrock) {
+        if (sessions == null || !sessionSettings.enabled()
+                || !SessionStore.eligibleForSession(classification, bedrock)) {
+            return;
+        }
+        try {
+            String ipKey = IpNormalizer.key(player.getAddress(), sessionSettings.ipMatch());
+            if (sessionSettings.checksIp() && ipKey == null) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            String raw = sessions.create(nameLower, ipKey, sessionSettings.ipMatch(), now,
+                now + sessionSettings.maxLifetime().toMillis(),
+                sessionSettings.maxSessionsPerAccount()).get(5, TimeUnit.SECONDS);
+            if (!sessionSettings.requiresCookie() || raw == null || raw.isBlank()) {
+                return;
+            }
+            onMain.accept(() -> {
+                if (!player.isOnline()) {
+                    return;
+                }
+                try {
+                    accountCookie.storeSession(player, raw);
+                } catch (RuntimeException ex) {
+                    plugin.getLogger().warning("Could not store session cookie for " + nameLower
+                        + ": " + ex.getMessage());
+                }
+            });
+        } catch (Exception ex) {
+            plugin.getLogger().warning("Could not issue session for " + nameLower + ": " + ex.getMessage());
         }
     }
 

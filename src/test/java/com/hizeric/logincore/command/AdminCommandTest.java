@@ -46,7 +46,7 @@ class AdminCommandTest {
             (proxy, method, args) -> "hasPermission".equals(method.getName()) ? Boolean.TRUE : null);
 
         // The command's own root arg list, as exposed by tab completion, is the registered subcommand set.
-        assertEquals(List.of("status"),
+        assertEquals(List.of("status", "sessions"),
             command.onTabComplete(sender, null, "logincore", new String[]{""}));
     }
 

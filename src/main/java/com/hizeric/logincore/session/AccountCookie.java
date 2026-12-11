@@ -27,12 +27,27 @@ public final class AccountCookie {
         return new NamespacedKey(plugin, "acct");
     }
 
+    /** Persistent-session cookie key; distinct from the restore-token {@code acct} key. */
+    public static NamespacedKey sessionKey(Plugin plugin) {
+        return new NamespacedKey(plugin, "session");
+    }
+
     public void store(Player player, String token) {
         player.storeCookie(key(plugin), encode(token));
     }
 
     public CompletableFuture<String> read(Player player) {
         return player.retrieveCookie(key(plugin)).thenApply(AccountCookie::decode);
+    }
+
+    /** Stores a persistent-session token under the {@code session} key (post-join, main thread). */
+    public void storeSession(Player player, String token) {
+        player.storeCookie(sessionKey(plugin), encode(token));
+    }
+
+    /** Reads the persistent-session cookie presented after join. */
+    public CompletableFuture<String> readSession(Player player) {
+        return player.retrieveCookie(sessionKey(plugin)).thenApply(AccountCookie::decode);
     }
 
     /** Fresh high-entropy token (32 random bytes, base64url); only its hash is stored server-side. */
