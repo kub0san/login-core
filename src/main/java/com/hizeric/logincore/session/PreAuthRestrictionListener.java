@@ -305,7 +305,7 @@ public final class PreAuthRestrictionListener implements Listener {
                     true, ipKey, now);
                 return switch (verdict) {
                     case RESTORE -> sessions.consumeAndRotate(raw, name, now,
-                            now + sessionSettings.maxLifetime().toMillis(),
+                            stored.candidate().expiresAt(),
                             sessionSettings.maxSessionsPerAccount())
                         .thenComposeAsync(rotated -> {
                             if (!restoreAllowed(player, name) || rotated.isEmpty()) {
@@ -424,16 +424,33 @@ public final class PreAuthRestrictionListener implements Listener {
 
     private void showBedrockPrompt(Player player, String name, boolean registered) {
         UUID playerId = player.getUniqueId();
-        // TRUSTED mode: a Floodgate-linked account (linked-only was validated at startup) needs no
-        // password. Runtime semantics of Floodgate linking are UNVERIFIED without a Geyser lane.
-        if (bedrockSettings.trustedMode() && bedrock.isLinked(playerId)) {
-            onMain.accept(() -> {
-                if (player.isOnline() && joinedAt.containsKey(name) && isRestricted(player)) {
-                    formReshows.remove(playerId);
-                    authState.authenticate(playerId);
-                    plugin.getServer().getPluginManager().callEvent(new LoginEvent(player));
-                }
-            });
+        // TRUSTED mode: a Floodgate-linked, already-registered account (linked-only was
+        // validated at startup) needs no password. An unregistered name falls through to the
+        // form/text prompts below: a linked Bedrock identity must never become an account (or
+        // an authenticated session) without registering one. Runtime semantics of Floodgate
+        // linking are UNVERIFIED without a Geyser lane. No stored Floodgate UUID is bound to
+        // Bedrock accounts (registration stores a name-derived UUID and Bedrock pre-login
+        // creates no stable identity), so there is no stored UUID to compare here.
+        if (bedrockSettings.trustedMode() && bedrock.isLinked(playerId) && registered) {
+            try {
+                storage.setLoggedIn(name).whenComplete((ignored, error) -> {
+                    if (error != null) {
+                        plugin.getLogger().warning("Could not mark trusted Bedrock login for "
+                            + name + ": " + error.getMessage());
+                        return;
+                    }
+                    onMain.accept(() -> {
+                        if (player.isOnline() && joinedAt.containsKey(name) && isRestricted(player)) {
+                            formReshows.remove(playerId);
+                            authState.authenticate(playerId);
+                            plugin.getServer().getPluginManager().callEvent(new LoginEvent(player));
+                        }
+                    });
+                });
+            } catch (RuntimeException ex) {
+                plugin.getLogger().warning("Could not mark trusted Bedrock login for " + name
+                    + ": " + ex.getMessage());
+            }
             return;
         }
         if (!bedrockSettings.forms() || authService == null) {
@@ -523,6 +540,13 @@ public final class PreAuthRestrictionListener implements Listener {
     }
 
     void onQuit(Player player) {
+        if (player != null) {
+            cleanup(normalize(player.getName()), player.getUniqueId());
+        }
+    }
+
+    /** {@code /logout} seam: the same cleanup quit/kick use (untrack + de-authenticate). Main thread only. */
+    public void deauthenticate(Player player) {
         if (player != null) {
             cleanup(normalize(player.getName()), player.getUniqueId());
         }

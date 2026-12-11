@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Bedrock prompt branching: form first, reshow on close up to the limit, then the text prompt. */
@@ -124,6 +125,98 @@ class PreAuthBedrockPromptTest {
         showPrompt.setAccessible(true);
         showPrompt.invoke(listener, fakePlayerWith(UUID.randomUUID()), "steve", true);
         assertEquals(1, formsSent.get(), "no extra form for a Java player");
+    }
+
+    @Test
+    void trustedLinkedUnregisteredIsNotAuthenticated() throws Exception {
+        AuthState state = new AuthState();
+        AtomicInteger forms = new AtomicInteger();
+        PreAuthRestrictionListener trusted = trustedListener(state, linkedBedrock(forms));
+        invokeShowPrompt(trusted, fakePlayer(), "steve", false);
+        assertFalse(state.isAuthenticated(PLAYER_UUID),
+            "TRUSTED must not authenticate an unregistered name");
+        assertEquals(1, forms.get(), "unregistered trusted login falls through to the form prompt");
+    }
+
+    @Test
+    void trustedLinkedRegisteredAuthenticatesAndSetsLoggedIn() throws Exception {
+        assertTrue(storage.registerPlayer("Steve", "secret12").get());
+        AuthState state = new AuthState();
+        AtomicInteger forms = new AtomicInteger();
+        PreAuthRestrictionListener trusted = trustedListener(state, linkedBedrock(forms));
+        invokeShowPrompt(trusted, fakePlayer(), "steve", true);
+        for (int attempt = 0; attempt < 100 && !state.isAuthenticated(PLAYER_UUID); attempt++) {
+            Thread.sleep(20);
+        }
+        assertTrue(state.isAuthenticated(PLAYER_UUID),
+            "TRUSTED authenticates a linked, registered account");
+        assertEquals(0, forms.get(), "no password form for a trusted grant");
+        try (var connection = java.sql.DriverManager.getConnection(
+                "jdbc:sqlite:" + temporaryDirectory.resolve("bedrock-prompt.db"));
+             var statement = connection.createStatement();
+             var result = statement.executeQuery(
+                 "SELECT isLogged FROM accounts WHERE username = 'steve'")) {
+            assertTrue(result.next());
+            assertEquals(1, result.getInt(1), "setLoggedIn must be persisted before the grant");
+        }
+    }
+
+    private BedrockSupport linkedBedrock(AtomicInteger forms) {
+        return new BedrockSupport() {
+            @Override
+            public boolean isBedrock(UUID uuid) {
+                return PLAYER_UUID.equals(uuid);
+            }
+
+            @Override
+            public boolean isLinked(UUID uuid) {
+                return PLAYER_UUID.equals(uuid);
+            }
+
+            @Override
+            public boolean matchesLogin(UUID uuid, String loginName) {
+                return false;
+            }
+
+            @Override
+            public boolean sendAuthForm(Player p, boolean registered,
+                                        Consumer<Submission> onSubmit, Runnable onClosed) {
+                forms.incrementAndGet();
+                return true;
+            }
+
+            @Override
+            public boolean available() {
+                return true;
+            }
+        };
+    }
+
+    private PreAuthRestrictionListener trustedListener(AuthState state, BedrockSupport bedrock)
+            throws Exception {
+        var plugin = TestPlugin.create();
+        AuthService authService = new AuthService(plugin, Runnable::run, storage, state,
+            candidate -> true, permissiveBudget(), Runnable::run, new FailureTracker(),
+            "ENFORCE", (name, ip) -> null, true, uuid -> true);
+        BedrockSettings settings = BedrockSettings.from(true, "TRUSTED", true,
+            List.of("127.0.0.1"), true, 2, null);
+        PreAuthRestrictionListener trusted = new PreAuthRestrictionListener(plugin, state, storage,
+            Runnable::run, Runnable::run, bedrock, authService, settings);
+        Field joinedAt = PreAuthRestrictionListener.class.getDeclaredField("joinedAt");
+        joinedAt.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        java.util.concurrent.ConcurrentMap<String, Long> map =
+            (java.util.concurrent.ConcurrentMap<String, Long>) joinedAt.get(trusted);
+        map.put("steve", System.currentTimeMillis());
+        return trusted;
+    }
+
+    private static void invokeShowPrompt(PreAuthRestrictionListener listener, Player player,
+                                         String name, boolean registered) throws Exception {
+        Method showPrompt = PreAuthRestrictionListener.class.getDeclaredMethod(
+            "showPrompt", Player.class, String.class, boolean.class);
+        showPrompt.setAccessible(true);
+        showPrompt.invoke(listener, player, name, registered);
     }
 
     private Player fakePlayer() {

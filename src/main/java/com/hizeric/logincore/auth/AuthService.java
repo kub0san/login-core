@@ -325,7 +325,12 @@ public final class AuthService {
             storage.setLoggedIn(name).get(5, TimeUnit.SECONDS);
             // Register auto-auth (just-set password) goes through this same AuthService success
             // seam, so it issues a session exactly like a password login; Bedrock is excluded.
-            issueSession(player, normalize(name), classification, bedrock);
+            // Session eligibility now fails closed on unknown classification, so re-fetch the
+            // classification committed by the registration itself (the pre-registration value
+            // above may legitimately be null) and issue only if it is OFFLINE.
+            String committedClassification = storage.classification(name)
+                .get(5, TimeUnit.SECONDS).orElse(null);
+            issueSession(player, normalize(name), committedClassification, bedrock);
             storeAccountCookie(player);
             onMain.accept(() -> {
                 if (!player.isOnline()) {

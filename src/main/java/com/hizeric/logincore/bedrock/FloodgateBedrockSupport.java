@@ -81,7 +81,7 @@ public final class FloodgateBedrockSupport implements BedrockSupport {
         }
         try {
             return Boolean.TRUE.equals(isFloodgatePlayer.invoke(api, uuid));
-        } catch (ReflectiveOperationException | RuntimeException ex) {
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
             // Fail closed: an API failure must never make a player Bedrock or grant a bypass.
             return false;
         }
@@ -95,7 +95,7 @@ public final class FloodgateBedrockSupport implements BedrockSupport {
         }
         try {
             return Boolean.TRUE.equals(isLinked.invoke(player));
-        } catch (ReflectiveOperationException | RuntimeException ex) {
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
             return false;
         }
     }
@@ -109,7 +109,7 @@ public final class FloodgateBedrockSupport implements BedrockSupport {
         try {
             Object correctUsername = getCorrectUsername.invoke(player);
             return loginName.equals(correctUsername);
-        } catch (ReflectiveOperationException | RuntimeException ex) {
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
             return false;
         }
     }
@@ -120,7 +120,7 @@ public final class FloodgateBedrockSupport implements BedrockSupport {
         }
         try {
             return getPlayer.invoke(api, uuid);
-        } catch (ReflectiveOperationException | RuntimeException ex) {
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
             return null;
         }
     }
@@ -152,13 +152,13 @@ public final class FloodgateBedrockSupport implements BedrockSupport {
                         String password = (String) asInput.invoke(response);
                         String confirm = registered ? null : (String) asInput.invoke(response);
                         onSubmit.accept(new Submission(password == null ? "" : password, confirm));
-                    } catch (ReflectiveOperationException | RuntimeException ex) {
+                    } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
                         onClosed.run();
                     }
                 });
             Object sent = sendForm.invoke(api, player.getUniqueId(), builder);
             return Boolean.TRUE.equals(sent);
-        } catch (ReflectiveOperationException | RuntimeException ex) {
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
             plugin.getLogger().warning("Could not send Bedrock auth form to " + player.getName() + ": " + ex);
             return false;
         }

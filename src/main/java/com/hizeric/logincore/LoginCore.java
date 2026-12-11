@@ -9,6 +9,7 @@ import com.hizeric.logincore.command.ChangepasswordCommand;
 import com.hizeric.logincore.command.ClaimCommand;
 import com.hizeric.logincore.command.FailureTracker;
 import com.hizeric.logincore.command.LoginCommand;
+import com.hizeric.logincore.command.LogoutCommand;
 import com.hizeric.logincore.command.RegisterCommand;
 import com.hizeric.logincore.logging.PasswordCommandLogFilter;
 import com.hizeric.logincore.config.ConfigUpdater;
@@ -369,6 +370,10 @@ public final class LoginCore extends JavaPlugin {
                     bedrock, authService, bedrockSettings, sessionStore, sessionSettings);
             preAuth.setSettingsSupplier(this::getSettings);
             getServer().getPluginManager().registerEvents(preAuth, this);
+            LogoutCommand logoutCommand = new LogoutCommand(authState, storage, sessionStore, onMain,
+                preAuth::deauthenticate);
+            getCommand("logout").setExecutor(logoutCommand);
+            getCommand("logout").setTabCompleter(logoutCommand);
 
             pearlPersistence = new EnderPearlPersistence(this);
             String restoreTiming = getConfig().getString("persistence.ender-pearls.restore-timing", "ON_POST_AUTH");

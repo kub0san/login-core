@@ -61,7 +61,7 @@ The generated `plugins/LoginCore/config.yml` controls Mojang lookup endpoints, e
 
 The shipped `config.yml` sets `mode: ENFORCE` — that is the first-run default on a fresh install, so enforcement starts as soon as the plugin first enables. `SHADOW` is an opt-in config value: it performs name lookups and logs decisions but does not start the premium handshake or block the login, so an operator can set `mode: SHADOW` to observe decisions before switching back to `ENFORCE`.
 
-Notable shipped defaults include `existing-account-policy: REQUIRE_PASSWORD_ONCE`, `use-premium-uuid: true`, `stable-offline-uuid: true`, `migration-enabled: true`, and `cookie-enabled: true`; see `src/main/resources/config.yml` for the full set, including the `rate-limit:`, `throttle:`, `security:` and `persistence.ender-pearls:` sections. Lookup failures (`UNKNOWN` with no stored link) are always denied — there is no allow option; a legacy `on-lookup-failure: ALLOW` key in an old config is ignored and logged as deprecated for one release.
+Notable shipped defaults include `existing-account-policy: REQUIRE_PASSWORD_ONCE`, `use-premium-uuid: true`, `stable-offline-uuid: true`, `migration-enabled: true`, and `cookie-enabled: true`; see `src/main/resources/config.yml` for the full set, including the `rate-limit:`, `throttle:`, `security:` and `persistence.ender-pearls:` sections. Lookup failures (`UNKNOWN` with no stored link) are always denied — there is no allow option; a legacy `on-lookup-failure: ALLOW` key in an old config is ignored and logged as deprecated for one release. A login whose name is already held by an online player is refused at pre-login (always on; the premium-rename migration still evicts its squatter first).
 
 ### AuthMe-style settings, reload, and messages (`registration:`, `passwords:`, `login:`, `restrictions:`)
 
@@ -97,11 +97,11 @@ With [Geyser](https://geysermc.org/) and [Floodgate](https://github.com/GeyserMC
 
 Bedrock support is **disabled by default** (`bedrock.enabled: false`) and stays off until you opt in: the LOGIN_START bypass trusts Floodgate's word about a connection, so it must be deliberately enabled. When enabled, a Bedrock login is let past the Java name/premium checks only when **all three** hold: Floodgate confirms the exact UUID + prefixed-name pair (`matchesLogin`), the connection's remote address is in `bedrock.trusted-addresses`, and `bedrock.enabled` is true. Anything else takes the normal path — a forged Bedrock UUID paired with a premium name, or a dotted name from a Java client, gets no bypass. Keep `trusted-addresses` tight: loopback only (`127.0.0.1`, `::1`) is the default for a same-host Geyser; for a standalone Geyser list exactly its host address. Never expose the bypass to untrusted hosts.
 
-Bedrock accounts keep their Floodgate UUID/profile as the account key, classify as OFFLINE, and use the password flow. Registered players get a Cumulus login form, new players a register form (config `bedrock.forms`, default true; closing the form reshows it up to `bedrock.reshow-limit` times, then a text `/login`/`/register` prompt). **Cumulus password inputs are plain text and are not masked on Bedrock clients** — anyone looking at the screen can read the password while it is typed; set `forms: false` if that is unacceptable. `bedrock.auth-mode` defaults to `PASSWORD`. `TRUSTED` (Floodgate-linked players skip the password prompt) is honoured only with `bedrock.linked-only: true`, warns at startup whenever it is in effect, and is a deliberate security trade-off — read the warning before enabling it. Bedrock behaviour is not yet verified on a live Geyser lane (see `docs/SPIKE_RESULTS.md` V1–V4/V9 and the manual runbook there).
+Bedrock accounts keep their Floodgate UUID/profile as the account key, classify as OFFLINE, and use the password flow. Registered players get a Cumulus login form, new players a register form (config `bedrock.forms`, default true; closing the form reshows it up to `bedrock.reshow-limit` times, then a text `/login`/`/register` prompt). **Cumulus password inputs are plain text and are not masked on Bedrock clients** — anyone looking at the screen can read the password while it is typed; set `forms: false` if that is unacceptable. `bedrock.auth-mode` defaults to `PASSWORD`. `TRUSTED` (Floodgate-linked players skip the password prompt) is honoured only with `bedrock.linked-only: true`, warns at startup whenever it is in effect, and is a deliberate security trade-off — read the warning before enabling it. TRUSTED still requires an existing registered account for that name (an unregistered linked name gets the register prompt, never an auto-grant). Bedrock behaviour is not yet verified on a live Geyser lane (see `docs/SPIKE_RESULTS.md` V1–V4/V9 and the manual runbook there).
 
 ### Persistent sessions ("stay logged in")
 
-Optional and **disabled by default** (`session.enabled: false`). When enabled, a successful password login (or registration) issues a session: a high-entropy client cookie (only its SHA-256 hash is stored, in the `login_sessions` table, schema v7) bound to the account name and an IP key. On reconnect the session can authenticate the player without the password prompt, subject to an idle timeout (`session.timeout`, default 10m, clamped to at least 30s) and an absolute lifetime (`session.max-lifetime`, default 7d).
+Optional and **disabled by default** (`session.enabled: false`). When enabled, a successful password login (or registration) issues a session: a high-entropy client cookie (only its SHA-256 hash is stored, in the `login_sessions` table, schema v7) bound to the account name and an IP key. On reconnect the session can authenticate the player without the password prompt, subject to an idle timeout (`session.timeout`, default 10m, clamped to at least 30s) and an absolute lifetime (`session.max-lifetime`, default 7d) that is fixed at issuance — cookie rotation on restore never extends that cap.
 
 Modes (`session.mode`):
 
@@ -124,7 +124,7 @@ Newly encountered premium identities are registered locally in `plugins/LoginCor
 
 ## Commands & Permissions
 
-Only `/logincore` is gated by `logincore.admin` (default: operators); `/login`, `/register`, `/changepassword` and `/claim` have no permission gate in `plugin.yml`.
+Only `/logincore` is gated by `logincore.admin` (default: operators); `/login`, `/register`, `/logout`, `/changepassword` and `/claim` have no permission gate in `plugin.yml`.
 
 | Command | Permission | Description |
 |---|---|---|
@@ -137,6 +137,7 @@ Only `/logincore` is gated by `logincore.admin` (default: operators); `/login`, 
 | `/register <password> <password>` | — | Register an offline account |
 | `/changepassword <old> <new>` | — | Change your offline account password |
 | `/claim <old-username> <password>` | — | Move your offline account and data to your current (new) username |
+| `/logout` | — | Log out; revokes your persistent sessions |
 
 Tab completion for `/logincore` offers `status`, `sessions` and `reload` as the first argument and, after them, online player names (`status` also offers `json`). Admin actions (session revoke, reload success/refusals) are appended to `plugins/LoginCore/admin-audit.log` (actor, action, target name, outcome, timestamp — no IPs or tokens); the file is unbounded and is the operator's to rotate. Audit failures only log a warning and never break the command.
 

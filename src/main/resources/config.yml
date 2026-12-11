@@ -64,6 +64,8 @@ bedrock:
 session:
   # Persistent sessions ("stay logged in"). Disabled by default: a session cookie (hashed at
   # rest) plus an IP check lets a player skip the password prompt for up to max-lifetime.
+  # That lifetime is an absolute cap from issuance: cookie rotation does not extend it
+  # (only the idle timeout slides via last-seen).
   # PREMIUM-classified names and Bedrock players never get sessions. Do not use IP mode behind
   # a proxy (the IP source is the socket address; see docs/DEVIATIONS.md).
   enabled: false

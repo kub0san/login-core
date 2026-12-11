@@ -25,6 +25,9 @@ commands:
   claim:
     description: Move your offline account and data to your current (new) username
     usage: /claim <old-username> <password>
+  logout:
+    description: Log out and revoke your persistent sessions
+    usage: /logout
 permissions:
   logincore.admin:
     description: Allows administration of login-core

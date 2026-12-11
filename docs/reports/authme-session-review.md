@@ -100,15 +100,19 @@ from the victim's exact IP inside the window is auto-logged-in with no password 
 mitigation**. Generic per-IP join/login caps exist but default to 0/unlimited and are not session-specific
 (`RestrictionSettings.java:158-164`). This is the central AuthMe weakness the draft's cookie fixes.
 
-**B8. `ForceSingleSession` interaction?** [code] `ForceSingleSession` (default true,
-`RestrictionSettings.java:46-51`; startup warning if disabled, `SettingsWarner.java:36-39`) does exactly one
-thing in the files read: it cancels the vanilla "You logged in from another location" kick
-(`PlayerListener.java:293-301`). It does **not** gate or inform the session check. Attack sequence per code:
-attacker joins as the online victim from a different IP → victim is not kicked (kick cancelled), attacker
-reaches `canResumeSession`, which **consumes/revokes the victim's session before checking** and then fails on
-IP mismatch (`SessionService.java:46-56`) → attacker gets limbo + `SESSION_EXPIRED`, victim keeps playing but
-has lost their resumable session (DoS, not takeover). Takeover still requires IP equality (B7). With
-`ForceSingleSession` off, the victim is kicked instead; the attacker's session outcome is unchanged.
+**B8. `ForceSingleSession` interaction?** [code] **Correction (validation pass, 2026-12-12): this section
+previously described only the kick-cancel half. `ForceSingleSession` (default true,
+`RestrictionSettings.java:50-51`; startup warning if disabled) does two things:** (1) pre-emptive duplicate
+refusal — `OnJoinVerifier.checkSingleSession(name)` (`OnJoinVerifier.java:231-232`) is called from both the
+Paper login/configuration-phase listener and `LegacyPlayerLoginListener.java:32`, and refuses a newcomer
+whose name is already online before any session check; and (2) kick-cancel — when the setting is on, the
+vanilla "You logged in from another location" kick is cancelled (`PlayerListener.java:297-300`). So with the
+default on, the B7/B8 attack sequence below never reaches `canResumeSession`: the duplicate attacker is
+refused at login. The consume-then-fail DoS (attacker joins as the online victim from a different IP →
+`canResumeSession` consumes/revokes the victim's session before checking, then fails on IP mismatch →
+victim keeps playing but loses the resumable session) mainly applies with the setting **off** — and then
+the victim is kicked by vanilla instead, while the attacker's session outcome is unchanged. Takeover still
+requires IP equality (B7).
 
 **B9. Invalidation on password change / unregister / admin / failed-login kick?** [code, mixed]
 - Password change (self or admin): **no revocation**. `AsyncChangePassword` only calls `updatePassword`
@@ -147,7 +151,7 @@ code read (no masking seen in these files; cf. guide A5).
 | Token rotation on restore | N/A (no token); flag is consumed at attempt then re-granted on login (`SessionService.java:47-48`; `AsynchronousLogin.java:354`) — effectively one-shot per join | Guide C3 mandates rotate-on-restore: create new + revoke old (guide C3). Draft primitives `create`/`revoke` exist, but `touch()` (`session/SessionStore.java:117-127`) permits a non-rotating sliding restore | One-shot-consumption *idea* is worth adapting atomically (audit #2/#8); draft must not ship a touch-only restore. |
 | Max sessions per account | Exactly 1 (single flag on the account row) (`AbstractSqlDataSource.java:138-145`) | Configurable, default 3, LRU eviction in one transaction (`session/SessionSettings.java:57-59`; `session/SessionStore.java:52-55`) | AuthMe simplicity vs draft multi-device. Configurable cap is fine; consider default 1 documented. |
 | Premium names excluded | Premium bypass takes precedence and skips session entirely **when premium verification succeeds** (`AsynchronousJoin.java:202-213`); if premium is disabled/unverified the session check still runs (`AsynchronousJoin.java:237,432-435`) | No premium concept in `SessionPolicy.decide` (`session/SessionPolicy.java:30-31`); guide C4 mandates caller refusal for PREMIUM names (guide C4) | Both depend on caller/precedence; draft guide intent (categorical refusal) is stronger than AuthMe, but unenforced in draft code (audit #5). |
-| Single-session protection | `ForceSingleSession` default true, cancels duplicate-location kick (`RestrictionSettings.java:50-51`; `PlayerListener.java:297-300`) | Nothing in the session drafts; guide relies on existing squatter-eviction work (guide A2) — i.e. a separate Phase-A/B concern, not Phase C | AuthMe's kick-cancel leaves both entities in-game; draft approach (evict squatter, main-thread) is preferable but must be decided before Phase C restore can be tested safely. |
+| Single-session protection | **Correction (validation pass, 2026-12-12):** `ForceSingleSession` default true does both — pre-emptive duplicate-name refusal at login/configuration phases (`OnJoinVerifier.checkSingleSession`, `RestrictionSettings.java:50-51`) **and** duplicate-location kick-cancel (`PlayerListener.java:297-300`) | Duplicate-name refusal at pre-login was added by the validation pass (always on; premium-rename migration still evicts its squatter first); the Phase-A/B squatter-eviction work remains for that migration case | AuthMe's eviction-plus-kick-cancel still lets the kicked entity linger; login-core's pre-login refusal (newcomer refused, holder untouched, except the deliberate premium-rename eviction) is the safer shape. |
 
 ### C13. Adopt / adapt / reject
 
@@ -155,7 +159,7 @@ AuthMe behaviours the draft lacks:
 - **Adapt — consume-on-attempt:** AuthMe revokes before verdict (`SessionService.java:47-48`); draft should make restore an atomic consume/rotate (single `UPDATE … WHERE revoked_at IS NULL` rowcount check) so probing and concurrent double-restore cannot both win. See audit #8.
 - **Adopt — tell the player:** AuthMe sends `SESSION_EXPIRED` on IP change (`SessionService.java:55`); draft's `IP_CHANGED` verdict should likewise prompt a normal login with a message, not silent NONE (except the deliberate non-revoke config).
 - **Adapt — quit-time window start:** AuthMe refreshes on quit (`AsynchronousQuit.java:138`); draft should define `last_seen_at` updates explicitly (authenticated quit and/or restore) so idle semantics match server-owner expectations.
-- **Reject — kick-cancel as single-session protection:** cancelling the duplicate-location kick (`PlayerListener.java:297-300`) preserves attackers in limbo alongside victims; keep the main-thread squatter-eviction approach instead.
+- **Reject — kick-cancel as single-session protection:** cancelling the duplicate-location kick (`PlayerListener.java:297-300`) preserves attackers in limbo alongside victims; keep the main-thread squatter-eviction approach instead. **Correction (validation pass, 2026-12-12):** AuthMe also has the pre-emptive half — `OnJoinVerifier.checkSingleSession` refuses the duplicate newcomer at login (login + configuration phases, and the legacy login listener) when `ForceSingleSession` is on (default true). login-core now adopts that pre-emptive refusal (always on, no config key); the kick-cancel half remains rejected. See the B8 correction.
 - **Reject — precedence-only premium handling:** AuthMe falls through to session when premium verification fails/disabled (`AsynchronousJoin.java:237`); draft guide C4 categorical refusal is correct — implement it in the caller.
 
 Draft behaviours AuthMe lacks (keep/adopt in Phase C):
@@ -294,3 +298,24 @@ Counts: **PASS 9** (#1,#3,#4,#6,#7,#9,#10,#11,#12 — #9/#12 judged on current s
    exactly one RESTORE once implemented (audit #8), and duplicate-name join behaviour with squatter eviction.
 7. Proxy lane (if sessions ever allowed behind Velocity/Bungee): confirm the IP key source is the forwarded
    real IP, not the proxy (guide K-1; AuthMe A5 shows the naive `Player#getAddress()` dependency).
+
+## Corrections (validation pass, 2026-12-12)
+
+Behaviour facts re-checked against the validation reference tree; no upstream code copied. B8, the
+C12 single-session row and the C13 kick-cancel bullet are corrected in place above. The remaining
+UNVERIFIED items from A2/A5/A6/B10 resolve as follows:
+
+- **A2/A5 — `hasValidSession` caller resolved:** the side-effect-free peek is called by
+  `PaperDialogFlowListener.shouldSkipDialogs` (paper-common `PaperDialogFlowListener.java:506-526`, peek at
+  `:521`) to decide whether to skip pre-join dialogs. It is dialog-gated and side-effect-free (it does not
+  consume the session); the consuming join path remains `canResumeSession` (A2). The peek's IP argument is
+  the configuration connection's client address (`:519-520`), i.e. the same socket-address source as A5.
+- **A6 — `purgeLogged` startup call resolved:** on enable, when no players are online (fresh start),
+  `database.purgeLogged()` runs (`AuthMe.java:241-244`) and clears only `isLogged` — never `hasSession` —
+  so the A6 conclusion stands unchanged: a restart/crash does not clear a resumable session.
+- **B9 addendum — quit-during-login revoke:** a player who quits mid-login has the just-granted session
+  revoked (`AsynchronousLogin.java:356-362`: offline check after `grantSession`, then
+  `setUnlogged` + `revokeSession`). This was missing from §B9's invalidation list.
+- **B10 — no Floodgate support upstream:** zero Floodgate/Bedrock references exist anywhere in the
+  reference tree (all modules searched), so there is no upstream Bedrock session behaviour to compare
+  against; the V8 question (what address Geyser presents) remains a live-lane question for login-core only.

@@ -174,6 +174,23 @@ class SessionStoreTest {
     }
 
     @Test
+    void consumeAndRotatePreservesAbsoluteExpiry() throws Exception {
+        String raw = create("alice", NOW);
+        long now = NOW + 5_000;
+        // Even when the caller asks for a later expiry, rotation keeps the original bound.
+        var rotated = store.consumeAndRotate(raw, "alice", now, EXPIRES + 999_000_000L, 3).join();
+        assertTrue(rotated.isPresent());
+        var stored = store.findByCookie(rotated.orElseThrow().rawToken(), "alice").join().orElseThrow();
+        assertEquals(EXPIRES, stored.candidate().expiresAt(),
+            "absolute expiry survives rotation");
+        var settings = new SessionSettings(true, SessionSettings.Mode.IP_AND_COOKIE,
+            java.time.Duration.ofMinutes(10), java.time.Duration.ofDays(7),
+            SessionSettings.IpMatch.EXACT, true, 3, false);
+        assertEquals(SessionPolicy.Verdict.EXPIRED,
+            SessionPolicy.decide(settings, stored.candidate(), true, "1.2.3.4", EXPIRES));
+    }
+
+    @Test
     void consumeAndRotateRefusesRevokedAndExpiredRows() throws Exception {
         String raw = create("alice", NOW);
         store.revokeAll("alice", "PASSWORD_CHANGED", NOW + 1_000).join();

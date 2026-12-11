@@ -69,7 +69,10 @@ Geyser/Floodgate lane exists); the evidence below is the basis for the fail-clos
   the server-visible (prefixed) name, e.g. `.Steve` with the default `username-prefix`, while
   `getUsername()` returns the bare Bedrock name (javap of the published api jar; Context7 Floodgate
   docs show the same example). `matchesLogin` compares the packet name to `getCorrectUsername()`;
-  the prefix itself is never trusted as an identity signal.
+  the prefix itself is never trusted as an identity signal. Annotation (AuthMe validation pass,
+  2026-12-12): AuthMe's default username regex likewise rejects prefixed names, independently
+  confirming that login-core's invalid-name kick needs an explicit Floodgate bypass for Bedrock
+  prefixed names. No V-item is closed by AuthMe evidence; V3 stays runtime-UNVERIFIED.
 - **V4 RESOLVED (jar-verified), runtime UNVERIFIED** — Verified with `javap` against the published
   `cumulus-1.1.2.jar` (release) and `api-2.2.5-SNAPSHOT.jar` downloaded from OpenCollab:
   `org.geysermc.cumulus.form.CustomForm.builder()`; builder `title`/`label`/`input(String,String,String)`;
@@ -88,7 +91,11 @@ Geyser/Floodgate lane exists); the evidence below is the basis for the fail-clos
   so cookie-mode restore is necessarily post-join while the player is restricted — exactly the guide C3
   design. The same post-join cookie mechanism already carries the live-verified evicted-account restore
   (see DEVIATIONS schema-v6 bullet); live timing of the new session-cookie read/rotate on a real
-  1.21.11 client remains UNVERIFIED (no local 1.21.11 server).
+  1.21.11 client remains UNVERIFIED (no local 1.21.11 server). Annotation (AuthMe validation pass,
+  2026-12-12): AuthMe checks its session flag post-join like this design, and additionally peeks
+  side-effect-free before/at configuration to skip dialogs (`hasValidSession` in
+  `PaperDialogFlowListener.shouldSkipDialogs`) — a peek-vs-consume precedent on a different
+  transport. It closes no part of V6; live 1.21.11 timing remains UNVERIFIED.
 - **V7 PARTIAL** — logger name for `issued server command:` lines unconfirmed on the 1.21.11 lane; the Phase A Log4j2 filter therefore attaches to the root logger config and matches on the formatted message, denying and re-logging masked (unit-tested masking; live-server verification pending).
 - **V8 OPEN/UNVERIFIED** — `Player#getAddress()` for Geyser/Floodgate sessions not tested live. Phase C
   therefore excludes Bedrock players from session issuance and restore entirely (V8 exclusion in

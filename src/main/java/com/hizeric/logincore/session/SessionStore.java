@@ -51,7 +51,10 @@ public final class SessionStore {
      * stored account classification ("PREMIUM"/"OFFLINE"/null when unclassified).
      */
     public static boolean eligibleForSession(String classification, boolean bedrockPlayer) {
-        return !bedrockPlayer && !"PREMIUM".equalsIgnoreCase(classification);
+        // Fail closed: only an explicitly OFFLINE-classified account is eligible. Null/unknown
+        // classification (unclassified or unread) is never eligible; callers that just committed
+        // a classification (register auto-auth) must re-fetch it before issuing.
+        return !bedrockPlayer && "OFFLINE".equalsIgnoreCase(classification);
     }
 
     /**
@@ -139,6 +142,7 @@ public final class SessionStore {
         String newHash = AccountCookie.hash(newRaw);
         return db.runInTransaction(connection -> {
             long id;
+            long newExpiresAtPreserved = newExpiresAt;
             String ipKey;
             SessionSettings.IpMatch ipMatch;
             try (PreparedStatement statement = connection.prepareStatement("""
@@ -156,6 +160,9 @@ public final class SessionStore {
                     id = result.getLong("id");
                     ipKey = result.getString("ip_key");
                     ipMatch = parseIpMatch(result.getString("ip_match"));
+                    // Absolute expiry is fixed at issuance: rotation preserves the consumed
+                    // row's expires_at regardless of the caller's newExpiresAt argument.
+                    newExpiresAtPreserved = result.getLong("expires_at");
                     if (ipMatch == null) {
                         connection.rollback();
                         return Optional.empty();
@@ -177,7 +184,7 @@ public final class SessionStore {
                 return Optional.empty();
             }
             evictExcess(connection, joiningNameLower, now, maxPerAccount);
-            insertRow(connection, newHash, joiningNameLower, ipKey, ipMatch, now, newExpiresAt);
+            insertRow(connection, newHash, joiningNameLower, ipKey, ipMatch, now, newExpiresAtPreserved);
             connection.commit();
             return Optional.of(new Rotated(newRaw, joiningNameLower));
         });

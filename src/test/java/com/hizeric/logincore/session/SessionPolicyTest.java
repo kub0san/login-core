@@ -124,6 +124,8 @@ class SessionPolicyTest {
         assertFalse(SessionStore.eligibleForSession("OFFLINE", true));
         assertFalse(SessionStore.eligibleForSession(null, true));
         assertTrue(SessionStore.eligibleForSession("OFFLINE", false));
-        assertTrue(SessionStore.eligibleForSession(null, false));
+        assertFalse(SessionStore.eligibleForSession(null, false),
+            "unknown (null) classification is never session-eligible");
+        assertFalse(SessionStore.eligibleForSession("UNKNOWN", false));
     }
 }

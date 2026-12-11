@@ -316,6 +316,14 @@ public final class LoginListener implements Listener {
     public void onAsyncPreLogin(AsyncPlayerPreLoginEvent event) {
         Optional<VerifiedSession> pending = verifiedSessions.find(event.getName(), event.getAddress());
         if (pending.isEmpty()) {
+            // Duplicate-name refusal (always on): a different connection already holds this
+            // name online. Checked before any session grant so a live holder is never doubled.
+            if (isDuplicateOnline(event)) {
+                authState.logout(event.getUniqueId());
+                event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
+                    "Another player with this name is already online. Please reconnect.");
+                return;
+            }
             // Phase C IP-only mode: a live IP-bound session may authenticate this connection
             // pre-login (no cookie exists in this mode). PREMIUM/Bedrock are refused inside.
             if (tryIpSessionRestore(event)) {
@@ -336,6 +344,17 @@ public final class LoginListener implements Listener {
             verifiedSessions.consume(event.getName(), event.getAddress());
             authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, "You are banned from this server.");
+            return;
+        }
+        // Duplicate-name refusal, verified path: same rule as the pending-empty branch, but
+        // a premium-rename migration keeps its priority — commitIdentity evicts the online
+        // squatter instead of refusing the premium newcomer, so the migration check (which
+        // short-circuits the online lookup) runs first.
+        if (!migrationApplies(session) && isDuplicateOnline(event)) {
+            verifiedSessions.consume(event.getName(), event.getAddress());
+            authState.logout(event.getUniqueId());
+            event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
+                "Another player with this name is already online. Please reconnect.");
             return;
         }
         if (session.requiresPasswordOnce()) {
@@ -480,6 +499,28 @@ public final class LoginListener implements Listener {
         }
     }
 
+    /**
+     * True when a player with this login name (case-insensitive) is already online. Bedrock
+     * logins are exempt (Floodgate owns that identity path). A lookup failure fails open:
+     * availability of a normal login beats a duplicate guess check, and the squatter-eviction
+     * path already tolerates the same failure.
+     */
+    private boolean isDuplicateOnline(AsyncPlayerPreLoginEvent event) {
+        if (bedrockEnabled && bedrock.isBedrock(event.getUniqueId())) {
+            return false;
+        }
+        Player online;
+        try {
+            online = onlinePlayerLookup.apply(event.getName());
+        } catch (RuntimeException ex) {
+            plugin.getLogger().fine("Could not check for an online duplicate of " + event.getName()
+                + ": " + ex.getMessage());
+            return false;
+        }
+        return online != null && online.getName() != null
+            && online.getName().equalsIgnoreCase(event.getName());
+    }
+
     /** Mirrors commitIdentity's migration precondition, for the pre-commit registration guard. */
     private boolean migrationApplies(VerifiedSession session) {
         if (session.link().isPresent() || !migrationEnabled
@@ -491,7 +532,7 @@ public final class LoginListener implements Listener {
             return storage.linkByUuid(session.mojangSession().uuid().toString()).join()
                 .map(byUuid -> !byUuid.name().equalsIgnoreCase(session.name()))
                 .orElse(false);
-        } catch (CompletionException | RejectedExecutionException ex) {
+        } catch (RuntimeException ex) {
             return false;
         }
     }
