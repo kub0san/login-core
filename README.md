@@ -2,46 +2,38 @@
 
 login-core securely verifies Mojang account ownership on offline-mode Paper servers and handles password login/registration itself. Verified premium players are auto-authenticated without a password prompt; cracked-name collisions are blocked, while other cracked accounts use `/register` and `/login`. AuthMe is not required as a separate server plugin.
 
-**Author:** hizeric
+[![CI](https://github.com/kub0san/login-core/actions/workflows/ci.yml/badge.svg)](https://github.com/kub0san/login-core/actions/workflows/ci.yml)
+[![License: GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Java 25 runtime](https://img.shields.io/badge/Java-25%20runtime-blue.svg)](https://adoptium.net/)
+![Minecraft: Paper 1.21.11+ (26.3 lane tested)](https://img.shields.io/badge/Minecraft-Paper%201.21.11%2B%20%2F%2026.3%20tested-blue.svg)
 
-## Project Layout
-
-- `src/main/java/` — `com.hizeric.logincore` plus the `auth`, `command`, `decision`,
-  `handshake`, `migration`, `mojang`, `session` and `storage` packages.
-- `src/main/resources/` — `plugin.yml` and `config.yml`.
-- `src/test/java/` — JUnit 5 tests for the decision engine, Mojang lookup/session
-  parsing, cache/rate-budget behaviour and SQLite persistence.
-- `docs/` — project notes (`DEVIATIONS.md`, `SPIKE_RESULTS.md`) and the `adr/`,
-  `agents/` and `superpowers/` subdirectories.
-- `gradle/` — Gradle wrapper.
-- `.planning/`, `.scratch/` and `.snapshots/` — agent-managed planning, issues/specs
-  and local snapshots; gitignored.
-- `AuthMeReloaded-ref/` — gitignored, read-only clone of the upstream project used
-  as a behavioural reference; no source from it is copied into `src/`.
-- Root files — `AGENTS.md` and `GLOSSARY.md` (local-only agent guidance),
-  `mempalace.yaml` (local-only memory config), `PLAN.md`, `CREDITS.md`,
-  `LICENSE`, `build.gradle.kts`, `settings.gradle.kts`, `gradle.properties`,
-  `gradlew` / `gradlew.bat`.
-
-## Requirements
-
-- Paper 1.21.11+ and a Java 25 runtime. The jar emits Java 25 bytecode, so Java 25 is required even on Paper 1.21.11 (which on its own would allow Java 21). `plugin.yml` has no Java-version field; the requirement is documented here and in the ADRs.
-- PacketEvents 2.15.0 is optional (`softdepend: [packetevents]`). Password login/registration works without it; only the premium-client handshake needs it.
-- `online-mode=false` in `server.properties`
-- Existing AuthMe SQLite `authme` rows are migrated into the `accounts` table and read for password verification; Argon2 hashes are rejected with a reset-password message
+## Overview
 
 login-core is for a direct Paper server, not a proxy network. An offline-mode server accepts unverified names for accounts that are not linked to premium identities; restrict network access appropriately and do not expose an offline-mode backend to untrusted clients.
 
-## Install and configure
+**Author:** hizeric
+
+## Features
+
+- **Premium auto-login:** with PacketEvents installed, verified premium players are authenticated through the premium handshake without a password prompt. Cracked-name collisions with a premium identity are blocked.
+- **Password login/registration:** cracked accounts register and log in with `/register` and `/login`; password login/registration also works without PacketEvents.
+- **Stable offline identities:** an offline player's first Paper-generated offline UUID is kept as their persistent identity, and `/claim` transfers the account to a new username after password proof, preserving UUID-keyed data.
+- **Legacy AuthMe migration:** existing AuthMe SQLite `authme` rows are migrated into the `accounts` table and read for password verification on first start.
+- **API events:** `com.hizeric.logincore.events.LoginEvent` fires after successful password login and premium auto-login; `RegisterEvent` fires after `/register` and premium auto-registration.
+
+## Requirements
+
+- Paper 1.21.11+ (`api-version: '1.21.11'` in `plugin.yml`) and a **Java 25 runtime**. The jar emits Java 25 bytecode, so Java 25 is required even on Paper 1.21.11 (which on its own would allow Java 21). `plugin.yml` has no Java-version field; the requirement is documented here and in the ADRs.
+- PacketEvents is genuinely optional (`softdepend: [packetevents]` in `plugin.yml`; 2.15.0 as pinned in `build.gradle.kts`). Password login/registration works without it; only the premium-client handshake needs it.
+- `online-mode=false` in `server.properties`.
+- SQLite is **not shaded**: `plugin.yml` declares `libraries: [org.xerial:sqlite-jdbc:3.54.1.0]`, so Paper downloads the driver and its natives at runtime. The same version string also appears as `testRuntimeOnly` in `build.gradle.kts` for the test classpath; keep the two in sync manually.
+
+## Installation
 
 1. Back up the server and any existing `plugins/LoginCore` data (and legacy `plugins/AuthMe` data, if present).
-2. Remove any old jar and place `login-core-1.0-SNAPSHOT.jar` in the server's `plugins` directory. AuthMe does not need to be installed. Install PacketEvents 2.15.0 only if you want automatic premium handshakes.
+2. Remove any old jar and place `login-core-<version>.jar` (where `<version>` is the `version=` value in `gradle.properties`) in the server's `plugins` directory. AuthMe does not need to be installed. Install PacketEvents only if you want automatic premium handshakes.
 3. Set `online-mode=false`.
 4. Start the server once to create `plugins/LoginCore/config.yml`. Very old dev installs that still have `data.db` (plus `-wal`/`-shm` siblings) must rename those files to `authme.db` in the legacy `plugins/AuthMe` folder before the first start; from there the one-time migrations below take over automatically. The database file is `logincore.db`.
-5. Start with `mode: SHADOW` and review the server log before enabling enforcement. SHADOW performs name lookups and logs decisions but does not start the premium handshake or block the login.
-6. After checking the intended behavior, change `mode` to `ENFORCE` and restart.
-
-The runtime plugin name is `LoginCore` (see ADR 0002/0008 supersession notes), so this build uses the `plugins/LoginCore` data folder and `logincore.db`. Legacy AuthMe `premiumUUID` identities are imported once at startup into the classification/link tables; conflicts are skipped and reported, never overwritten. See [docs/DEVIATIONS.md](./docs/DEVIATIONS.md).
 
 ### Upgrading from the AuthMe-named build
 
@@ -53,9 +45,17 @@ On the first start, login-core performs these one-time migrations automatically 
 
 A legacy AuthMe-shaped `config.yml` carried over by the folder move is converted in place (original saved as `config.yml.legacy-<timestamp>`), and a legacy SQLite database named by its `DataSource` settings is imported as `logincore.db` if none exists yet. Previous `AuthMePAL` configuration (the `plugins/AuthMePAL` folder) is not automatically imported.
 
-Breaking change: downstream plugins that declared `depend: [AuthMe]` no longer resolve against this build — update the dependency to `LoginCore`. login-core provides no `AuthMeApi` façade and no binary compatibility with `fr.xephi.authme.events.*`; plugins using the AuthMe API or events must be rebuilt against login-core. `com.hizeric.logincore.events.LoginEvent` fires after successful password login and premium auto-login; `RegisterEvent` fires after `/register` and premium auto-registration.
+The runtime plugin name is `LoginCore` (see ADR 0002/0008 supersession notes), so this build uses the `plugins/LoginCore` data folder and `logincore.db`. Legacy AuthMe `premiumUUID` identities are imported once at startup into the classification/link tables; conflicts are skipped and reported, never overwritten. See [docs/DEVIATIONS.md](./docs/DEVIATIONS.md).
 
-The generated config controls Mojang lookup endpoints, lookup-failure behavior, existing-account policy, throttles, premium UUID mode, timeouts, and kick messages (`name-reserved`, `verify-failed`, `lookup-unavailable`, `account-conflict`, `rename-conflict`, `throttled`). `rename-conflict` tells a renamed premium player that their UUID is linked under another name and that an administrator must resolve it when automatic premium-rename migration does not apply (for example, when `migration-enabled` is off). Skin forwarding is intentionally not provided; use a dedicated skin-restoration plugin.
+Breaking change: downstream plugins that declared `depend: [AuthMe]` no longer resolve against this build — update the dependency to `LoginCore`. login-core provides no `AuthMeApi` façade and no binary compatibility with `fr.xephi.authme.events.*`; plugins using the AuthMe API or events must be rebuilt against login-core.
+
+## Configuration
+
+The generated `plugins/LoginCore/config.yml` controls Mojang lookup endpoints, lookup-failure behavior, existing-account policy, throttles, premium UUID mode, timeouts, and kick messages (`invalid-name`, `name-reserved`, `verify-failed`, `lookup-unavailable`, `account-conflict`, `identity-conflict`, `throttled`). Skin forwarding is intentionally not provided; use a dedicated skin-restoration plugin.
+
+The shipped `config.yml` sets `mode: ENFORCE` — that is the first-run default on a fresh install, so enforcement starts as soon as the plugin first enables. `SHADOW` is an opt-in config value: it performs name lookups and logs decisions but does not start the premium handshake or block the login, so an operator can set `mode: SHADOW` to observe decisions before switching back to `ENFORCE`.
+
+Notable shipped defaults include `on-lookup-failure: DENY`, `existing-account-policy: REQUIRE_PASSWORD_ONCE`, `use-premium-uuid: true`, `stable-offline-uuid: true`, `migration-enabled: true`, and `cookie-enabled: true`; see `src/main/resources/config.yml` for the full set, including the `rate-limit:`, `throttle:`, `security:` and `persistence.ender-pearls:` sections.
 
 ### Premium UUID mode
 
@@ -76,37 +76,65 @@ Without PacketEvents there is no premium-client handshake: stored PREMIUM identi
 
 Newly encountered premium identities are registered locally in `plugins/LoginCore/logincore.db` and auto-logged-in using an automatically generated password the player does not know. If Mojang verification is unavailable they have no password fallback, and administrators must resolve the account locally — for example, by editing the database only with a backup, or by removing the account row and letting the player re-register through the supported flow where applicable.
 
-## Administration
+## Commands & Permissions
 
-All commands require `logincore.admin` (default: operators). The command is `/logincore`; tab completion is available for subcommands, options, and online player names.
+Only `/logincore` is gated by `logincore.admin` (default: operators); `/login`, `/register`, `/changepassword` and `/claim` have no permission gate in `plugin.yml`.
 
-```text
-/logincore status [name]
-/logincore migrate audit
-/logincore migrate classify
-```
+| Command | Permission | Description |
+|---|---|---|
+| `/logincore status [name]` | `logincore.admin` (default: op) | login-core administration; show status, optionally for one player |
+| `/logincore migrate audit` | `logincore.admin` (default: op) | Audit registered names from the local `accounts` table |
+| `/logincore migrate classify` | `logincore.admin` (default: op) | Apply legacy classification from existing links |
+| `/login <password>` | — | Log in to an offline account |
+| `/register <password> <password>` | — | Register an offline account |
+| `/changepassword <old> <new>` | — | Change your offline account password |
+| `/claim <old-username> <password>` | — | Move your offline account and data to your current (new) username |
 
-`migrate audit` checks registered names from the local `accounts` table and writes a CSV under `plugins/LoginCore/migration/`; `migrate classify` applies legacy classification from existing links. Neither command writes an exemption, and actual migration of player UUID-keyed server data is not performed. Review the audit and keep a backup before using either command.
+Tab completion is available for `/logincore` subcommands, options, and online player names. `migrate audit` writes a CSV under `plugins/LoginCore/migration/`; `migrate classify` applies legacy classification from existing links. Neither command writes an exemption, and actual migration of player UUID-keyed server data is not performed. Review the audit and keep a backup before using either command.
 
 login-core stores links, classifications and account state in `plugins/LoginCore/logincore.db`. Exemptions and the grandfather bypass are gone: there is no exemption command, table, or report field.
 
-## Build and tests
+## Building from Source
+
+Requires JDK 25 (locally under `C:\Tools\Java`, Zulu 25 on Windows; CI installs Temurin 25). See [CONTRIBUTING.md](CONTRIBUTING.md) for lanes and limitations.
 
 ```powershell
-.\gradlew.bat test
-.\gradlew.bat build
+.\gradlew.bat build        # check (encoding + tests) plus the shaded plugin jar
+.\gradlew.bat test         # JUnit 5 tests only
+.\gradlew.bat check        # includes the checkSourceEncoding UTF-8 guard
+.\gradlew.bat runServer    # local Paper 26.3 test server (not CI)
+.\gradlew.bat runServer264 # local Paper 26.4 test server (not CI)
 ```
 
-The built plugin jar is in `build/libs/`. The automated suite covers the decision engine, Mojang lookup/session parsing, cache/rate-budget behavior, and SQLite persistence.
+On Linux/macOS use `./gradlew build` / `./gradlew test` / `./gradlew check` etc. The plain `jar` task is disabled; the shaded jar is written to `build/libs/login-core-<version>.jar` (`<version>` from `gradle.properties`). `check` depends on `checkSourceEncoding`, which fails the build if any main/test source or resource file is not valid UTF-8 or contains the replacement character. The `runServer` (26.3) and `runServer264` (26.4) tasks start local/dev test servers only — they are not CI and are not Paper 1.21.11 end-to-end proof. The automated suite covers the decision engine, Mojang lookup/session parsing, cache/rate-budget behavior, and SQLite persistence.
 
-## Verification limits
+## Documentation
+
+Project documentation lives in place under [`docs/`](docs/): [DEVIATIONS.md](docs/DEVIATIONS.md), [SPIKE_RESULTS.md](docs/SPIKE_RESULTS.md), the `docs/adr/` decision records, and the issue/plan/report records under `docs/issues/`, `docs/plans/` and `docs/reports/`. See also [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md) and [CREDITS.md](CREDITS.md).
+
+Project layout:
+
+- `src/main/java/com/hizeric/logincore/` — `LoginCore` plus the `auth`, `command`, `config`, `decision`, `events`, `handshake`, `mojang`, `pearls`, `session` and `storage` packages.
+- `src/main/resources/` — `plugin.yml` and `config.yml`.
+- `src/test/java/` — JUnit 5 tests for the decision engine, Mojang lookup/session parsing, cache/rate-budget behaviour and SQLite persistence.
+- `docs/` — project notes and the `adr/`, `issues/`, `plans/` and `reports/` subdirectories.
+- `gradle/` — Gradle wrapper; root build files (`build.gradle.kts`, `settings.gradle.kts`, `gradle.properties`, `gradlew` / `gradlew.bat`), `LICENSE`, `NOTICE`, `CREDITS.md` and the historical `PLAN.md`.
+
+## Compatibility
+
+- **Minecraft / Paper:** Paper 1.21.11+ (`api-version: '1.21.11'` in `plugin.yml`). The shipped plugin compiles against the Paper 1.21.11 floor; the test lane compiles and runs against Paper 26.3 with MockBukkit v26.3.
+- **Java:** a Java 25 runtime is required (JDK 25 toolchain, no release flag, so the jar emits Java 25 bytecode).
+- **PacketEvents:** genuinely optional (`softdepend: [packetevents]`). It is used only for the reflective premium handshake; password login/registration works without it.
+- **SQLite:** storage is SQLite via the `plugin.yml` `libraries:` entry (`org.xerial:sqlite-jdbc:3.54.1.0` as committed); the driver is not shaded or relocated, and Paper downloads it (and its natives) at runtime.
+
+### Known limitations
 
 Automated verification for the hardening pass is recorded in [docs/reports/2026-11-27-hardening-verification.md](./docs/reports/2026-11-27-hardening-verification.md). A **live premium-client handshake is unverified** (no premium account available), and **live Paper 1.21.11 end-to-end testing is unverified** (no local 1.21.11 server; the pinned 26.3 `runServer` / 26.4 `runServer264` lanes are local/dev test servers only). Paper profile propagation and compatibility with UUID-keyed plugins are likewise not covered by automated tests. See [docs/SPIKE_RESULTS.md](./docs/SPIKE_RESULTS.md) and [docs/DEVIATIONS.md](./docs/DEVIATIONS.md).
 
-## Credits
+## Contributing
 
-login-core's login flow design was adapted from [FastLogin](https://github.com/games647/FastLogin) (MIT) and [AuthMeReloaded](https://github.com/AuthMe/AuthMeReloaded) (GPL-3.0), implemented against Mojang's public session protocol. The GPL-3.0 licence is inherited from AuthMeReloaded; upstream provenance and any vendored files are recorded in [NOTICE](./NOTICE). Dependency versions and licences are in [CREDITS.md](./CREDITS.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md). Dependencies are proposed by Dependabot on a weekly (Monday) cadence for the Gradle and GitHub Actions ecosystems; run the test suite after any bump.
 
 ## License
 
-login-core (plugin name `LoginCore`) is licensed under the GNU General Public License v3.0 (GPL-3.0), inherited from AuthMeReloaded. See [LICENSE](./LICENSE) for the full text and [NOTICE](./NOTICE) for provenance.
+login-core (plugin name `LoginCore`, author hizeric) is licensed under the GNU General Public License v3.0 (GPL-3.0), inherited from AuthMeReloaded. See [LICENSE](./LICENSE) for the full text and [NOTICE](./NOTICE) for provenance; dependency versions and licences are in [CREDITS.md](./CREDITS.md).

@@ -1,3 +1,5 @@
+> Historical — superseded hand-off document from the AuthMePAL era. Do not use as current instructions; see README.md / AGENTS.md for current behavior.
+
 # Agent Instructions for Token Optimization & Resource Management
 
 ## 1. Context & Scope Limitation (CRITICAL)
