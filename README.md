@@ -18,7 +18,7 @@ login-core is for a direct Paper server, not a proxy network. An offline-mode se
 - **Premium auto-login:** with PacketEvents installed, verified premium players are authenticated through the premium handshake without a password prompt. Cracked-name collisions with a premium identity are blocked.
 - **Password login/registration:** cracked accounts register and log in with `/register` and `/login`; password login/registration also works without PacketEvents.
 - **Stable offline identities:** an offline player's first Paper-generated offline UUID is kept as their persistent identity, and `/claim` transfers the account to a new username after password proof, preserving UUID-keyed data.
-- **Legacy AuthMe migration:** existing AuthMe SQLite `authme` rows are migrated into the `accounts` table and read for password verification on first start.
+- **Legacy AuthMe migration:** existing AuthMe SQLite `authme` rows are imported into the `accounts` table and read for password verification on first start.
 - **API events:** `com.hizeric.logincore.events.LoginEvent` fires after successful password login and premium auto-login; `RegisterEvent` fires after `/register` and premium auto-registration.
 
 ## Requirements
@@ -59,7 +59,7 @@ Notable shipped defaults include `on-lookup-failure: DENY`, `existing-account-po
 
 ### Premium UUID mode
 
-`use-premium-uuid` defaults to `true`. Successfully verified premium players use their Mojang UUID; cracked logins use the stable offline identity below (initially Paper's offline UUID). This does not migrate existing player data between a premium player's Mojang UUID and offline UUID: inventories and other plugin state stored under the other UUID may appear missing. Back up the server and plan any needed data conversion before deployment.
+`use-premium-uuid` defaults to `true`. Successfully verified premium players use their Mojang UUID; cracked logins use the stable offline identity below (initially Paper's offline UUID). This does not move existing player data between a premium player's Mojang UUID and offline UUID: inventories and other plugin state stored under the other UUID may appear missing. Back up the server and plan any needed data conversion before deployment.
 
 ### Stable offline UUIDs (`stable-offline-uuid`, default true)
 
@@ -83,14 +83,12 @@ Only `/logincore` is gated by `logincore.admin` (default: operators); `/login`, 
 | Command | Permission | Description |
 |---|---|---|
 | `/logincore status [name]` | `logincore.admin` (default: op) | login-core administration; show status, optionally for one player |
-| `/logincore migrate audit` | `logincore.admin` (default: op) | Audit registered names from the local `accounts` table |
-| `/logincore migrate classify` | `logincore.admin` (default: op) | Apply legacy classification from existing links |
 | `/login <password>` | — | Log in to an offline account |
 | `/register <password> <password>` | — | Register an offline account |
 | `/changepassword <old> <new>` | — | Change your offline account password |
 | `/claim <old-username> <password>` | — | Move your offline account and data to your current (new) username |
 
-Tab completion is available for `/logincore` subcommands, options, and online player names. `migrate audit` writes a CSV under `plugins/LoginCore/migration/`; `migrate classify` applies legacy classification from existing links. Neither command writes an exemption, and actual migration of player UUID-keyed server data is not performed. Review the audit and keep a backup before using either command.
+Tab completion for `/logincore` offers `status` as the first argument and, after it, online player names.
 
 login-core stores links, classifications and account state in `plugins/LoginCore/logincore.db`. Exemptions and the grandfather bypass are gone: there is no exemption command, table, or report field.
 
