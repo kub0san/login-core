@@ -1290,15 +1290,40 @@ public final class Storage implements AutoCloseable, Db {
             // Evict a squatter, preserving its account data for a later restore.
             long now = Instant.now().toEpochMilli();
             int archived;
-            try (PreparedStatement statement = connection.prepareStatement("""
-                INSERT INTO evicted_accounts
-                    (token, old_username, password, regdate, realname, evicted_at, reason)
-                SELECT account_token, username, password, regdate, realname, ?, 'premium-rename'
-                FROM accounts WHERE username = ? COLLATE NOCASE
-                """)) {
-                statement.setLong(1, now);
-                statement.setString(2, newKey);
-                archived = statement.executeUpdate();
+            if (hasAccount(newKey)) {
+                // #16: the archive key must be matchable by findEvictedByKey. Align a NULL/diverged
+                // account_token to the live restore-token hash; a UUID-shaped legacy token also
+                // matches (legacyEvictedRow). With neither, refuse the whole rename loudly rather
+                // than destroying the squatter account under a dead key.
+                String archiveToken = liveRestoreTokenHash(newKey, now);
+                if (archiveToken != null) {
+                    try (PreparedStatement statement = connection.prepareStatement(
+                        "UPDATE accounts SET account_token = ? WHERE username = ? COLLATE NOCASE")) {
+                        statement.setString(1, archiveToken);
+                        statement.setString(2, newKey);
+                        statement.executeUpdate();
+                    }
+                } else if (isUuidShaped(accountToken(newKey))) {
+                    archiveToken = accountToken(newKey);
+                } else {
+                    LOGGER.warning("premium rename refused for '" + newKey + "': squatter account has "
+                        + "no live restore token and no legacy token, archiving would be unrestorable");
+                    connection.rollback();
+                    return RenameMigrationResult.CONFLICT;
+                }
+                try (PreparedStatement statement = connection.prepareStatement("""
+                    INSERT INTO evicted_accounts
+                        (token, old_username, password, regdate, realname, evicted_at, reason)
+                    SELECT ?, username, password, regdate, realname, ?, 'premium-rename'
+                    FROM accounts WHERE username = ? COLLATE NOCASE
+                    """)) {
+                    statement.setString(1, archiveToken);
+                    statement.setLong(2, now);
+                    statement.setString(3, newKey);
+                    archived = statement.executeUpdate();
+                }
+            } else {
+                archived = 0;
             }
             if (archived > 0) {
                 try (PreparedStatement statement = connection.prepareStatement(
@@ -1596,6 +1621,43 @@ public final class Storage implements AutoCloseable, Db {
                 statement.setString(1, normalizedName);
                 statement.executeUpdate();
             }
+        }
+    }
+
+    /** Newest live (unconsumed, unreplaced, unexpired) restore-token hash for the name, or null. */
+    private String liveRestoreTokenHash(String normalizedName, long now) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+            SELECT token_hash FROM restore_tokens
+            WHERE name_lower = ? AND consumed_at IS NULL AND replaced_by IS NULL AND expires_at > ?
+            ORDER BY created_at DESC LIMIT 1
+            """)) {
+            statement.setString(1, normalizedName);
+            statement.setLong(2, now);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? result.getString(1) : null;
+            }
+        }
+    }
+
+    private String accountToken(String normalizedName) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT account_token FROM accounts WHERE username = ? COLLATE NOCASE")) {
+            statement.setString(1, normalizedName);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? result.getString(1) : null;
+            }
+        }
+    }
+
+    private static boolean isUuidShaped(String token) {
+        if (token == null || token.isBlank()) {
+            return false;
+        }
+        try {
+            UUID.fromString(token.trim());
+            return true;
+        } catch (IllegalArgumentException ignored) {
+            return false;
         }
     }
 

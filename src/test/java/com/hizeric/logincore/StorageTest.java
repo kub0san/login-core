@@ -453,7 +453,8 @@ class StorageTest {
             storage.putLink("OldName", UUID, "OldName", "AUTO").get();
             storage.setClassification("OldName", "PREMIUM").get();
             insertAccount(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
-            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "squatter-token");
+            // Legacy register-path token shape (UUID): matchable via the legacy restore path (#16).
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "123e4567-e89b-12d3-a456-426614174000");
             storage.setClassification("NewName", "OFFLINE").get();
 
             assertEquals(Storage.RenameMigrationResult.COMMITTED,
@@ -473,7 +474,7 @@ class StorageTest {
                  ResultSet evicted = statement.executeQuery(
                      "SELECT token, old_username, password, regdate, realname FROM evicted_accounts")) {
                 assertTrue(evicted.next(), "the squatter account must be archived");
-                assertEquals("squatter-token", evicted.getString("token"));
+                assertEquals("123e4567-e89b-12d3-a456-426614174000", evicted.getString("token"));
                 assertEquals("newname", evicted.getString("old_username"));
                 assertEquals("squatter-hash", evicted.getString("password"));
                 assertEquals(77L, evicted.getLong("regdate"));
@@ -491,12 +492,12 @@ class StorageTest {
             storage.putLink("OldName", UUID, "OldName", "AUTO").get();
             storage.setClassification("OldName", "PREMIUM").get();
             insertAccount(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
-            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "squatter-token");
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "123e4567-e89b-12d3-a456-426614174000");
             storage.setClassification("NewName", "OFFLINE").get();
             // The token is already archived elsewhere, so the eviction INSERT hits the PK.
             statement.executeUpdate("INSERT INTO evicted_accounts "
                 + "(token, old_username, password, regdate, realname, evicted_at, reason) "
-                + "VALUES ('squatter-token', 'Elsewhere', 'x', 1, 'Elsewhere', 0, 'premium-rename')");
+                + "VALUES ('123e4567-e89b-12d3-a456-426614174000', 'Elsewhere', 'x', 1, 'Elsewhere', 0, 'premium-rename')");
 
             assertThrows(Exception.class,
                 () -> storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get());
@@ -505,7 +506,7 @@ class StorageTest {
             assertEquals("PREMIUM", storage.classification("OldName").get().orElseThrow());
             assertTrue(storage.isRegistered("OldName").get());
             assertEquals("squatter-hash", accountString(connection, "newname", "password"));
-            assertEquals("squatter-token", accountString(connection, "newname", "account_token"));
+            assertEquals("123e4567-e89b-12d3-a456-426614174000", accountString(connection, "newname", "account_token"));
             assertEquals("OFFLINE", storage.classification("NewName").get().orElseThrow());
             assertTrue(storage.link("NewName").get().isEmpty());
             assertEquals(1, countEvicted(connection),
@@ -530,7 +531,7 @@ class StorageTest {
             storage.putLink("OldName", UUID, "OldName", "AUTO").get();
             storage.setClassification("OldName", "PREMIUM").get();
             insertAccount(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
-            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "squatter-token");
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "123e4567-e89b-12d3-a456-426614174000");
             storage.setClassification("NewName", "OFFLINE").get();
 
             Connection real = storageConnection(storage);
@@ -592,7 +593,7 @@ class StorageTest {
     void restoreEvictedFailsClosedOnCollisionAndUnknownToken() throws Exception {
         Path database = temporaryDirectory.resolve("restore-collision.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {
-            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "squatter-token");
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "123e4567-e89b-12d3-a456-426614174000");
             insertAccount(connection, "Taken", "taken-hash", 12L, "Taken", "taken-token");
             storage.setClassification("NewName", "OFFLINE").get();
             storage.setClassification("PremiumName", "PREMIUM").get();
@@ -632,6 +633,76 @@ class StorageTest {
             assertEquals("OFFLINE", storage.classification("Returning").get().orElseThrow());
             assertTrue(storage.findEvicted(raw, "Returning", ADDRESS).get().isPresent(),
                 "the archive must survive");
+        }
+    }
+
+    @Test
+    void renameEvictionAlignsNullAccountTokenToLiveRestoreTokenAndRestores() throws Exception {
+        Path database = temporaryDirectory.resolve("rename-null-token.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "placeholder-token");
+            storage.setClassification("NewName", "OFFLINE").get();
+            String raw = storage.issueRestoreToken("NewName", ADDRESS).get().orElseThrow();
+            // Post-changepassword divergence (#16): account_token cleared while a live
+            // restore_tokens record for the name still exists.
+            try (Statement statement = connection.createStatement()) {
+                statement.executeUpdate("UPDATE accounts SET account_token = NULL WHERE username = 'newname'");
+            }
+            assertNull(accountString(connection, "newname", "account_token"));
+
+            assertEquals(Storage.RenameMigrationResult.COMMITTED,
+                storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get());
+
+            assertEquals(AccountCookie.hash(raw), evictedToken(connection),
+                "the archive key must be the live restore-token hash, not NULL");
+            assertEquals(Storage.RestoreResult.RESTORED,
+                storage.restoreEvicted(raw, "Returning", "Returning", ADDRESS).get());
+            assertEquals("squatter-hash", accountString(connection, "returning", "password"),
+                "the evicted account survives intact");
+            assertEquals(77L, accountRegdate(connection, "returning"));
+        }
+    }
+
+    @Test
+    void renameEvictionRefusesWhenNoMatchableTokenExists() throws Exception {
+        Path database = temporaryDirectory.resolve("rename-dead-token.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            storage.putLink("OldName", UUID, "OldName", "AUTO").get();
+            storage.setClassification("OldName", "PREMIUM").get();
+            insertAccount(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
+            // Squatter after /changepassword: account_token NULL and no live restore token.
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", null);
+            storage.setClassification("NewName", "OFFLINE").get();
+
+            Logger logger = Logger.getLogger(Storage.class.getName());
+            List<String> warnings = new ArrayList<>();
+            java.util.logging.Handler capture = new java.util.logging.Handler() {
+                @Override public void publish(java.util.logging.LogRecord record) {
+                    warnings.add(record.getMessage());
+                }
+                @Override public void flush() { }
+                @Override public void close() { }
+            };
+            logger.addHandler(capture);
+            Storage.RenameMigrationResult result;
+            try {
+                result = storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get();
+            } finally {
+                logger.removeHandler(capture);
+            }
+
+            assertEquals(Storage.RenameMigrationResult.CONFLICT, result,
+                "eviction refuses loudly instead of archiving an unrestorable NULL key");
+            assertTrue(warnings.stream().anyMatch(m -> m.contains("newname")),
+                "the refusal is logged, got: " + warnings);
+            assertEquals(0, countEvicted(connection), "no dead archive row is written");
+            // Nothing was destroyed: both accounts and the old premium identity are intact.
+            assertEquals("squatter-hash", accountString(connection, "newname", "password"));
+            assertEquals("premium-hash", accountString(connection, "oldname", "password"));
+            assertEquals(UUID, storage.link("OldName").get().orElseThrow().mojangUuid());
+            assertEquals("PREMIUM", storage.classification("OldName").get().orElseThrow());
+            assertEquals("OFFLINE", storage.classification("NewName").get().orElseThrow());
+            assertTrue(storage.link("NewName").get().isEmpty());
         }
     }
 
@@ -1258,6 +1329,13 @@ class StorageTest {
             try (ResultSet result = statement.executeQuery()) {
                 return result.next() ? result.getInt(1) : 0;
             }
+        }
+    }
+
+    private static String evictedToken(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement();
+             ResultSet result = statement.executeQuery("SELECT token FROM evicted_accounts")) {
+            return result.next() ? result.getString(1) : null;
         }
     }
 
