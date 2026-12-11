@@ -10,15 +10,11 @@ import java.util.function.Supplier;
 
 /**
  * Shared per-key password-failure budget, read from the current {@link Settings.LoginSettings}
- * at check/record time (historical defaults: {@value #MAX_FAILURES} failures per
- * {@value #WINDOW_SECONDS}s). Used per name by /login, /claim and /changepassword, and per IP
- * additionally by /changepassword. Keys are opaque (normalized names or IPs).
+ * at check/record time (built-in fallback: the historical 5 failures per 60s). Used per name
+ * by /login, /claim and /changepassword, and per IP additionally by /changepassword.
+ * Keys are opaque (normalized names or IPs).
  */
 public final class FailureTracker {
-
-    /** Historical defaults, kept for seams/tests that build a tracker without settings. */
-    public static final int MAX_FAILURES = 5;
-    static final Duration WINDOW = Duration.ofSeconds(60);
     private static final int FAILURES_SWEEP_THRESHOLD = 128;
 
     private final ConcurrentMap<String, Failures> failures = new ConcurrentHashMap<>();
@@ -43,12 +39,13 @@ public final class FailureTracker {
 
     public int currentMaxFailures() {
         Settings.LoginSettings login = thresholds.get();
-        return login != null ? login.maxFailures() : MAX_FAILURES;
+        return login != null ? login.maxFailures() : Settings.defaults().login().maxFailures();
     }
 
     private Duration currentWindow() {
         Settings.LoginSettings login = thresholds.get();
-        return login != null && login.failureWindow() != null ? login.failureWindow() : WINDOW;
+        return login != null && login.failureWindow() != null ? login.failureWindow()
+            : Settings.defaults().login().failureWindow();
     }
 
     /** Records one failure for {@code key} and returns the count within the current window. */

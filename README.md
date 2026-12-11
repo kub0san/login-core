@@ -11,6 +11,8 @@ login-core securely verifies Mojang account ownership on offline-mode Paper serv
 
 login-core is for a direct Paper server, not a proxy network. An offline-mode server accepts unverified names for accounts that are not linked to premium identities; restrict network access appropriately and do not expose an offline-mode backend to untrusted clients.
 
+**login-core v1 is for a direct Paper server, no proxy support.** Do not run it behind Velocity/BungeeCord or similar proxies in v1: IP-keyed identity/session checks use the socket address the server sees (see the proxy warning under persistent sessions), so a proxy breaks them.
+
 **Author:** hizeric
 
 ## Features
@@ -34,6 +36,10 @@ login-core is for a direct Paper server, not a proxy network. An offline-mode se
 2. Remove any old jar and place `login-core-<version>.jar` (where `<version>` is the `version=` value in `gradle.properties`) in the server's `plugins` directory. AuthMe does not need to be installed. Install PacketEvents only if you want automatic premium handshakes.
 3. Set `online-mode=false`.
 4. Start the server once to create `plugins/LoginCore/config.yml`. Very old dev installs that still have `data.db` (plus `-wal`/`-shm` siblings) must rename those files to `authme.db` in the legacy `plugins/AuthMe` folder before the first start; from there the one-time migrations below take over automatically. The database file is `logincore.db`.
+
+### Upgrading to 1.0.0
+
+1.0.0 is the first production release (see [CHANGELOG.md](./CHANGELOG.md) for the full migration notes). In short: `config.yml` moves to config version 2 — your existing file gains the new `registration`/`passwords`/`login`/`restrictions`/`backups` keys at startup with every value kept, and the shipped defaults preserve the previous behaviour. Two things to know before upgrading: the shipped `on-lookup-failure` key is gone (unknown lookups are always denied; a legacy `ALLOW` is ignored with a deprecation warning), and the new `passwords.forbidden` list refuses passwords like `123456` on register/password change. The database moves to schema v7 (`login_sessions` added after a backup, kept to `backups.keep: 5`). Back up `plugins/LoginCore` before upgrading.
 
 ### Upgrading from the AuthMe-named build
 
