@@ -51,11 +51,15 @@ Breaking change: downstream plugins that declared `depend: [AuthMe]` no longer r
 
 ## Configuration
 
-The generated `plugins/LoginCore/config.yml` controls Mojang lookup endpoints, lookup-failure behavior, existing-account policy, throttles, premium UUID mode, timeouts, and kick messages (`invalid-name`, `name-reserved`, `verify-failed`, `lookup-unavailable`, `account-conflict`, `identity-conflict`, `throttled`). Skin forwarding is intentionally not provided; use a dedicated skin-restoration plugin.
+The generated `plugins/LoginCore/config.yml` controls Mojang lookup endpoints, existing-account policy, throttles, premium UUID mode, timeouts, and kick messages (`invalid-name`, `name-reserved`, `verify-failed`, `lookup-unavailable`, `account-conflict`, `identity-conflict`, `throttled`). Skin forwarding is intentionally not provided; use a dedicated skin-restoration plugin.
 
 The shipped `config.yml` sets `mode: ENFORCE` — that is the first-run default on a fresh install, so enforcement starts as soon as the plugin first enables. `SHADOW` is an opt-in config value: it performs name lookups and logs decisions but does not start the premium handshake or block the login, so an operator can set `mode: SHADOW` to observe decisions before switching back to `ENFORCE`.
 
-Notable shipped defaults include `on-lookup-failure: DENY`, `existing-account-policy: REQUIRE_PASSWORD_ONCE`, `use-premium-uuid: true`, `stable-offline-uuid: true`, `migration-enabled: true`, and `cookie-enabled: true`; see `src/main/resources/config.yml` for the full set, including the `rate-limit:`, `throttle:`, `security:` and `persistence.ender-pearls:` sections.
+Notable shipped defaults include `existing-account-policy: REQUIRE_PASSWORD_ONCE`, `use-premium-uuid: true`, `stable-offline-uuid: true`, `migration-enabled: true`, and `cookie-enabled: true`; see `src/main/resources/config.yml` for the full set, including the `rate-limit:`, `throttle:`, `security:` and `persistence.ender-pearls:` sections. Lookup failures (`UNKNOWN` with no stored link) are always denied — there is no allow option; a legacy `on-lookup-failure: ALLOW` key in an old config is ignored and logged as deprecated for one release.
+
+### Passwords in the server log
+
+Paper logs every executed command, so typed `/login`, `/register`, `/changepassword` and `/claim` arguments (and dialog submissions, which dispatch the same commands) can end up in `logs/latest.log`. login-core installs a Log4j2 filter that masks those arguments (`/login ***`) when Paper's bundled log4j-core is present. This is best-effort mitigation, verified by unit tests of the masking logic rather than on a live 1.21.11 server: still treat server logs and their backups as secret-bearing, restrict access to them, and rotate/shred old logs accordingly.
 
 ### Premium UUID mode
 

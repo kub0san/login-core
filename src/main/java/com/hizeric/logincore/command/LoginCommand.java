@@ -13,25 +13,22 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.logging.Level;
 
 public final class LoginCommand implements CommandExecutor, TabCompleter {
 
-    private static final int MAX_FAILURES = 5;
-    private static final Duration WINDOW = Duration.ofSeconds(60);
-    private static final int FAILURES_SWEEP_THRESHOLD = 128;
+    private static final int MAX_FAILURES = FailureTracker.MAX_FAILURES;
     static final String THROTTLED = "<red>Too many attempts. Please wait a moment.";
     static final String SERVER_BUSY = "<red>Server is busy. Please try again.";
     static final String LOGIN_FAILED = "<red>Login failed. Please try again.";
@@ -44,7 +41,7 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
     private final Predicate<Player> onPasswordLogin;
     private final Consumer<Runnable> onMain;
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
-    private final ConcurrentMap<String, Failures> failures = new ConcurrentHashMap<>();
+    private final FailureTracker failures;
     /** One password login per player at a time; cleared on main after the outcome is applied. */
     private final Set<UUID> inFlight = ConcurrentHashMap.newKeySet();
 
@@ -57,6 +54,12 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
     public LoginCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
                         Predicate<Player> onPasswordLogin, RateBudget rateBudget,
                         Consumer<Runnable> onMain) {
+        this(plugin, workers, storage, authState, onPasswordLogin, rateBudget, onMain, new FailureTracker());
+    }
+
+    public LoginCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
+                        Predicate<Player> onPasswordLogin, RateBudget rateBudget,
+                        Consumer<Runnable> onMain, FailureTracker failures) {
         this.plugin = plugin;
         this.workers = workers;
         this.storage = storage;
@@ -64,6 +67,7 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
         this.onPasswordLogin = onPasswordLogin;
         this.rateBudget = rateBudget;
         this.onMain = onMain;
+        this.failures = failures;
     }
 
     @Override
@@ -116,11 +120,11 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
 
     private void login(CommandSender sender, Player player, UUID playerId, String name, String password) {
         try {
-            if ("PREMIUM".equalsIgnoreCase(storage.classification(name).get().orElse(null))) {
+            if ("PREMIUM".equalsIgnoreCase(storage.classification(name).get(5, TimeUnit.SECONDS).orElse(null))) {
                 onMain.accept(() -> message(sender, "<red>Premium accounts do not use passwords."));
                 return;
             }
-            if (storage.verifyPassword(name, password).get()) {
+            if (storage.verifyPassword(name, password).get(5, TimeUnit.SECONDS)) {
                 // The hook may commit an identity and hash a password; run it off main, then use
                 // its result in the main callback. Persist the logged-in flag only after it grants,
                 // so a rejected or throwing hook never leaves the row flagged.
@@ -138,32 +142,28 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
                 if (!granted || !player.isOnline()) {
                     return;
                 }
-                storage.setLoggedIn(name).get();
+                storage.setLoggedIn(name).get(5, TimeUnit.SECONDS);
                 onMain.accept(() -> {
                     if (!player.isOnline()) {
                         return;
                     }
-                    failures.remove(name);
+                    failures.reset(name);
                     authState.authenticate(player.getUniqueId());
                     message(sender, "<green>You are now logged in.");
                 });
                 return;
             }
-            evictExpiredFailures();
-            Failures updated = failures.compute(name, (key, previous) -> {
-                Instant now = Instant.now();
-                if (previous == null || !previous.firstAt().plus(WINDOW).isAfter(now)) {
-                    return new Failures(1, now);
-                }
-                return new Failures(previous.count() + 1, previous.firstAt());
-            });
-            if (updated.count() >= MAX_FAILURES) {
+            int failureCount = failures.recordFailure(name);
+            if (failureCount >= MAX_FAILURES) {
                 onMain.accept(() -> player.kick(miniMessage.deserialize(
                     "<red>Too many failed login attempts. Reconnect and try again.")));
             } else {
-                int remaining = Math.max(0, MAX_FAILURES - updated.count());
+                int remaining = Math.max(0, MAX_FAILURES - failureCount);
                 onMain.accept(() -> message(sender, "<red>Incorrect password. " + remaining + " attempts remaining."));
             }
+        } catch (TimeoutException ex) {
+            plugin.getLogger().log(Level.WARNING, "Login timed out for " + name, ex);
+            onMain.accept(() -> message(sender, SERVER_BUSY));
         } catch (Exception ex) {
             plugin.getLogger().log(Level.WARNING, "Login failed for " + name, ex);
             onMain.accept(() -> message(sender, LOGIN_FAILED));
@@ -173,14 +173,6 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
             if (playerId != null) {
                 onMain.accept(() -> inFlight.remove(playerId));
             }
-        }
-    }
-
-    /** Bound the failure map without a scheduler: sweep expired windows once it grows large. */
-    private void evictExpiredFailures() {
-        if (failures.size() > FAILURES_SWEEP_THRESHOLD) {
-            Instant now = Instant.now();
-            failures.entrySet().removeIf(entry -> !entry.getValue().firstAt().plus(WINDOW).isAfter(now));
         }
     }
 
@@ -199,8 +191,5 @@ public final class LoginCommand implements CommandExecutor, TabCompleter {
 
     private static String normalize(String name) {
         return name.toLowerCase(Locale.ROOT);
-    }
-
-    private record Failures(int count, Instant firstAt) {
     }
 }

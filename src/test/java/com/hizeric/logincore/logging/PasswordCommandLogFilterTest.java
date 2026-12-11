@@ -1,0 +1,33 @@
+package com.hizeric.logincore.logging;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class PasswordCommandLogFilterTest {
+
+    @Test
+    void masksPasswordCommandArgumentsInIssuedCommandLines() {
+        assertEquals("Steve issued server command: /login ***",
+            PasswordCommandLogFilter.mask("Steve issued server command: /login secret12"));
+        assertEquals("Steve issued server command: /register *** ***",
+            PasswordCommandLogFilter.mask("Steve issued server command: /register pw-one pw-two"));
+        assertEquals("Steve issued server command: /changepassword *** ***",
+            PasswordCommandLogFilter.mask("Steve issued server command: /changepassword old new"));
+        assertEquals("Steve issued server command: /claim *** ***",
+            PasswordCommandLogFilter.mask("Steve issued server command: /claim OldGuy secret12"));
+    }
+
+    @Test
+    void leavesOtherLinesUntouchedSoTheyAreNeverDropped() {
+        assertEquals("Steve issued server command: /say hello there",
+            PasswordCommandLogFilter.mask("Steve issued server command: /say hello there"));
+        assertEquals("login-core login verification is active in ENFORCE mode.",
+            PasswordCommandLogFilter.mask("login-core login verification is active in ENFORCE mode."));
+        assertEquals("Steve issued server command: /logincore status Steve",
+            PasswordCommandLogFilter.mask("Steve issued server command: /logincore status Steve"));
+        assertEquals("Steve issued server command: /login",
+            PasswordCommandLogFilter.mask("Steve issued server command: /login"));
+        assertEquals("", PasswordCommandLogFilter.mask(""));
+    }
+}

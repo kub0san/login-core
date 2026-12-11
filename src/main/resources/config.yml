@@ -1,6 +1,6 @@
 config-version: 1
 mode: ENFORCE
-on-lookup-failure: DENY
+# Lookup failures (UNKNOWN with no stored link) are always denied; there is no allow option.
 # Existing-account policy: REQUIRE_PASSWORD_ONCE | DENY
 existing-account-policy: REQUIRE_PASSWORD_ONCE
 handshake-timeout-seconds: 10
@@ -20,6 +20,8 @@ debug: false
 security:
   # Restore-token (account cookie) lifetime, e.g. 7d, 168h, 30m. Server-side expiry in restore_tokens.
   cookie-ttl: 7d
+  # Threads dedicated to BCrypt password hashing/verification (must be >= 1).
+  bcrypt-threads: 2
 persistence:
   # Preserve thrown ender pearls across logout/login (vanilla-like).
   ender-pearls:

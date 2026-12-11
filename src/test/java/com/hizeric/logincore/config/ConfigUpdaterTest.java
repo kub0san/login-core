@@ -52,6 +52,8 @@ class ConfigUpdaterTest {
         assertEquals("https://sessionserver.mojang.com/session/minecraft/hasJoined",
             yaml.getString("mojang.session-url"));
         assertEquals("ENFORCE", yaml.getString("mode"));
+        assertFalse(yaml.contains("on-lookup-failure"),
+            "on-lookup-failure is no longer a shipped key and must not be re-added");
     }
 
     @Test
@@ -86,7 +88,7 @@ class ConfigUpdaterTest {
         Files.writeString(config, """
             config-version: 1
             mode: SHADOW
-            on-lookup-failure: ALLOW
+            on-lookup-failure: DENY
             custom:
               admin-note: keep-me
             """, StandardCharsets.UTF_8);
@@ -95,7 +97,7 @@ class ConfigUpdaterTest {
 
         YamlConfiguration yaml = parse(config);
         assertEquals("SHADOW", yaml.getString("mode"));
-        assertEquals("ALLOW", yaml.getString("on-lookup-failure"));
+        assertEquals("DENY", yaml.getString("on-lookup-failure"));
         assertEquals("keep-me", yaml.getString("custom.admin-note"));
     }
 

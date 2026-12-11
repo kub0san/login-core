@@ -28,7 +28,6 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 
@@ -39,6 +38,8 @@ public final class Storage implements AutoCloseable {
     private static final Logger LOGGER = Logger.getLogger(Storage.class.getName());
 
     private final Executor workers;
+    /** Non-null only when this instance created (and must shut down) the BCrypt workers. */
+    private final ExecutorService ownedWorkers;
     private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "login-core-SQLite");
         thread.setDaemon(true);
@@ -49,18 +50,29 @@ public final class Storage implements AutoCloseable {
     private Connection connection;
 
     public Storage(Path databasePath) throws SQLException, IOException {
-        this(databasePath, DEFAULT_RESTORE_TTL, ForkJoinPool.commonPool());
+        this(databasePath, DEFAULT_RESTORE_TTL, null, true);
     }
 
     /** TTL is injectable so token expiry can be tuned without a config-file change. */
     public Storage(Path databasePath, Duration restoreTokenTtl) throws SQLException, IOException {
-        this(databasePath, restoreTokenTtl, ForkJoinPool.commonPool());
+        this(databasePath, restoreTokenTtl, null, true);
     }
 
     /** Workers run BCrypt password work off the single SQLite thread. */
     public Storage(Path databasePath, Duration restoreTokenTtl, Executor workers)
         throws SQLException, IOException {
-        this.workers = workers == null ? ForkJoinPool.commonPool() : workers;
+        this(databasePath, restoreTokenTtl, workers, false);
+    }
+
+    private Storage(Path databasePath, Duration restoreTokenTtl, Executor workers, boolean ownWorkers)
+        throws SQLException, IOException {
+        if (workers == null) {
+            this.ownedWorkers = newBcryptExecutor(2);
+            this.workers = this.ownedWorkers;
+        } else {
+            this.workers = workers;
+            this.ownedWorkers = ownWorkers && workers instanceof ExecutorService service ? service : null;
+        }
         this.restoreTokenTtl = restoreTokenTtl;
         this.databasePath = databasePath.toAbsolutePath();
         Path parent = databasePath.toAbsolutePath().getParent();
@@ -521,6 +533,45 @@ public final class Storage implements AutoCloseable {
             connection.commit();
             return true;
         })));
+    }
+
+    /**
+     * Dedicated bounded BCrypt executor: password hashing/verification must not share the
+     * common pool (tiny and contended on small hosts) or the command worker pool (whose
+     * threads block on these futures). Caller owns shutdown unless Storage created it.
+     */
+    public static java.util.concurrent.ThreadPoolExecutor newBcryptExecutor(int threads) {
+        int poolSize = Math.max(1, threads);
+        java.util.concurrent.atomic.AtomicInteger sequence =
+            new java.util.concurrent.atomic.AtomicInteger(1);
+        return new java.util.concurrent.ThreadPoolExecutor(poolSize, poolSize,
+            0L, TimeUnit.MILLISECONDS,
+            new java.util.concurrent.ArrayBlockingQueue<>(256),
+            runnable -> {
+                Thread thread = new Thread(runnable,
+                    "login-core-bcrypt-" + sequence.getAndIncrement());
+                thread.setDaemon(true);
+                return thread;
+            });
+    }
+
+    /**
+     * Deletes an account row only when its stored {@code account_token} matches, so a
+     * rejected-then-succeeded registration is never removed by a stale marker. Returns
+     * false (no-op) for a missing name or a wrong/blank token.
+     */
+    public CompletableFuture<Boolean> deleteAccountIfToken(String name, String token) {
+        if (name == null || name.isBlank() || token == null || token.isBlank()) {
+            return CompletableFuture.completedFuture(false);
+        }
+        return submit(() -> {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "DELETE FROM accounts WHERE username = ? COLLATE NOCASE AND account_token = ?")) {
+                statement.setString(1, normalize(name));
+                statement.setString(2, token);
+                return statement.executeUpdate() > 0;
+            }
+        });
     }
 
     private static String hashPassword(String password) {
@@ -1605,6 +1656,17 @@ public final class Storage implements AutoCloseable {
                 connection.close();
             } catch (SQLException ex) {
                 throw new IllegalStateException("Unable to close login-core SQLite storage", ex);
+            }
+        }
+        if (ownedWorkers != null) {
+            ownedWorkers.shutdown();
+            try {
+                if (!ownedWorkers.awaitTermination(5, TimeUnit.SECONDS)) {
+                    ownedWorkers.shutdownNow();
+                }
+            } catch (InterruptedException ex) {
+                ownedWorkers.shutdownNow();
+                Thread.currentThread().interrupt();
             }
         }
     }

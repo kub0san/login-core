@@ -20,6 +20,8 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 
@@ -31,6 +33,8 @@ import java.util.logging.Level;
  */
 public final class ClaimCommand implements CommandExecutor, TabCompleter {
 
+    static final String CLAIM_FAILED = "Claim failed. Check the old name and password.";
+
     private final RateBudget rateBudget;
     private final JavaPlugin plugin;
     private final Executor workers;
@@ -38,16 +42,23 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
     private final AuthState authState;
     private final Consumer<Runnable> onMain;
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
+    private final FailureTracker failures;
     private final Set<UUID> inFlight = ConcurrentHashMap.newKeySet();
 
     public ClaimCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
                         RateBudget rateBudget, Consumer<Runnable> onMain) {
+        this(plugin, workers, storage, authState, rateBudget, onMain, new FailureTracker());
+    }
+
+    public ClaimCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
+                        RateBudget rateBudget, Consumer<Runnable> onMain, FailureTracker failures) {
         this.plugin = plugin;
         this.workers = workers;
         this.storage = storage;
         this.authState = authState;
         this.rateBudget = rateBudget;
         this.onMain = onMain;
+        this.failures = failures;
     }
 
     @Override
@@ -103,30 +114,44 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
                 onMain.accept(() -> message(sender, "<red>Your current name is already that account's name."));
                 return;
             }
-            if ("PREMIUM".equalsIgnoreCase(storage.classification(oldName).get().orElse(null))) {
+            String oldKey = oldName.toLowerCase(Locale.ROOT);
+            // Locked-out old names stay refused (generic reply) even from a fresh IP and
+            // even with the correct password, until the failure window lapses.
+            if (failures.isLocked(oldKey)) {
+                onMain.accept(() -> message(sender, "<red>" + CLAIM_FAILED));
+                return;
+            }
+            if ("PREMIUM".equalsIgnoreCase(storage.classification(oldName).get(5, TimeUnit.SECONDS).orElse(null))) {
                 onMain.accept(() -> message(sender, "<red>Premium accounts do not use /claim."));
                 return;
             }
-            if (!storage.verifyPassword(oldName, password).get()) {
-                onMain.accept(() -> message(sender, "<red>Incorrect password for that account."));
+            if (!storage.verifyPassword(oldName, password).get(5, TimeUnit.SECONDS)) {
+                failures.recordFailure(oldKey);
+                // One generic reply for wrong password and no such account: no enumeration.
+                onMain.accept(() -> message(sender, "<red>" + CLAIM_FAILED));
                 return;
             }
             Storage.OfflineTransferResult result =
-                storage.transferOfflineIdentity(oldName, currentName).get();
+                storage.transferOfflineIdentity(oldName, currentName).get(5, TimeUnit.SECONDS);
             switch (result) {
-                case COMMITTED -> onMain.accept(() -> {
-                    if (!player.isOnline()) {
-                        return;
-                    }
-                    message(sender, "<green>Account moved to " + currentName + ". Reconnect to load your data.");
-                    player.kick(miniMessage.deserialize(
-                        "<green>Identity claimed. Please reconnect under " + currentName + "."));
-                });
-                case NOT_FOUND -> onMain.accept(() -> message(sender,
-                    "<red>No offline account or identity found for that name."));
+                case COMMITTED -> {
+                    failures.reset(oldKey);
+                    onMain.accept(() -> {
+                        if (!player.isOnline()) {
+                            return;
+                        }
+                        message(sender, "<green>Account moved to " + currentName + ". Reconnect to load your data.");
+                        player.kick(miniMessage.deserialize(
+                            "<green>Identity claimed. Please reconnect under " + currentName + "."));
+                    });
+                }
+                case NOT_FOUND -> onMain.accept(() -> message(sender, "<red>" + CLAIM_FAILED));
                 case CONFLICT -> onMain.accept(() -> message(sender,
                     "<red>That name or identity is already taken. Please contact an administrator."));
             }
+        } catch (TimeoutException ex) {
+            plugin.getLogger().log(Level.WARNING, "Claim timed out for " + currentName, ex);
+            onMain.accept(() -> message(sender, "<red>Server is busy. Please try again."));
         } catch (Exception ex) {
             plugin.getLogger().log(Level.WARNING, "Claim failed for " + currentName, ex);
             onMain.accept(() -> message(sender, "<red>Claim failed. Please try again."));

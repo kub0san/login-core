@@ -19,6 +19,8 @@ import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
@@ -107,7 +109,7 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
     private void register(CommandSender sender, Player player, String password) {
         String name = player.getName();
         try {
-            String classification = storage.classification(name).get().orElse(null);
+            String classification = storage.classification(name).get(5, TimeUnit.SECONDS).orElse(null);
             if ("PREMIUM".equalsIgnoreCase(classification)) {
                 onMain.accept(() -> message(sender, "<red>Premium accounts do not use passwords."));
                 return;
@@ -125,13 +127,13 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
                 }
             }
             boolean registered = needsOfflineClassification
-                ? storage.registerOffline(name, password).get()
-                : storage.registerPlayer(name, password).get();
+                ? storage.registerOffline(name, password).get(5, TimeUnit.SECONDS)
+                : storage.registerPlayer(name, password).get(5, TimeUnit.SECONDS);
             if (!registered) {
                 onMain.accept(() -> message(sender, "<red>That account is already registered. Use /login."));
                 return;
             }
-            storage.setLoggedIn(name).get();
+            storage.setLoggedIn(name).get(5, TimeUnit.SECONDS);
             storeAccountCookie(player);
             onMain.accept(() -> {
                 if (!player.isOnline()) {
@@ -141,6 +143,9 @@ public final class RegisterCommand implements CommandExecutor, TabCompleter {
                 plugin.getServer().getPluginManager().callEvent(new RegisterEvent(player));
                 message(sender, "<green>Account registered. You are now logged in.");
             });
+        } catch (TimeoutException ex) {
+            plugin.getLogger().log(java.util.logging.Level.WARNING, "Registration timed out for " + name, ex);
+            onMain.accept(() -> message(sender, LoginCommand.SERVER_BUSY));
         } catch (Exception ex) {
             plugin.getLogger().log(java.util.logging.Level.WARNING, "Registration failed for " + name, ex);
             onMain.accept(() -> message(sender, "<red>Registration failed. Please try again."));

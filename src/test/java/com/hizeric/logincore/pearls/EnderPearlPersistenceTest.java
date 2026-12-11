@@ -32,28 +32,28 @@ class EnderPearlPersistenceTest {
         plugin.getConfig().set("persistence.ender-pearls.persist-across-restarts", false);
         EnderPearlPersistence pearls = new EnderPearlPersistence(plugin);
 
-        World realWorld = MockBukkit.getMock().addSimpleWorld("world");
+        // The pearl is in flight in the second world while the player quits from the first.
+        World firstWorld = MockBukkit.getMock().addSimpleWorld("world");
+        World secondWorld = MockBukkit.getMock().addSimpleWorld("world_nether");
         UUID id = UUID.randomUUID();
-        AtomicBoolean removed = new AtomicBoolean(false);
         Vector velocity = new Vector(1.5, 2.5, -0.5);
 
-        Player player = playerProxy(id, realWorld);
-        EnderPearl pearl = pearlProxy(player, realWorld, velocity, removed);
-        World captureWorld = captureWorldProxy(realWorld, pearl);
+        Player player = playerProxy(id, firstWorld);
+        EnderPearl pearl = secondWorld.spawn(new Location(secondWorld, 3, 65, 3), EnderPearl.class);
+        pearl.setShooter(player);
+        pearl.setVelocity(velocity.clone());
 
-        // captureOnQuit reads player.getWorld(); point it at the capture world via a second proxy.
-        Player capturingPlayer = playerProxy(id, captureWorld);
-        pearls.captureOnQuit(capturingPlayer);
-        assertTrue(removed.get(), "captured pearl must be removed from the world");
+        pearls.captureOnQuit(player);
+        assertEquals(0, secondWorld.getEntitiesByClass(EnderPearl.class).size(),
+            "captured pearl must be removed from its own world");
 
-        long before = realWorld.getEntitiesByClass(EnderPearl.class).size();
         pearls.restoreFor(player);
-        assertEquals(before + 1, realWorld.getEntitiesByClass(EnderPearl.class).size(),
-            "restore must respawn exactly one pearl");
+        assertEquals(1, secondWorld.getEntitiesByClass(EnderPearl.class).size(),
+            "restore must respawn the pearl in the world it was thrown in");
 
         // One-shot: a second restore (e.g. double Login/Register event) spawns nothing more.
         pearls.restoreFor(player);
-        assertEquals(before + 1, realWorld.getEntitiesByClass(EnderPearl.class).size());
+        assertEquals(1, secondWorld.getEntitiesByClass(EnderPearl.class).size());
     }
 
     private static Player playerProxy(UUID id, World world) {
@@ -63,26 +63,6 @@ class EnderPearlPersistenceTest {
                 case "getWorld" -> world;
                 case "getName" -> "Thrower";
                 case "getLocation" -> new Location(world, 1, 64, 1);
-                default -> null;
-            });
-    }
-
-    private static EnderPearl pearlProxy(Player shooter, World world, Vector velocity, AtomicBoolean removed) {
-        return (EnderPearl) Proxy.newProxyInstance(EnderPearlPersistenceTest.class.getClassLoader(),
-            new Class<?>[]{EnderPearl.class}, (proxy, method, args) -> switch (method.getName()) {
-                case "getShooter" -> shooter;
-                case "getLocation" -> new Location(world, 3, 65, 3);
-                case "getVelocity" -> velocity.clone();
-                case "remove" -> { removed.set(true); yield null; }
-                default -> null;
-            });
-    }
-
-    private static World captureWorldProxy(World realWorld, EnderPearl pearl) {
-        return (World) Proxy.newProxyInstance(EnderPearlPersistenceTest.class.getClassLoader(),
-            new Class<?>[]{World.class}, (proxy, method, args) -> switch (method.getName()) {
-                case "getName" -> realWorld.getName();
-                case "getEntitiesByClass" -> List.of(pearl);
                 default -> null;
             });
     }

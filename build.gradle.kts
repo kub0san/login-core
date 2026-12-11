@@ -20,6 +20,9 @@ base {
 dependencies {
     compileOnly("io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT")
     compileOnly("com.github.retrooper:packetevents-spigot:2.15.0")
+    // Provided by the Paper server at runtime; compile-only so the log filter can type
+    // against log4j-core (paper-api only brings log4j-api). Keep in step with Paper's bundle.
+    compileOnly("org.apache.logging.log4j:log4j-core:2.24.1")
 
     testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
@@ -29,6 +32,7 @@ dependencies {
     testImplementation("io.papermc.paper:paper-api:26.3.build.200-stable")
     testImplementation("com.github.retrooper:packetevents-spigot:2.15.0")
     testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v26.3:4.124.0")
+    testImplementation("org.apache.logging.log4j:log4j-core:2.24.1")
     testImplementation("io.netty:netty-transport:4.1.142.Final")
     testImplementation("io.netty:netty-codec:4.1.142.Final")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.1.3")

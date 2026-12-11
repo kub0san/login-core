@@ -825,6 +825,49 @@ class StorageTest {
     }
 
     @Test
+    void deleteAccountIfTokenOnlyDeletesTheTokenMatchedRow() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("delete-token.db"))) {
+            assertTrue(storage.registerPlayer("Victim", "secret12").get());
+            assertTrue(storage.registerPlayer("Bystander", "secret12").get());
+            String token = storage.authmeToken("Victim").get().orElseThrow();
+            String bystanderToken = storage.authmeToken("Bystander").get().orElseThrow();
+
+            assertFalse(storage.deleteAccountIfToken("Victim", "wrong-token").get(),
+                "a wrong token must be a no-op");
+            assertTrue(storage.isRegistered("Victim").get());
+
+            assertFalse(storage.deleteAccountIfToken("Bystander", token).get(),
+                "another account's token must not delete this row");
+            assertTrue(storage.isRegistered("Bystander").get());
+
+            assertFalse(storage.deleteAccountIfToken("Victim", "").get(), "blank token is a no-op");
+            assertFalse(storage.deleteAccountIfToken("Ghost", token).get(), "unknown name is a no-op");
+
+            assertTrue(storage.deleteAccountIfToken("victim", token).get(),
+                "the token minted at row creation deletes the row (case-insensitive name)");
+            assertFalse(storage.isRegistered("Victim").get());
+            assertTrue(storage.isRegistered("Bystander").get());
+            assertEquals(bystanderToken, storage.authmeToken("Bystander").get().orElseThrow());
+
+            assertFalse(storage.deleteAccountIfToken("Victim", token).get(),
+                "a second delete finds no row");
+        }
+    }
+
+    @Test
+    void bcryptExecutorUsesBoundedNamedDaemonThreads() throws Exception {
+        java.util.concurrent.ThreadPoolExecutor pool = Storage.newBcryptExecutor(2);
+        try {
+            assertEquals(2, pool.getMaximumPoolSize());
+            Thread thread = pool.getThreadFactory().newThread(() -> { });
+            assertTrue(thread.getName().matches("login-core-bcrypt-\\d+"), thread.getName());
+            assertTrue(thread.isDaemon());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
     void changePasswordClearsAccountTokenAndConsumesLiveTokens() throws Exception {
         Path database = temporaryDirectory.resolve("change-password-atomic.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {

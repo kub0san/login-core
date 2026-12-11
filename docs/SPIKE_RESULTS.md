@@ -42,3 +42,17 @@ These results distinguish compile-time/source inspection from live Paper/client 
 ## Automated verification
 - `.\gradlew.bat test build --console=plain` — **passed** after the latest code changes.
 - Build/test success does not verify the pending live-server spikes above.
+
+## V1-V9 (production pass, Phase A stub)
+
+All OPEN/UNVERIFIED pending a local 1.21.11 / Floodgate lane (none exists locally):
+
+- **V1 OPEN/UNVERIFIED** — Floodgate plugin name and pinned API coordinates for Paper 1.21.11 not confirmed.
+- **V2 OPEN/UNVERIFIED** — `FloodgateApi.isFloodgatePlayer(UUID)` at PacketEvents LOGIN_START not tested live.
+- **V3 OPEN/UNVERIFIED** — Floodgate LOGIN_START name rewrite (`username-prefix`) not tested live.
+- **V4 OPEN/UNVERIFIED** — Cumulus text-input accessor, closed/invalid handler, and input masking not confirmed.
+- **V5 OPEN/UNVERIFIED** — jar inspection of the pinned 1.21.11 paper-api shows no `Player#showDialog` method (reflection retained in `AccountDialogs` per A10); live-server confirmation still pending.
+- **V6 OPEN/UNVERIFIED** — cookie availability (`retrieveCookie`/`storeCookie` vs pre-login event) not confirmed.
+- **V7 PARTIAL** — logger name for `issued server command:` lines unconfirmed on the 1.21.11 lane; the Phase A Log4j2 filter therefore attaches to the root logger config and matches on the formatted message, denying and re-logging masked (unit-tested masking; live-server verification pending).
+- **V8 OPEN/UNVERIFIED** — `Player#getAddress()` for Geyser/Floodgate sessions not tested live.
+- **V9 OPEN/UNVERIFIED** — Floodgate registration timing at PacketEvents LOGIN_START not tested live.

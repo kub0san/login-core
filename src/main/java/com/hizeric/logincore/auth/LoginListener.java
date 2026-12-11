@@ -25,8 +25,8 @@ import java.net.InetSocketAddress;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletionException;
@@ -49,8 +49,13 @@ public final class LoginListener implements Listener {
     private final BiPredicate<String, String> register;
     private final BiPredicate<String, InetAddress> isBanned;
     private final Consumer<Runnable> onMain;
+    private static final long PENDING_REGISTRATION_TTL_MILLIS = 60_000L;
+
     // Registration is committed at pre-login; only an event marker survives to PlayerLoginEvent.
-    private final Set<String> pendingRegistrations = ConcurrentHashMap.newKeySet();
+    // Key (name@ip) -> account_token minted at row creation ("" when the seam created no row),
+    // so a rejected join can delete exactly the row this attempt created.
+    private final Map<String, String> pendingRegistrations = new ConcurrentHashMap<>();
+    private final Map<String, Long> pendingRegistrationCreatedAt = new ConcurrentHashMap<>();
     /** Seam for tests: resolves an online squatter; production uses Bukkit#getPlayerExact. */
     Function<String, Player> onlinePlayerLookup;
     /** Seam for tests: exact-profile creation needs a live server; production uses Paper's API. */
@@ -340,7 +345,16 @@ public final class LoginListener implements Listener {
             // Mark for events only after every step succeeded, so a failure caught below cannot
             // leave a marker that later disallows a retry as an existing account.
             if (needsRegistration) {
-                pendingRegistrations.add(registrationKey(event.getName(), event.getAddress()));
+                String key = registrationKey(event.getName(), event.getAddress());
+                String token = "";
+                try {
+                    token = storage.authmeToken(event.getName()).join().orElse("");
+                } catch (CompletionException | RejectedExecutionException ex) {
+                    plugin.getLogger().warning("Could not read the created account token for "
+                        + event.getName() + ": " + ex.getMessage());
+                }
+                pendingRegistrations.put(key, token);
+                pendingRegistrationCreatedAt.put(key, System.currentTimeMillis());
             }
         } catch (RuntimeException ex) {
             plugin.getLogger().severe("Login verification rejected the verified login for "
@@ -417,32 +431,61 @@ public final class LoginListener implements Listener {
      * in-flight auth. A failure to look up or kick them must not block the rename migration.
      */
     private void evictOnlineSquatter(String name) {
-        Player squatter;
-        try {
-            squatter = onlinePlayerLookup.apply(name);
-        } catch (RuntimeException ex) {
-            plugin.getLogger().warning("Could not look up an online squatter for " + name
-                + ": " + ex.getMessage());
-            return;
-        }
-        if (squatter == null) {
-            return;
-        }
-        try {
-            InetSocketAddress address = squatter.getAddress();
-            pendingRegistrations.remove(registrationKey(name, address == null ? null : address.getAddress()));
-            verifiedSessions.consume(name, address);
-            onMain.accept(() -> {
-                try {
-                    squatter.kick(message("account-conflict"));
-                } catch (RuntimeException ex) {
-                    plugin.getLogger().warning("Could not kick online squatter " + name + ": " + ex.getMessage());
+        // Bukkit player lookup is main-thread state: the async caller only schedules the
+        // eviction; the lookup, pending-marker removal and kick all run inside onMain.
+        onMain.accept(() -> {
+            Player squatter;
+            try {
+                squatter = onlinePlayerLookup.apply(name);
+            } catch (RuntimeException ex) {
+                plugin.getLogger().warning("Could not look up an online squatter for " + name
+                    + ": " + ex.getMessage());
+                return;
+            }
+            if (squatter == null) {
+                return;
+            }
+            try {
+                InetSocketAddress address = squatter.getAddress();
+                String key = registrationKey(name, address == null ? null : address.getAddress());
+                pendingRegistrations.remove(key);
+                pendingRegistrationCreatedAt.remove(key);
+                verifiedSessions.consume(name, address);
+                squatter.kick(message("account-conflict"));
+                plugin.getLogger().info("Evicted online squatter holding the name " + name);
+            } catch (RuntimeException ex) {
+                plugin.getLogger().warning("Could not cancel in-flight auth for online squatter " + name
+                    + ": " + ex.getMessage());
+            }
+        });
+    }
+
+    /**
+     * Sweeps pending-registration markers older than 60s (a connection that dropped before
+     * PlayerLoginEvent never consumes its marker) and deletes the token-matched orphan rows.
+     * Runs on the async rate-cleanup task; never blocks the caller on storage.
+     */
+    public void sweepStalePendingRegistrations() {
+        long cutoff = System.currentTimeMillis() - PENDING_REGISTRATION_TTL_MILLIS;
+        for (Map.Entry<String, Long> entry : pendingRegistrationCreatedAt.entrySet()) {
+            if (entry.getValue() > cutoff) {
+                continue;
+            }
+            String key = entry.getKey();
+            if (!pendingRegistrationCreatedAt.remove(key, entry.getValue())) {
+                continue;
+            }
+            String token = pendingRegistrations.remove(key);
+            if (token == null || token.isBlank()) {
+                continue;
+            }
+            String name = key.substring(0, key.indexOf('@'));
+            storage.deleteAccountIfToken(name, token).whenComplete((deleted, error) -> {
+                if (error != null) {
+                    plugin.getLogger().warning("Could not sweep orphaned pending registration for "
+                        + name + ": " + error.getMessage());
                 }
             });
-            plugin.getLogger().info("Evicted online squatter holding the name " + name);
-        } catch (RuntimeException ex) {
-            plugin.getLogger().warning("Could not cancel in-flight auth for online squatter " + name
-                + ": " + ex.getMessage());
         }
     }
 
@@ -459,9 +502,22 @@ public final class LoginListener implements Listener {
         }
         String name = player.getName();
         // Consume the marker before the result check so a rejected join cannot leave a stale event.
-        boolean registered = pendingRegistrations.remove(registrationKey(name, event.getAddress()));
+        String key = registrationKey(name, event.getAddress());
+        String createdToken = pendingRegistrations.remove(key);
+        pendingRegistrationCreatedAt.remove(key);
+        boolean registered = createdToken != null;
         if (event.getResult() != PlayerLoginEvent.Result.ALLOWED) {
             authState.logout(player.getUniqueId());
+            if (registered) {
+                // This attempt created the row at pre-login; the join was rejected, so delete
+                // exactly that row (token-matched) instead of orphaning the account.
+                storage.deleteAccountIfToken(name, createdToken).whenComplete((deleted, error) -> {
+                    if (error != null) {
+                        plugin.getLogger().warning("Could not delete orphaned account for rejected join "
+                            + name + ": " + error.getMessage());
+                    }
+                });
+            }
             return;
         }
         if (registered) {

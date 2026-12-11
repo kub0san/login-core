@@ -194,7 +194,7 @@ sequenceDiagram
 | 2 | Name is on the **exempt** list | Pass through (cracked flow, AuthMe password). |
 | 3 | Lookup `NOT_PREMIUM`, no stored link | Pass through. |
 | 4 | Lookup `UNKNOWN` and a link exists for the name | **Handshake**, expected UUID taken from the link (fail closed). |
-| 5 | Lookup `UNKNOWN`, no link | Per `on-lookup-failure`: `ALLOW` (pass through, log WARN) or `DENY` (kick "try again later"). |
+| 5 | Lookup `UNKNOWN`, no link | Always `DENY` (kick "try again later"). There is no allow option; a legacy `on-lookup-failure: ALLOW` key is ignored with a deprecation warning. |
 | 6 | Lookup `PREMIUM`, client UUID hint present **and ≠** premium UUID | Kick `name-reserved` (no handshake). |
 | 7 | Lookup `PREMIUM` otherwise | **Handshake.** |
 | 8 | Handshake OK (token valid, `hasJoined` = 200, name and UUID match) | Post-verify table below. |
@@ -226,7 +226,8 @@ All access through one single-thread executor. Names always stored **lowercase**
 
 ```yaml
 mode: ENFORCE                    # ENFORCE | SHADOW
-on-lookup-failure: ALLOW         # ALLOW | DENY   (only for names we have no link for)
+# (no on-lookup-failure key: UNKNOWN lookups with no link are always denied;
+#  a legacy ALLOW value in an old config is ignored with a deprecation warning)
 existing-account-policy: REQUIRE_PASSWORD_ONCE   # REQUIRE_PASSWORD_ONCE | DENY  (ADOPT dropped)
 handshake-timeout-seconds: 10
 # Verified premium players use their Mojang UUID instead of their offline UUID.

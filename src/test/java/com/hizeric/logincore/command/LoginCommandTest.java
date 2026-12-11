@@ -373,11 +373,14 @@ class LoginCommandTest {
     private static ConcurrentMap<String, Object> failuresOf(LoginCommand target) throws Exception {
         Field field = LoginCommand.class.getDeclaredField("failures");
         field.setAccessible(true);
-        return (ConcurrentMap<String, Object>) field.get(target);
+        Object tracker = field.get(target);
+        Field map = FailureTracker.class.getDeclaredField("failures");
+        map.setAccessible(true);
+        return (ConcurrentMap<String, Object>) map.get(tracker);
     }
 
     private static Object failureEntry(Instant firstAt) throws Exception {
-        Class<?> type = Class.forName(LoginCommand.class.getName() + "$Failures");
+        Class<?> type = Class.forName(FailureTracker.class.getName() + "$Failures");
         var constructor = type.getDeclaredConstructor(int.class, Instant.class);
         constructor.setAccessible(true);
         return constructor.newInstance(1, firstAt);

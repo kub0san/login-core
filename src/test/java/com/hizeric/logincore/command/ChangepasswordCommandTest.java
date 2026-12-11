@@ -164,6 +164,50 @@ class ChangepasswordCommandTest {
     }
 
     @Test
+    void sixthAttemptFromFreshIpIsRefusedEvenWithTheCorrectPassword() throws Exception {
+        state.authenticate(TestUuids.of("OfflineGuy"));
+        Recorder player = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
+
+        for (int attempt = 1; attempt <= 5; attempt++) {
+            command.onCommand(player.player(), null, "changepassword",
+                new String[]{"wrongold", "newsecret"});
+        }
+        assertEquals(1, player.kicks().size(), player.transcript());
+
+        Recorder freshIp = PasswordCommandTestSupport.player("OfflineGuy", "198.51.100.7");
+        assertTrue(command.onCommand(freshIp.player(), null, "changepassword",
+            new String[]{"secret12", "newsecret"}));
+
+        assertEquals(1, freshIp.kicks().size(), freshIp.transcript());
+        assertTrue(freshIp.kicks().get(0).contains("Too many failed password-change attempts"),
+            freshIp.kicks().toString());
+        assertTrue(storage.verifyPassword("OfflineGuy", "secret12").get(),
+            "the locked-out attempt must not change the password");
+        assertFalse(storage.verifyPassword("OfflineGuy", "newsecret").get());
+    }
+
+    @Test
+    void successfulChangeResetsTheNameCounter() throws Exception {
+        state.authenticate(TestUuids.of("OfflineGuy"));
+        Recorder player = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
+
+        for (int attempt = 0; attempt < 4; attempt++) {
+            command.onCommand(player.player(), null, "changepassword",
+                new String[]{"wrongold", "newsecret"});
+        }
+        assertTrue(command.onCommand(player.player(), null, "changepassword",
+            new String[]{"secret12", "newsecret"}));
+        assertTrue(player.said("password changed"), player.transcript());
+
+        // Fresh IP isolates the per-name counter (the per-IP counter is deliberately kept).
+        Recorder freshIp = PasswordCommandTestSupport.player("OfflineGuy", "198.51.100.9");
+        assertTrue(command.onCommand(freshIp.player(), null, "changepassword",
+            new String[]{"wrongold", "anothersecret"}));
+        assertTrue(freshIp.said("incorrect"), freshIp.transcript());
+        assertTrue(freshIp.kicks().isEmpty(), freshIp.kicks().toString());
+    }
+
+    @Test
     void wrongOldPasswordsFromDifferentNamesShareTheIpBudget() throws Exception {
         storage.registerPlayer("SecondGuy", "secret12").get();
         state.authenticate(TestUuids.of("OfflineGuy"));
@@ -307,11 +351,14 @@ class ChangepasswordCommandTest {
             throws Exception {
         Field field = ChangepasswordCommand.class.getDeclaredField(fieldName);
         field.setAccessible(true);
-        return (ConcurrentMap<String, Object>) field.get(target);
+        Object tracker = field.get(target);
+        Field map = FailureTracker.class.getDeclaredField("failures");
+        map.setAccessible(true);
+        return (ConcurrentMap<String, Object>) map.get(tracker);
     }
 
     private static Object failureEntry(Instant firstAt) throws Exception {
-        Class<?> type = Class.forName(ChangepasswordCommand.class.getName() + "$Failures");
+        Class<?> type = Class.forName(FailureTracker.class.getName() + "$Failures");
         var constructor = type.getDeclaredConstructor(int.class, Instant.class);
         constructor.setAccessible(true);
         return constructor.newInstance(1, firstAt);
