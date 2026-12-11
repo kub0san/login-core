@@ -1,0 +1,44 @@
+name: Bug report
+description: Report a bug in login-core
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Privacy warning
+
+        Before submitting, redact access tokens, credentials, private IPs, personal account information, and other sensitive data from logs and screenshots. Do not paste secrets, connection details, or identifying information into this issue.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened, and what did you expect to happen instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction-steps
+    attributes:
+      label: Reproduction steps
+      description: Steps to reproduce the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected behavior
+      description: What should have happened?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / screenshots (redacted)
+      description: Paste relevant logs or screenshots after removing tokens, credentials, private IPs, personal account information, and other sensitive data.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: login-core version, Paper version, Java version, and any relevant plugins (name and version only - no credentials or private addresses).
+    validations:
+      required: true
