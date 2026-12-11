@@ -31,14 +31,14 @@ class PlatformBaselineTest {
 
     @Test
     void ciWorkflowBuildsWithJava25() throws IOException {
-        var workflow = Path.of(".github/workflows/build.yml");
-        assertTrue(Files.exists(workflow), "CI workflow must exist at .github/workflows/build.yml");
+        var workflow = Path.of(".github/workflows/ci.yml");
+        assertTrue(Files.exists(workflow), "CI workflow must exist at .github/workflows/ci.yml");
         if (!Files.exists(workflow)) {
             return;
         }
         var content = Files.readString(workflow, StandardCharsets.UTF_8);
-        assertTrue(content.contains("clean check shadowJar"),
-                "CI workflow must run clean check shadowJar");
+        assertTrue(content.contains("./gradlew build"),
+                "CI workflow must run ./gradlew build");
         assertTrue(content.contains("java-version: '25'"),
                 "CI workflow must set up Java 25");
     }
