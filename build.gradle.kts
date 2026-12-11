@@ -18,7 +18,7 @@ base {
 }
 
 dependencies {
-    compileOnly("io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT")
+    compileOnly("io.papermc.paper:paper-api:26.3.build.273-stable")
     compileOnly("com.github.retrooper:packetevents-spigot:2.15.0")
     // Provided by the Paper server at runtime; compile-only so the log filter can type
     // against log4j-core (paper-api only brings log4j-api). Keep in step with Paper's bundle.
@@ -29,7 +29,7 @@ dependencies {
     // MockBukkit v26.3 is built against Paper 26.3 and refuses to boot on the 1.21.11
     // registry, so test code compiles and runs on 26.3 while the shipped plugin still
     // compiles against the 1.21.11 floor above.
-    testImplementation("io.papermc.paper:paper-api:26.3.build.200-stable")
+    testImplementation("io.papermc.paper:paper-api:26.3.build.273-stable")
     testImplementation("com.github.retrooper:packetevents-spigot:2.15.0")
     testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v26.3:4.124.0")
     testImplementation("org.apache.logging.log4j:log4j-core:2.24.1")
