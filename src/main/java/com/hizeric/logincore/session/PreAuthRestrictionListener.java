@@ -1,7 +1,12 @@
 package com.hizeric.logincore.session;
 
+import com.hizeric.logincore.auth.AuthService;
+import com.hizeric.logincore.bedrock.BedrockSettings;
+import com.hizeric.logincore.bedrock.BedrockSupport;
+import com.hizeric.logincore.events.LoginEvent;
 import com.hizeric.logincore.storage.Storage;
 import io.papermc.paper.event.player.AsyncChatEvent;
+import net.kyori.adventure.audience.Audience;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Bukkit;
@@ -88,6 +93,11 @@ public final class PreAuthRestrictionListener implements Listener {
     private final ConcurrentMap<String, Long> joinedAt = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, UUID> joinedUuids = new ConcurrentHashMap<>();
     private final Set<String> moveWarned = ConcurrentHashMap.newKeySet();
+    /** Bedrock form close/reshow count per player UUID for this join. */
+    private final ConcurrentMap<UUID, Integer> formReshows = new ConcurrentHashMap<>();
+    private final BedrockSupport bedrock;
+    private final BedrockSettings bedrockSettings;
+    private final AuthService authService;
     private volatile BukkitTask timeoutTask;
 
     /** Test seam: runs main-thread callbacks inline; production wiring passes a scheduling seam. */
@@ -97,12 +107,22 @@ public final class PreAuthRestrictionListener implements Listener {
 
     public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers,
                                       Consumer<Runnable> onMain) {
+        this(plugin, authState, storage, workers, onMain, BedrockSupport.DISABLED, null,
+            BedrockSettings.disabled());
+    }
+
+    public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers,
+                                      Consumer<Runnable> onMain, BedrockSupport bedrock,
+                                      AuthService authService, BedrockSettings bedrockSettings) {
         this.plugin = plugin;
         this.authState = authState;
         this.storage = storage;
         this.accountCookie = new AccountCookie(plugin);
         this.workers = workers;
         this.onMain = onMain;
+        this.bedrock = bedrock != null ? bedrock : BedrockSupport.DISABLED;
+        this.authService = authService;
+        this.bedrockSettings = bedrockSettings != null ? bedrockSettings : BedrockSettings.disabled();
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
@@ -192,6 +212,10 @@ public final class PreAuthRestrictionListener implements Listener {
     }
 
     private void showPrompt(Player player, String name, boolean registered) {
+        if (bedrockSettings.enabled() && bedrock.isBedrock(player.getUniqueId())) {
+            showBedrockPrompt(player, name, registered);
+            return;
+        }
         if (!AccountDialogs.isSupported() || !AccountDialogs.canBuild() || !AccountDialogs.canShow()) {
             return;
         }
@@ -200,12 +224,138 @@ public final class PreAuthRestrictionListener implements Listener {
                 if (!player.isOnline() || !joinedAt.containsKey(name) || !isRestricted(player)) {
                     return;
                 }
-                var dialog = registered
-                    ? AccountDialogs.buildLoginDialog()
-                    : AccountDialogs.buildRegisterDialog();
+                io.papermc.paper.dialog.Dialog dialog = buildJavaDialog(player, registered);
                 AccountDialogs.show(player, dialog);
-            } catch (RuntimeException ex) {
+            } catch (RuntimeException | LinkageError ex) {
                 plugin.getLogger().warning("Could not show account dialog for " + name + ": " + ex.getMessage());
+            }
+        });
+    }
+
+    /**
+     * Java dialog with a direct {@link AuthService} callback (no dispatched command, so the
+     * password never reaches the server log). Falls back to the command-template dialog if the
+     * callback API cannot be linked or built on this runtime.
+     */
+    private io.papermc.paper.dialog.Dialog buildJavaDialog(Player player, boolean registered) {
+        if (authService == null) {
+            return registered ? AccountDialogs.buildLoginDialog() : AccountDialogs.buildRegisterDialog();
+        }
+        try {
+            UUID playerId = player.getUniqueId();
+            var callback = new io.papermc.paper.registry.data.dialog.action.DialogActionCallback() {
+                @Override
+                public void accept(io.papermc.paper.dialog.DialogResponseView view, Audience audience) {
+                    if (!(audience instanceof Player responder)
+                            || !playerId.equals(responder.getUniqueId())) {
+                        return;
+                    }
+                    String password = view.getText("password");
+                    if (password == null) {
+                        return;
+                    }
+                    // Cheap bookkeeping here; AuthService hops to the worker pool for all I/O.
+                    if (registered) {
+                        authService.submitLogin(player, password);
+                    } else {
+                        authService.submitRegister(player, password, view.getText("confirm"));
+                    }
+                }
+            };
+            return registered
+                ? AccountDialogs.buildLoginDialog(callback)
+                : AccountDialogs.buildRegisterDialog(callback);
+        } catch (RuntimeException | LinkageError ex) {
+            plugin.getLogger().warning("Dialog callback unavailable; falling back to command dialog: "
+                + ex.getMessage());
+            return registered ? AccountDialogs.buildLoginDialog() : AccountDialogs.buildRegisterDialog();
+        }
+    }
+
+    private void showBedrockPrompt(Player player, String name, boolean registered) {
+        UUID playerId = player.getUniqueId();
+        // TRUSTED mode: a Floodgate-linked account (linked-only was validated at startup) needs no
+        // password. Runtime semantics of Floodgate linking are UNVERIFIED without a Geyser lane.
+        if (bedrockSettings.trustedMode() && bedrock.isLinked(playerId)) {
+            onMain.accept(() -> {
+                if (player.isOnline() && joinedAt.containsKey(name) && isRestricted(player)) {
+                    formReshows.remove(playerId);
+                    authState.authenticate(playerId);
+                    plugin.getServer().getPluginManager().callEvent(new LoginEvent(player));
+                }
+            });
+            return;
+        }
+        if (!bedrockSettings.forms() || authService == null) {
+            sendTextPrompt(player, registered);
+            return;
+        }
+        onMain.accept(() -> {
+            try {
+                if (!player.isOnline() || !joinedAt.containsKey(name) || !isRestricted(player)) {
+                    return;
+                }
+                boolean sent = bedrock.sendAuthForm(player, registered,
+                    submission -> submitBedrockForm(player, registered, submission),
+                    () -> onBedrockFormClosed(player, name, registered));
+                if (!sent) {
+                    sendTextPrompt(player, registered);
+                }
+            } catch (RuntimeException ex) {
+                plugin.getLogger().warning("Could not send Bedrock auth form for " + name + ": " + ex.getMessage());
+                sendTextPrompt(player, registered);
+            }
+        });
+    }
+
+    private void submitBedrockForm(Player player, boolean registered, BedrockSupport.Submission submission) {
+        formReshows.remove(player.getUniqueId());
+        if (authService == null || submission == null) {
+            sendTextPrompt(player, registered);
+            return;
+        }
+        if (registered) {
+            authService.submitLogin(player, submission.password());
+        } else {
+            authService.submitRegister(player, submission.password(), submission.confirm());
+        }
+    }
+
+    /** Form callbacks may arrive off the main thread: only count here, reshow via the scheduler. */
+    private void onBedrockFormClosed(Player player, String name, boolean registered) {
+        UUID playerId = player.getUniqueId();
+        int closed = formReshows.merge(playerId, 1, Integer::sum);
+        if (closed > bedrockSettings.reshowLimit()) {
+            formReshows.remove(playerId);
+            sendTextPrompt(player, registered);
+            return;
+        }
+        try {
+            if (plugin.isEnabled()) {
+                Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                    if (player.isOnline() && joinedAt.containsKey(name) && isRestricted(player)) {
+                        showBedrockPrompt(player, name, registered);
+                    }
+                }, 20L);
+            } else {
+                onMain.accept(() -> {
+                    if (player.isOnline() && isRestricted(player)) {
+                        showBedrockPrompt(player, name, registered);
+                    }
+                });
+            }
+        } catch (RuntimeException ex) {
+            plugin.getLogger().warning("Could not reshow Bedrock auth form for " + name + ": " + ex.getMessage());
+            sendTextPrompt(player, registered);
+        }
+    }
+
+    private void sendTextPrompt(Player player, boolean registered) {
+        onMain.accept(() -> {
+            if (player.isOnline() && isRestricted(player)) {
+                player.sendMessage(MINI_MESSAGE.deserialize(registered
+                    ? "<yellow>Log in with /login <password>"
+                    : "<yellow>Register with /register <password> <password>"));
             }
         });
     }
@@ -237,6 +387,9 @@ public final class PreAuthRestrictionListener implements Listener {
         joinedAt.remove(name);
         joinedUuids.remove(name);
         moveWarned.remove(name);
+        if (uuid != null) {
+            formReshows.remove(uuid);
+        }
         authState.logout(uuid);
         if (joinedAt.isEmpty() && timeoutTask != null) {
             timeoutTask.cancel();

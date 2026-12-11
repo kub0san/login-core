@@ -2,6 +2,8 @@ package com.hizeric.logincore.handshake;
 
 import com.github.retrooper.packetevents.PacketEvents;
 import com.github.retrooper.packetevents.event.PacketListenerCommon;
+import com.hizeric.logincore.bedrock.BedrockSettings;
+import com.hizeric.logincore.bedrock.BedrockSupport;
 import com.hizeric.logincore.mojang.MojangClient;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.storage.Storage;
@@ -37,13 +39,22 @@ public final class PremiumHandshakeSupport implements PremiumSupport {
     public static PremiumSupport create(JavaPlugin plugin, Storage storage,
                                         VerifiedSessions verifiedSessions, MojangClient mojang,
                                         ExecutorService workers, LoginMetrics loginMetrics) {
+        return create(plugin, storage, verifiedSessions, mojang, workers, loginMetrics,
+            BedrockSupport.DISABLED, BedrockSettings.disabled());
+    }
+
+    public static PremiumSupport create(JavaPlugin plugin, Storage storage,
+                                        VerifiedSessions verifiedSessions, MojangClient mojang,
+                                        ExecutorService workers, LoginMetrics loginMetrics,
+                                        BedrockSupport bedrock, BedrockSettings bedrockSettings) {
         if (plugin == null || PacketEvents.getAPI() == null || !PacketEvents.getAPI().isInitialized()) {
             return new NoOpPremiumSupport();
         }
         try {
             EncryptionKeys encryptionKeys = new EncryptionKeys();
             PremiumLoginListener listener = new PremiumLoginListener(
-                plugin, storage, verifiedSessions, mojang, workers, encryptionKeys, loginMetrics);
+                plugin, storage, verifiedSessions, mojang, workers, encryptionKeys, loginMetrics,
+                bedrock, bedrockSettings);
             return new PremiumHandshakeSupport(plugin, listener);
         } catch (GeneralSecurityException | RuntimeException ex) {
             plugin.getLogger().warning("Could not initialize premium login support: " + ex.getMessage());

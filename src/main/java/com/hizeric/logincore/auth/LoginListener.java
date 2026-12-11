@@ -1,5 +1,6 @@
 package com.hizeric.logincore.auth;
 
+import com.hizeric.logincore.bedrock.BedrockSupport;
 import com.hizeric.logincore.events.LoginEvent;
 import com.hizeric.logincore.events.RegisterEvent;
 import com.hizeric.logincore.mojang.MojangClient;
@@ -71,12 +72,33 @@ public final class LoginListener implements Listener {
     private final boolean stableOfflineUuid;
     private final String identityConflictMessage;
     private final String accountConflictMessage;
+    private final BedrockSupport bedrock;
+    private final boolean bedrockEnabled;
 
     /** Production wiring: LoginCore supplies the effective (Q7-reconciled) config toggles. */
     public LoginListener(Plugin plugin, AuthState authState, Storage storage,
                                VerifiedSessions verifiedSessions, Consumer<String> onVerifiedLogin,
                                boolean migrationEnabled, boolean cookieEnabled) {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin);
+        this.migrationEnabled = migrationEnabled;
+        this.cookieEnabled = cookieEnabled;
+    }
+
+    /** Production wiring with the Bedrock seam (B4 profile early-return). */
+    public LoginListener(Plugin plugin, AuthState authState, Storage storage,
+                               VerifiedSessions verifiedSessions, Consumer<String> onVerifiedLogin,
+                               boolean migrationEnabled, boolean cookieEnabled,
+                               BedrockSupport bedrock, boolean bedrockEnabled) {
+        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin,
+            name -> storage.setLoggedIn(name).join(),
+            name -> storage.isRegistered(name).join(),
+            (name, password) -> {
+                if (!storage.registerPlayer(name, password).join()) {
+                    return false;
+                }
+                storage.setLoggedIn(name).join();
+                return true;
+            }, bukkitBanCheck(plugin), mainThreadExecutor(plugin), bedrock, bedrockEnabled);
         this.migrationEnabled = migrationEnabled;
         this.cookieEnabled = cookieEnabled;
     }
@@ -112,6 +134,15 @@ public final class LoginListener implements Listener {
                         Consumer<String> onVerifiedLogin, Consumer<String> grant,
                         Predicate<String> isRegistered, BiPredicate<String, String> register,
                         BiPredicate<String, InetAddress> isBanned, Consumer<Runnable> onMain) {
+        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, isRegistered, register,
+            isBanned, onMain, BedrockSupport.DISABLED, false);
+    }
+
+    LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
+                        Consumer<String> onVerifiedLogin, Consumer<String> grant,
+                        Predicate<String> isRegistered, BiPredicate<String, String> register,
+                        BiPredicate<String, InetAddress> isBanned, Consumer<Runnable> onMain,
+                        BedrockSupport bedrock, boolean bedrockEnabled) {
         this.plugin = plugin;
         this.usePremiumUuid = plugin.getConfig().getBoolean("use-premium-uuid", true);
         this.stableOfflineUuid = plugin.getConfig().getBoolean("stable-offline-uuid", true);
@@ -127,6 +158,8 @@ public final class LoginListener implements Listener {
         this.register = register;
         this.isBanned = isBanned;
         this.onMain = onMain;
+        this.bedrock = bedrock != null ? bedrock : BedrockSupport.DISABLED;
+        this.bedrockEnabled = bedrockEnabled;
         this.onlinePlayerLookup = bukkitOnlinePlayerLookup(plugin);
     }
 
@@ -201,6 +234,11 @@ public final class LoginListener implements Listener {
     }
 
     private void resolveLoginProfile(AsyncPlayerPreLoginEvent event) {
+        // Bedrock (B4): keep Floodgate's profile and UUID as the account key. Floodgate linking
+        // depends on its own UUID, so never substitute an offline or premium UUID here.
+        if (bedrockEnabled && bedrock.isBedrock(event.getUniqueId())) {
+            return;
+        }
         Optional<VerifiedSession> pending = verifiedSessions.find(event.getName(), event.getAddress());
         Optional<UUID> premiumUuid = pending.flatMap(session -> session.playerUuid(usePremiumUuid));
         if (premiumUuid.isPresent()) {

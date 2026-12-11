@@ -14,7 +14,7 @@ import java.util.function.Supplier;
  */
 public final class FailureTracker {
 
-    static final int MAX_FAILURES = 5;
+    public static final int MAX_FAILURES = 5;
     static final Duration WINDOW = Duration.ofSeconds(60);
     private static final int FAILURES_SWEEP_THRESHOLD = 128;
 

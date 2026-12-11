@@ -53,8 +53,10 @@ is compiled into, shaded into, or redistributed with the login-core (plugin name
 
 | Component | Version | Licence | How it is used |
 |---|---|---|---|
-| [PacketEvents](https://github.com/retrooper/packetevents) (`packetevents-spigot`) | 2.14.0 | GPL-3.0 | Installed as a separate server plugin. login-core (plugin name `LoginCore`) calls its login-phase packet listeners and wrappers. Not bundled. |
-| [Paper API](https://papermc.io/) (`paper-api`) | 26.3 | See [PaperMC's licence](https://papermc.io/license) | Server API: plugin lifecycle, events, player profiles. |
+| [PacketEvents](https://github.com/retrooper/packetevents) (`packetevents-spigot`) | 2.15.0 | GPL-3.0 | Installed as a separate server plugin. login-core (plugin name `LoginCore`) calls its login-phase packet listeners and wrappers. Not bundled. |
+| [Paper API](https://papermc.io/) (`paper-api`) | 1.21.11 (shipped compile floor; 26.3 test lane) | See [PaperMC's licence](https://papermc.io/license) | Server API: plugin lifecycle, events, player profiles. |
+| [Floodgate](https://github.com/GeyserMC/Floodgate) (`org.geysermc.floodgate:api`) | 2.2.x (upstream publishes snapshot builds only; no release artifact exists) | MIT | Optional server plugin (`softdepend: [floodgate]`). When installed, login-core calls its API reflectively for Bedrock detection/forms; nothing is bundled or linked at compile time. |
+| [Cumulus](https://github.com/GeyserMC/Cumulus) (`org.geysermc.cumulus:cumulus`) | 1.1.2 (runtime version inside Floodgate) | MIT | Bedrock form API, reached reflectively through Floodgate when a Bedrock auth form is sent. Not bundled. |
 | Gson | provided by server | Apache-2.0 | JSON parsing for Mojang responses. |
 | Netty | provided by server | Apache-2.0 | Cipher handlers installed into the login channel pipeline. |
 

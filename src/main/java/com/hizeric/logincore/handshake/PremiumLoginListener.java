@@ -13,6 +13,8 @@ import com.github.retrooper.packetevents.wrapper.login.server.WrapperLoginServer
 import com.github.retrooper.packetevents.wrapper.login.server.WrapperLoginServerEncryptionRequest;
 import io.netty.channel.Channel;
 import net.kyori.adventure.text.minimessage.MiniMessage;
+import com.hizeric.logincore.bedrock.BedrockSettings;
+import com.hizeric.logincore.bedrock.BedrockSupport;
 import com.hizeric.logincore.decision.LoginDecisionEngine;
 import com.hizeric.logincore.mojang.LookupResult;
 import com.hizeric.logincore.mojang.MojangClient;
@@ -68,10 +70,22 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
     private final boolean shadowMode;
     private final String existingAccountPolicy;
     private final Map<String, String> messages;
+    private final BedrockSupport bedrock;
+    private final BedrockSettings bedrockSettings;
+    /** Test seam: remote-IP source for the Bedrock bypass; production reads the channel address. */
+    java.util.function.Function<PacketReceiveEvent, String> remoteIpResolver;
 
     public PremiumLoginListener(JavaPlugin plugin, Storage storage,
                                 VerifiedSessions verifiedSessions, MojangClient mojang,
                                 ExecutorService workers, EncryptionKeys encryptionKeys, LoginMetrics metrics) {
+        this(plugin, storage, verifiedSessions, mojang, workers, encryptionKeys, metrics,
+            BedrockSupport.DISABLED, BedrockSettings.disabled());
+    }
+
+    public PremiumLoginListener(JavaPlugin plugin, Storage storage,
+                                VerifiedSessions verifiedSessions, MojangClient mojang,
+                                ExecutorService workers, EncryptionKeys encryptionKeys, LoginMetrics metrics,
+                                BedrockSupport bedrock, BedrockSettings bedrockSettings) {
         this.plugin = plugin;
         this.storage = storage;
         this.verifiedSessions = verifiedSessions;
@@ -96,6 +110,8 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             }
         }
         this.messages = Map.copyOf(snapshot);
+        this.bedrock = bedrock != null ? bedrock : BedrockSupport.DISABLED;
+        this.bedrockSettings = bedrockSettings != null ? bedrockSettings : BedrockSettings.disabled();
     }
 
     @Override
@@ -120,6 +136,17 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
     private void handleLoginStart(PacketReceiveEvent event) {
         WrapperLoginClientLoginStart packet = new WrapperLoginClientLoginStart(event);
         String name = packet.getUsername();
+        // Bedrock bypass (B3): a Floodgate-verified login from a trusted Geyser address skips the
+        // Java name/premium checks entirely (Floodgate completes its own login downstream). The
+        // packet is NOT cancelled and no attempt is created. All three conditions are required;
+        // anything else falls through to the normal path below.
+        if (bedrockLoginAccepted(bedrock, bedrockSettings, packet.getPlayerUUID().orElse(null), name,
+                remoteIp(event))) {
+            if (debug) {
+                plugin.getLogger().info("Accepted Bedrock login for " + name + " via Floodgate bypass");
+            }
+            return;
+        }
         if (name == null || !VALID_NAME.matcher(name).matches()) {
             // Never forward an invalid name: cancel it here and disconnect without reserving capacity.
             event.setCancelled(true);
@@ -177,6 +204,39 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         } catch (RejectedExecutionException ex) {
             plugin.getLogger().warning("Login worker queue is full; rejecting connection for " + name);
             disconnect(attempt, "throttled");
+        }
+    }
+
+    /**
+     * The B3 forgery matrix in one pure predicate: feature enabled, connection from a trusted
+     * Geyser address, and Floodgate confirms this exact UUID+name pair. No inspecting the UUID
+     * shape or the name prefix — both are client-controlled at LOGIN_START.
+     */
+    static boolean bedrockLoginAccepted(BedrockSupport bedrock, BedrockSettings settings,
+                                        UUID uuidHint, String loginName, String remoteIp) {
+        if (bedrock == null || settings == null || !settings.enabled()
+                || uuidHint == null || loginName == null || remoteIp == null) {
+            return false;
+        }
+        if (!settings.isTrustedAddress(remoteIp)) {
+            return false;
+        }
+        return bedrock.matchesLogin(uuidHint, loginName);
+    }
+
+    private String remoteIp(PacketReceiveEvent event) {
+        if (remoteIpResolver != null) {
+            return remoteIpResolver.apply(event);
+        }
+        try {
+            InetSocketAddress address = event.getUser().getAddress();
+            if (address == null) {
+                return null;
+            }
+            return RateBudget.normalizeIp(address.getAddress() == null
+                ? address.getHostString() : address.getAddress().getHostAddress());
+        } catch (RuntimeException ex) {
+            return null;
         }
     }
 

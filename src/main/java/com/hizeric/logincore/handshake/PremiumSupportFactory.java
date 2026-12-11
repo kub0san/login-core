@@ -1,5 +1,7 @@
 package com.hizeric.logincore.handshake;
 
+import com.hizeric.logincore.bedrock.BedrockSettings;
+import com.hizeric.logincore.bedrock.BedrockSupport;
 import com.hizeric.logincore.mojang.MojangClient;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.storage.Storage;
@@ -21,14 +23,24 @@ public final class PremiumSupportFactory {
     public static PremiumSupport create(JavaPlugin plugin, Storage storage,
                                         VerifiedSessions verifiedSessions, MojangClient mojang,
                                         ExecutorService workers, LoginMetrics loginMetrics) {
+        return create(plugin, storage, verifiedSessions, mojang, workers, loginMetrics,
+            BedrockSupport.DISABLED, BedrockSettings.disabled());
+    }
+
+    public static PremiumSupport create(JavaPlugin plugin, Storage storage,
+                                        VerifiedSessions verifiedSessions, MojangClient mojang,
+                                        ExecutorService workers, LoginMetrics loginMetrics,
+                                        BedrockSupport bedrock, BedrockSettings bedrockSettings) {
         try {
             if (Bukkit.getPluginManager().getPlugin("packetevents") == null) {
                 return new NoOpPremiumSupport();
             }
             Method create = Class.forName("com.hizeric.logincore.handshake.PremiumHandshakeSupport")
                 .getMethod("create", JavaPlugin.class, Storage.class, VerifiedSessions.class,
-                    MojangClient.class, ExecutorService.class, LoginMetrics.class);
-            Object result = create.invoke(null, plugin, storage, verifiedSessions, mojang, workers, loginMetrics);
+                    MojangClient.class, ExecutorService.class, LoginMetrics.class,
+                    BedrockSupport.class, BedrockSettings.class);
+            Object result = create.invoke(null, plugin, storage, verifiedSessions, mojang, workers,
+                loginMetrics, bedrock, bedrockSettings);
             if (result instanceof PremiumSupport support) {
                 return support;
             }

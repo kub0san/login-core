@@ -17,6 +17,22 @@ migration-enabled: true
 # Client-stored account cookie used to recognize a returning cracked player after eviction.
 cookie-enabled: true
 debug: false
+bedrock:
+  # Bedrock (Geyser + Floodgate) support. Disabled by default: enable only when Floodgate is
+  # installed and Geyser runs on a trusted host listed below.
+  enabled: false
+  # PASSWORD (default) or TRUSTED. TRUSTED (Floodgate-linked players skip the password) is honoured
+  # only when linked-only is true; otherwise startup warns and falls back to PASSWORD.
+  auth-mode: PASSWORD
+  linked-only: true
+  # Remote addresses allowed to use the Floodgate LOGIN_START bypass. Loopback only by default
+  # (Geyser on the same host/JVM). List your Geyser host address for a standalone Geyser.
+  trusted-addresses: ["127.0.0.1", "::1"]
+  # Send Cumulus auth forms to Bedrock players. Note: Cumulus password inputs are NOT masked on
+  # Bedrock clients. Set false to use text /login and /register prompts only.
+  forms: true
+  # How often a closed Bedrock auth form is reshown before falling back to the text prompt.
+  reshow-limit: 5
 security:
   # Restore-token (account cookie) lifetime, e.g. 7d, 168h, 30m. Server-side expiry in restore_tokens.
   cookie-ttl: 7d
