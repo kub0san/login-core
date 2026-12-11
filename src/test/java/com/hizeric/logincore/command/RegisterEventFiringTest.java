@@ -3,6 +3,7 @@ package com.hizeric.logincore.command;
 import com.hizeric.logincore.TestPlugin;
 import com.hizeric.logincore.command.PasswordCommandTestSupport.Recorder;
 import com.hizeric.logincore.events.RegisterEvent;
+import com.hizeric.logincore.mojang.LookupResult;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
 import org.bukkit.event.Event;
@@ -29,10 +30,9 @@ class RegisterEventFiringTest {
     @BeforeEach
     void setUp() throws Exception {
         storage = new Storage(temporaryDirectory.resolve("register-event.db"));
+        // SHADOW looks names up since #15 and refuses only confirmed PREMIUM; NOT_PREMIUM registers.
         command = new RegisterCommand(TestPlugin.create(), Runnable::run, storage, new AuthState(), "SHADOW",
-            (name, ip) -> {
-                throw new AssertionError("SHADOW mode must not look up names");
-            }, PasswordCommandTestSupport.permissiveBudget());
+            (name, ip) -> LookupResult.notPremium(), PasswordCommandTestSupport.permissiveBudget());
     }
 
     @AfterEach

@@ -372,7 +372,8 @@ public final class LoginCore extends JavaPlugin {
             getCommand("register").setTabCompleter(registerCommand);
             getCommand("changepassword").setExecutor(changepasswordCommand);
             getCommand("changepassword").setTabCompleter(changepasswordCommand);
-            ClaimCommand claimCommand = new ClaimCommand(this, workers, storage, authState, authBudget, onMain, failureTracker);
+            ClaimCommand claimCommand = new ClaimCommand(this, workers, storage, authState, authBudget, onMain,
+                failureTracker, getConfig().getString("mode", "ENFORCE"), (name, ip) -> mojang.lookupName(name, ip));
             getCommand("claim").setExecutor(claimCommand);
             getCommand("claim").setTabCompleter(claimCommand);
             PreAuthRestrictionListener preAuth = new PreAuthRestrictionListener(this, authState, storage, workers, onMain,

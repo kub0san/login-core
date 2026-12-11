@@ -1,5 +1,6 @@
 package com.hizeric.logincore.command;
 
+import com.hizeric.logincore.mojang.LookupResult;
 import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
@@ -24,6 +25,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 
@@ -31,7 +33,9 @@ import java.util.logging.Level;
  * Authenticated offline rename: /claim <old-username> <password>. Verifies the old account
  * password, transfers the account and stable offline UUID to the current name, then kicks so
  * Paper reconstructs the player with the original UUID on reconnect. Never authenticates the
- * temporary (new-name) session in place.
+ * temporary (new-name) session in place. After password proof, the current name is gated
+ * exactly like /register (#15): ENFORCE requires confirmed NOT_PREMIUM, SHADOW refuses only
+ * a confirmed PREMIUM.
  */
 public final class ClaimCommand implements CommandExecutor, TabCompleter {
 
@@ -45,15 +49,25 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
     private final Consumer<Runnable> onMain;
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
     private final FailureTracker failures;
+    private final String mode;
+    private final BiFunction<String, String, LookupResult> nameLookup;
     private final Set<UUID> inFlight = ConcurrentHashMap.newKeySet();
 
     public ClaimCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
                         RateBudget rateBudget, Consumer<Runnable> onMain) {
-        this(plugin, workers, storage, authState, rateBudget, onMain, new FailureTracker());
+        this(plugin, workers, storage, authState, rateBudget, onMain, new FailureTracker(),
+            "ENFORCE", (name, ip) -> LookupResult.notPremium());
     }
 
     public ClaimCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
                         RateBudget rateBudget, Consumer<Runnable> onMain, FailureTracker failures) {
+        this(plugin, workers, storage, authState, rateBudget, onMain, failures,
+            "ENFORCE", (name, ip) -> LookupResult.notPremium());
+    }
+
+    public ClaimCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
+                        RateBudget rateBudget, Consumer<Runnable> onMain, FailureTracker failures,
+                        String mode, BiFunction<String, String, LookupResult> nameLookup) {
         this.plugin = plugin;
         this.workers = workers;
         this.storage = storage;
@@ -61,6 +75,8 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
         this.rateBudget = rateBudget;
         this.onMain = onMain;
         this.failures = failures;
+        this.mode = mode;
+        this.nameLookup = nameLookup;
     }
 
     @Override
@@ -88,7 +104,8 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
             message(sender, "<red>Invalid input.");
             return true;
         }
-        if (!rateBudget.tryAcquireBoth(remoteIp(player))) {
+        String ip = remoteIp(player);
+        if (!rateBudget.tryAcquireBoth(ip)) {
             if (playerId != null) inFlight.remove(playerId);
             message(sender, "<red>Too many attempts. Please wait a moment.");
             return true;
@@ -96,7 +113,7 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
         // Capture the name here (command thread); the worker must not read Bukkit player state.
         String currentName = player.getName();
         try {
-            workers.execute(() -> claim(sender, player, playerId, currentName, args[0].trim(), args[1]));
+            workers.execute(() -> claim(sender, player, playerId, currentName, args[0].trim(), args[1], ip));
         } catch (RejectedExecutionException ex) {
             if (playerId != null) inFlight.remove(playerId);
             message(sender, "<red>Server is busy. Please try again.");
@@ -110,7 +127,7 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
     }
 
     private void claim(CommandSender sender, Player player, UUID playerId, String currentName,
-                       String oldName, String password) {
+                       String oldName, String password, String ip) {
         try {
             if (oldName.toLowerCase(Locale.ROOT).equals(currentName.toLowerCase(Locale.ROOT))) {
                 onMain.accept(() -> message(sender, "<red>Your current name is already that account's name."));
@@ -130,6 +147,18 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
             if (!await(storage.verifyPassword(oldName, password))) {
                 failures.recordFailure(oldKey);
                 // One generic reply for wrong password and no such account: no enumeration.
+                onMain.accept(() -> message(sender, "<red>" + CLAIM_FAILED));
+                return;
+            }
+            // Same current-name gate /register applies (#15): ENFORCE requires a confirmed
+            // NOT_PREMIUM, SHADOW refuses only a confirmed PREMIUM. Runs after the lockout
+            // check and password proof above, so locked-out/unauthenticated attempts never
+            // spend Mojang lookup budget; refusals reuse CLAIM_FAILED (no premium leak).
+            LookupResult lookup = nameLookup == null ? null : nameLookup.apply(currentName, ip);
+            boolean refused = "SHADOW".equalsIgnoreCase(mode)
+                ? lookup != null && lookup.isPremium()
+                : lookup == null || !lookup.isNotPremium();
+            if (refused) {
                 onMain.accept(() -> message(sender, "<red>" + CLAIM_FAILED));
                 return;
             }

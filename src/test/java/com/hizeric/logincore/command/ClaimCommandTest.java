@@ -2,6 +2,7 @@ package com.hizeric.logincore.command;
 
 import com.hizeric.logincore.TestPlugin;
 import com.hizeric.logincore.command.PasswordCommandTestSupport.Recorder;
+import com.hizeric.logincore.mojang.LookupResult;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
 import org.junit.jupiter.api.AfterEach;
@@ -10,6 +11,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -34,6 +38,27 @@ class ClaimCommandTest {
     @AfterEach
     void tearDown() {
         storage.close();
+    }
+
+    private ClaimCommand claimWithLookup(String mode, BiFunction<String, String, LookupResult> lookup) {
+        return new ClaimCommand(TestPlugin.create(), Runnable::run, storage, new AuthState(),
+            PasswordCommandTestSupport.permissiveBudget(), Runnable::run, new FailureTracker(), mode, lookup);
+    }
+
+    private void assertClaimRefused(Recorder player) throws Exception {
+        assertEquals(1, player.messages().size(), player.transcript());
+        assertEquals("Claim failed. Check the old name and password.", player.messages().get(0),
+            "lookup refusals use the generic claim message and must not leak premium existence");
+        assertTrue(player.kicks().isEmpty(), player.kicks().toString());
+        assertTrue(storage.isRegistered("OldGuy").get(), "a refused claim must not transfer the account");
+        assertFalse(storage.isRegistered("NewGuy").get(), "a refused claim must not register the current name");
+    }
+
+    private void assertClaimTransferred(Recorder player) throws Exception {
+        assertEquals(1, player.kicks().size(), player.transcript());
+        assertTrue(player.kicks().get(0).contains("Identity claimed"), player.kicks().toString());
+        assertFalse(storage.isRegistered("OldGuy").get());
+        assertTrue(storage.isRegistered("NewGuy").get());
     }
 
     @Test
@@ -73,6 +98,94 @@ class ClaimCommandTest {
         assertTrue(freshIp.kicks().isEmpty(), freshIp.kicks().toString());
         assertTrue(storage.isRegistered("OldGuy").get(), "the locked-out claim must not transfer");
         assertFalse(storage.isRegistered("NewGuy").get());
+    }
+
+    // Issue #15: /claim must gate the CURRENT name by mode, like /register gates its name.
+    // The old-name PREMIUM check and local storage state alone let a primed OFFLINE squat
+    // transfer onto a premium name.
+
+    @Test
+    void enforceClaimOntoConfirmedPremiumCurrentNameIsRefused() throws Exception {
+        ClaimCommand gated = claimWithLookup("ENFORCE",
+            (name, ip) -> LookupResult.premium(UUID.randomUUID(), "NewGuy"));
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+
+        assertTrue(gated.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+
+        assertClaimRefused(player);
+    }
+
+    @Test
+    void enforceClaimOntoUnknownCurrentNameIsRefused() throws Exception {
+        ClaimCommand gated = claimWithLookup("ENFORCE", (name, ip) -> LookupResult.unknown("timeout"));
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+
+        assertTrue(gated.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+
+        assertClaimRefused(player);
+    }
+
+    @Test
+    void enforceClaimOntoConfirmedNotPremiumCurrentNameSucceeds() throws Exception {
+        ClaimCommand gated = claimWithLookup("ENFORCE", (name, ip) -> LookupResult.notPremium());
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+
+        assertTrue(gated.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+
+        assertClaimTransferred(player);
+    }
+
+    @Test
+    void shadowClaimOntoConfirmedPremiumCurrentNameIsRefused() throws Exception {
+        ClaimCommand gated = claimWithLookup("SHADOW",
+            (name, ip) -> LookupResult.premium(UUID.randomUUID(), "NewGuy"));
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+
+        assertTrue(gated.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+
+        assertClaimRefused(player);
+    }
+
+    @Test
+    void shadowClaimOntoUnknownCurrentNameSucceeds() throws Exception {
+        // SHADOW never blocks on uncertainty: only a confirmed PREMIUM current name is refused.
+        ClaimCommand gated = claimWithLookup("SHADOW", (name, ip) -> LookupResult.unknown("timeout"));
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+
+        assertTrue(gated.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+
+        assertClaimTransferred(player);
+    }
+
+    @Test
+    void shadowClaimOntoConfirmedNotPremiumCurrentNameSucceeds() throws Exception {
+        ClaimCommand gated = claimWithLookup("SHADOW", (name, ip) -> LookupResult.notPremium());
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+
+        assertTrue(gated.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+
+        assertClaimTransferred(player);
+    }
+
+    @Test
+    void lockedOutClaimDoesNotBurnLookupBudget() throws Exception {
+        // Ordering: the lockout check (and password proof) run before the Mojang lookup, so a
+        // locked-out or wrong-password attempt never spends lookup budget on the current name.
+        AtomicInteger lookups = new AtomicInteger();
+        ClaimCommand gated = claimWithLookup("ENFORCE", (name, ip) -> {
+            lookups.incrementAndGet();
+            return LookupResult.notPremium();
+        });
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+        for (int attempt = 0; attempt < 5; attempt++) {
+            gated.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "wrongpass"});
+        }
+        assertEquals(0, lookups.get(), "wrong-password attempts must not reach the name lookup");
+
+        Recorder freshIp = PasswordCommandTestSupport.player("NewGuy", "198.51.100.7");
+        assertTrue(gated.onCommand(freshIp.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+        assertEquals(0, lookups.get(), "a locked-out claim must not reach the name lookup");
+        assertClaimRefused(freshIp);
     }
 
     @Test

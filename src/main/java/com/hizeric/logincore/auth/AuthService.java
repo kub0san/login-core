@@ -307,15 +307,23 @@ public final class AuthService {
             // Bedrock names carry the Floodgate prefix, so a Mojang lookup can never classify them;
             // Floodgate verification at login is the identity proof. Classify OFFLINE directly.
             boolean bedrock = bedrockPlayer.test(player.getUniqueId());
-            boolean needsOfflineClassification = bedrock
-                || ("ENFORCE".equalsIgnoreCase(mode) && !"OFFLINE".equalsIgnoreCase(classification));
-            if (needsOfflineClassification && !bedrock) {
-                LookupResult result = nameLookup.apply(name, remoteIp(player));
-                if (result == null || !result.isNotPremium()) {
+            boolean alreadyOffline = "OFFLINE".equalsIgnoreCase(classification);
+            boolean enforceLookup = "ENFORCE".equalsIgnoreCase(mode) && !alreadyOffline;
+            // #15: SHADOW also looks the name up, but refuses only a confirmed PREMIUM —
+            // UNKNOWN/NOT_PREMIUM register as trial accounts (no classification committed).
+            boolean shadowLookup = "SHADOW".equalsIgnoreCase(mode) && !alreadyOffline;
+            boolean needsOfflineClassification = bedrock || enforceLookup;
+            if (!bedrock && (enforceLookup || shadowLookup)) {
+                LookupResult result = nameLookup == null ? null : nameLookup.apply(name, remoteIp(player));
+                if (enforceLookup && (result == null || !result.isNotPremium())) {
                     String denial = result != null && result.isPremium()
                         ? "<red>Premium accounts do not use passwords."
                         : "<red>Unable to verify your account name. Try again later.";
                     onMain.accept(() -> message(player, denial));
+                    return;
+                }
+                if (shadowLookup && result != null && result.isPremium()) {
+                    onMain.accept(() -> message(player, "<red>Premium accounts do not use passwords."));
                     return;
                 }
             }

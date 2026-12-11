@@ -2,6 +2,7 @@ package com.hizeric.logincore.command;
 
 import com.hizeric.logincore.TestPlugin;
 import com.hizeric.logincore.TestUuids;
+import com.hizeric.logincore.mojang.LookupResult;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
 import org.junit.jupiter.api.Test;
@@ -30,10 +31,10 @@ class ClassificationImmutabilityTest {
             AuthState state = new AuthState();
             LoginCommand login = new LoginCommand(plugin, Runnable::run, storage, state, player -> true,
                 PasswordCommandTestSupport.permissiveBudget());
+            // SHADOW looks names up since #15 and refuses only confirmed PREMIUM; NOT_PREMIUM registers
+            // without committing a classification row, so the immutability assertions below still hold.
             RegisterCommand register = new RegisterCommand(plugin, Runnable::run, storage, state, "SHADOW",
-                (name, ip) -> {
-                    throw new AssertionError("SHADOW mode must not look up names");
-                }, PasswordCommandTestSupport.permissiveBudget());
+                (name, ip) -> LookupResult.notPremium(), PasswordCommandTestSupport.permissiveBudget());
             ChangepasswordCommand changepassword = new ChangepasswordCommand(plugin, Runnable::run, storage, state,
                 PasswordCommandTestSupport.permissiveBudget());
 
