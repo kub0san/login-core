@@ -23,7 +23,9 @@ import java.net.InetSocketAddress;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -49,6 +51,9 @@ public final class AuthService {
     public static final String THROTTLED = "<red>Too many attempts. Please wait a moment.";
     public static final String SERVER_BUSY = "<red>Server is busy. Please try again.";
     public static final String LOGIN_FAILED = "<red>Login failed. Please try again.";
+
+    /** Per-future storage wait bound (seconds); package-private seam so tests can shorten it. */
+    long storageTimeoutSeconds = 5;
 
     private volatile Supplier<Settings> settingsSupplier = Settings::defaults;
     /** Successful registrations per IP this runtime (registration.max-per-ip; resets on restart). */
@@ -232,12 +237,12 @@ public final class AuthService {
 
     private void login(Player player, UUID playerId, String name, String password) {
         try {
-            String classification = storage.classification(name).get(5, TimeUnit.SECONDS).orElse(null);
+            String classification = await(storage.classification(name)).orElse(null);
             if ("PREMIUM".equalsIgnoreCase(classification)) {
                 onMain.accept(() -> message(player, "<red>Premium accounts do not use passwords."));
                 return;
             }
-            if (storage.verifyPassword(name, password).get(5, TimeUnit.SECONDS)) {
+            if (await(storage.verifyPassword(name, password))) {
                 // The hook may commit an identity and hash a password; run it off main, then use
                 // its result in the main callback. Persist the logged-in flag only after it grants,
                 // so a rejected or throwing hook never leaves the row flagged.
@@ -255,7 +260,7 @@ public final class AuthService {
                 if (!granted || !player.isOnline()) {
                     return;
                 }
-                storage.setLoggedIn(name).get(5, TimeUnit.SECONDS);
+                await(storage.setLoggedIn(name));
                 issueSession(player, name, classification, bedrockPlayer.test(player.getUniqueId()));
                 onMain.accept(() -> {
                     if (!player.isOnline()) {
@@ -294,7 +299,7 @@ public final class AuthService {
     private void register(Player player, String password, String ip) {
         String name = player.getName();
         try {
-            String classification = storage.classification(name).get(5, TimeUnit.SECONDS).orElse(null);
+            String classification = await(storage.classification(name)).orElse(null);
             if ("PREMIUM".equalsIgnoreCase(classification)) {
                 onMain.accept(() -> message(player, "<red>Premium accounts do not use passwords."));
                 return;
@@ -314,22 +319,21 @@ public final class AuthService {
                     return;
                 }
             }
-            boolean registered = needsOfflineClassification
-                ? storage.registerOffline(name, password).get(5, TimeUnit.SECONDS)
-                : storage.registerPlayer(name, password).get(5, TimeUnit.SECONDS);
+            boolean registered = await(needsOfflineClassification
+                ? storage.registerOffline(name, password)
+                : storage.registerPlayer(name, password));
             if (!registered) {
                 onMain.accept(() -> message(player, "<red>That account is already registered. Use /login."));
                 return;
             }
             registrationsPerIp.computeIfAbsent(ip, key -> new AtomicInteger()).incrementAndGet();
-            storage.setLoggedIn(name).get(5, TimeUnit.SECONDS);
+            await(storage.setLoggedIn(name));
             // Register auto-auth (just-set password) goes through this same AuthService success
             // seam, so it issues a session exactly like a password login; Bedrock is excluded.
             // Session eligibility now fails closed on unknown classification, so re-fetch the
             // classification committed by the registration itself (the pre-registration value
             // above may legitimately be null) and issue only if it is OFFLINE.
-            String committedClassification = storage.classification(name)
-                .get(5, TimeUnit.SECONDS).orElse(null);
+            String committedClassification = await(storage.classification(name)).orElse(null);
             issueSession(player, normalize(name), committedClassification, bedrock);
             storeAccountCookie(player);
             onMain.accept(() -> {
@@ -367,9 +371,9 @@ public final class AuthService {
                 return;
             }
             long now = System.currentTimeMillis();
-            String raw = sessions.create(nameLower, ipKey, sessionSettings.ipMatch(), now,
+            String raw = await(sessions.create(nameLower, ipKey, sessionSettings.ipMatch(), now,
                 now + sessionSettings.maxLifetime().toMillis(),
-                sessionSettings.maxSessionsPerAccount()).get(5, TimeUnit.SECONDS);
+                sessionSettings.maxSessionsPerAccount()));
             if (!sessionSettings.requiresCookie() || raw == null || raw.isBlank()) {
                 return;
             }
@@ -417,6 +421,24 @@ public final class AuthService {
             });
         } catch (RuntimeException ex) {
             plugin.getLogger().warning("Could not look up account token: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * Bounded wait on a storage future. On timeout/interrupt the future is cancelled so a
+     * still-queued write is skipped by Storage instead of landing after the user was already
+     * told this attempt failed (#12).
+     */
+    private <T> T await(CompletableFuture<T> future)
+            throws ExecutionException, InterruptedException, TimeoutException {
+        try {
+            return future.get(storageTimeoutSeconds, TimeUnit.SECONDS);
+        } catch (TimeoutException | InterruptedException ex) {
+            future.cancel(true);
+            if (ex instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            throw ex;
         }
     }
 

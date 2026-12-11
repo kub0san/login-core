@@ -17,7 +17,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -121,18 +123,18 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
                 onMain.accept(() -> message(sender, "<red>" + CLAIM_FAILED));
                 return;
             }
-            if ("PREMIUM".equalsIgnoreCase(storage.classification(oldName).get(5, TimeUnit.SECONDS).orElse(null))) {
+            if ("PREMIUM".equalsIgnoreCase(await(storage.classification(oldName)).orElse(null))) {
                 onMain.accept(() -> message(sender, "<red>Premium accounts do not use /claim."));
                 return;
             }
-            if (!storage.verifyPassword(oldName, password).get(5, TimeUnit.SECONDS)) {
+            if (!await(storage.verifyPassword(oldName, password))) {
                 failures.recordFailure(oldKey);
                 // One generic reply for wrong password and no such account: no enumeration.
                 onMain.accept(() -> message(sender, "<red>" + CLAIM_FAILED));
                 return;
             }
             Storage.OfflineTransferResult result =
-                storage.transferOfflineIdentity(oldName, currentName).get(5, TimeUnit.SECONDS);
+                await(storage.transferOfflineIdentity(oldName, currentName));
             switch (result) {
                 case COMMITTED -> {
                     failures.reset(oldKey);
@@ -159,6 +161,24 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
             if (playerId != null) {
                 onMain.accept(() -> inFlight.remove(playerId));
             }
+        }
+    }
+
+    /**
+     * Bounded wait on a storage future. On timeout/interrupt the future is cancelled so a
+     * still-queued write is skipped by Storage instead of landing after the user was already
+     * told this attempt failed (#12).
+     */
+    private <T> T await(CompletableFuture<T> future)
+            throws ExecutionException, InterruptedException, TimeoutException {
+        try {
+            return future.get(5, TimeUnit.SECONDS);
+        } catch (TimeoutException | InterruptedException ex) {
+            future.cancel(true);
+            if (ex instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            throw ex;
         }
     }
 
