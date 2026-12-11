@@ -41,6 +41,7 @@ public final class MojangClient {
     private final String sessionUrl;
     private final LookupCache lookupCache;
     private final RateBudget rateBudget;
+    private final RateBudget sessionBudget;
     private final Duration leaderTimeout;
     private final LongAdder lookupCalls = new LongAdder();
     private final LongAdder cacheHits = new LongAdder();
@@ -57,8 +58,14 @@ public final class MojangClient {
             "https://api.mojang.com/users/profiles/minecraft/%s",
             "https://sessionserver.mojang.com/session/minecraft/hasJoined",
             new LookupCache(),
+            new RateBudget(400, Duration.ofMinutes(10), 5, Duration.ofMinutes(1)),
             new RateBudget(400, Duration.ofMinutes(10), 5, Duration.ofMinutes(1))
         );
+    }
+
+    /** Session checks get their own bucket by default so fake handshakes cannot starve lookups. */
+    private static RateBudget defaultSessionBudget() {
+        return new RateBudget(400, Duration.ofMinutes(10), 5, Duration.ofMinutes(1));
     }
 
     public MojangClient(HttpClient httpClient, String primaryLookupUrl, String fallbackLookupUrl, LookupCache lookupCache, RateBudget rateBudget) {
@@ -73,12 +80,26 @@ public final class MojangClient {
 
     public MojangClient(HttpClient httpClient, String primaryLookupUrl, String fallbackLookupUrl, String sessionUrl,
                         LookupCache lookupCache, RateBudget rateBudget, Duration leaderTimeout) {
+        this(httpClient, primaryLookupUrl, fallbackLookupUrl, sessionUrl, lookupCache, rateBudget,
+            defaultSessionBudget(), leaderTimeout);
+    }
+
+    public MojangClient(HttpClient httpClient, String primaryLookupUrl, String fallbackLookupUrl, String sessionUrl,
+                        LookupCache lookupCache, RateBudget rateBudget, RateBudget sessionBudget) {
+        this(httpClient, primaryLookupUrl, fallbackLookupUrl, sessionUrl, lookupCache, rateBudget, sessionBudget,
+            DEFAULT_LEADER_TIMEOUT);
+    }
+
+    public MojangClient(HttpClient httpClient, String primaryLookupUrl, String fallbackLookupUrl, String sessionUrl,
+                        LookupCache lookupCache, RateBudget rateBudget, RateBudget sessionBudget,
+                        Duration leaderTimeout) {
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient");
         this.primaryLookupUrl = Objects.requireNonNull(primaryLookupUrl, "primaryLookupUrl");
         this.fallbackLookupUrl = fallbackLookupUrl;
         this.sessionUrl = Objects.requireNonNull(sessionUrl, "sessionUrl");
         this.lookupCache = Objects.requireNonNull(lookupCache, "lookupCache");
         this.rateBudget = Objects.requireNonNull(rateBudget, "rateBudget");
+        this.sessionBudget = Objects.requireNonNull(sessionBudget, "sessionBudget");
         this.leaderTimeout = leaderTimeout == null ? DEFAULT_LEADER_TIMEOUT : leaderTimeout;
     }
 
@@ -212,17 +233,27 @@ public final class MojangClient {
     }
 
     public CompletionStage<SessionResult> hasJoinedAsync(String name, String serverHash, Executor executor) {
-        return CompletableFuture.supplyAsync(() -> hasJoined(name, serverHash), executor);
+        return hasJoinedAsync(name, serverHash, null, executor);
+    }
+
+    public CompletionStage<SessionResult> hasJoinedAsync(String name, String serverHash, String remoteIp, Executor executor) {
+        return CompletableFuture.supplyAsync(() -> hasJoined(name, serverHash, remoteIp), executor);
     }
 
     public SessionResult hasJoined(String name, String serverHash) {
+        return hasJoined(name, serverHash, null);
+    }
+
+    public SessionResult hasJoined(String name, String serverHash, String remoteIp) {
         if (name == null || name.isBlank() || serverHash == null || serverHash.isBlank()) {
             return SessionResult.unknown("invalid-request");
         }
         if (isBackingOff()) {
             return SessionResult.unknown("backoff");
         }
-        if (!rateBudget.tryConsumeGlobal()) {
+        // Per-IP + session-only global budget, acquired atomically before any HTTP call;
+        // null/blank IPs share RateBudget's unknown bucket. Never touches the lookup budget.
+        if (!sessionBudget.tryAcquireBoth(remoteIp)) {
             return SessionResult.unknown("budget-exhausted");
         }
         httpRequests.increment();

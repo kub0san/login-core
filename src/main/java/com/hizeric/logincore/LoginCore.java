@@ -293,13 +293,21 @@ public final class LoginCore extends JavaPlugin {
                 Duration.ofMinutes(10),
                 getConfig().getInt("throttle.per-ip-new-names-per-minute", 5),
                 Duration.ofMinutes(1));
+            // Separate session-check bucket (same limits): fake-handshake floods cannot
+            // starve legitimate lookups, and vice versa.
+            RateBudget sessionBudget = new RateBudget(
+                getConfig().getInt("mojang.global-lookups-per-10min", 400),
+                Duration.ofMinutes(10),
+                getConfig().getInt("throttle.per-ip-new-names-per-minute", 5),
+                Duration.ofMinutes(1));
             MojangClient mojang = new MojangClient(
                 HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build(),
                 getConfig().getString("mojang.lookup-url"),
                 getConfig().getString("mojang.lookup-fallback-url"),
                 getConfig().getString("mojang.session-url"),
                 new LookupCache(),
-                mojangBudget
+                mojangBudget,
+                sessionBudget
             );
             LoginMetrics loginMetrics = new LoginMetrics();
             bedrock = BedrockSupport.load(this);
@@ -331,6 +339,7 @@ public final class LoginCore extends JavaPlugin {
             long cleanupSeconds = Math.max(30, getConfig().getLong("rate-limit.cleanup-interval-seconds", 300));
             rateCleanupTask = Bukkit.getScheduler().runTaskTimerAsynchronously(this, () -> {
                 mojangBudget.evictIdle();
+                sessionBudget.evictIdle();
                 authBudget.evictIdle();
                 verifiedSessions.evictExpired();
                 authListener.sweepStalePendingRegistrations();
