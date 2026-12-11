@@ -28,9 +28,9 @@ dependencies {
     // compiles against the 1.21.11 floor above.
     testImplementation("io.papermc.paper:paper-api:26.3.build.200-stable")
     testImplementation("com.github.retrooper:packetevents-spigot:2.15.0")
-    testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v26.3:4.124.0")
-    testImplementation("io.netty:netty-transport:4.1.142.Final")
-    testImplementation("io.netty:netty-codec:4.1.142.Final")
+    testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v26.3:4.134.0")
+    testImplementation("io.netty:netty-transport:4.2.21.Final")
+    testImplementation("io.netty:netty-codec:4.2.21.Final")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.1.3")
     testRuntimeOnly("com.google.code.gson:gson:2.15.0")
     testRuntimeOnly("org.xerial:sqlite-jdbc:3.54.1.0")
