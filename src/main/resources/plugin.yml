@@ -11,7 +11,7 @@ libraries:
 commands:
   logincore:
     description: login-core administration
-    usage: /logincore status [name]
+    usage: /logincore status [name]|reload
     permission: logincore.admin
   login:
     description: Log in to an offline account

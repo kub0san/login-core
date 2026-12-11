@@ -1,5 +1,7 @@
 package com.hizeric.logincore.command;
 
+import com.hizeric.logincore.LoginCore;
+import com.hizeric.logincore.config.Settings;
 import com.hizeric.logincore.handshake.LoginMetrics;
 import com.hizeric.logincore.mojang.MojangClient;
 import com.hizeric.logincore.session.SessionStore;
@@ -26,7 +28,7 @@ import java.util.concurrent.RejectedExecutionException;
 
 public final class AdminCommand implements CommandExecutor, TabCompleter {
 
-    private static final List<String> ROOT_ARGUMENTS = List.of("status", "sessions");
+    private static final List<String> ROOT_ARGUMENTS = List.of("status", "sessions", "reload");
     private static final String SERVER_BUSY = ChatColor.RED + "Server is busy. Please try again.";
 
     private final JavaPlugin plugin;
@@ -75,9 +77,15 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
             }
             return true;
         }
+        if (args.length == 1 && "reload".equalsIgnoreCase(args[0])) {
+            reload(sender);
+            return true;
+        }
         if (args.length == 0 || "status".equalsIgnoreCase(args[0])) {
             if (args.length <= 1) {
                 showSummary(sender);
+            } else if (args.length == 2 && "json".equalsIgnoreCase(args[1])) {
+                showStatusJson(sender);
             } else if (args.length == 2) {
                 if (!InputSanitizer.validName(args[1])) {
                     sender.sendMessage(ChatColor.RED + "Invalid player name.");
@@ -103,7 +111,11 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
         }
         if (args.length == 2) {
             return switch (args[0].toLowerCase(Locale.ROOT)) {
-                case "status" -> matching(knownPlayerNames(), args[1]);
+                case "status" -> {
+                    List<String> candidates = new ArrayList<>(knownPlayerNames());
+                    candidates.add("json");
+                    yield matching(candidates, args[1]);
+                }
                 case "sessions" -> {
                     List<String> candidates = new ArrayList<>(knownPlayerNames());
                     candidates.add("revoke");
@@ -139,7 +151,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
         if (plugin == null) {
             return;
         }
-        sender.sendMessage(ChatColor.GOLD + "login-core mode: " + plugin.getConfig().getString("mode"));
+        sender.sendMessage(ChatColor.GOLD + "login-core mode: " + settingsSnapshot().mode());
         if (storage == null) {
             sender.sendMessage(ChatColor.RED + "Storage is unavailable.");
             return;
@@ -240,6 +252,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
                     reportError(sender, error);
                     return;
                 }
+                audit(sender, "sessions.revoke", name, "success");
                 sender.sendMessage(ChatColor.GREEN + "Revoked " + revoked
                     + " session(s) for " + name + ".");
             }));
@@ -284,9 +297,110 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
         sender.sendMessage(ChatColor.RED + "Operation failed. Check server logs for details.");
     }
 
+    /** Reloadable keys swap atomically; restart-only changes refuse the whole reload. */
+    private void reload(CommandSender sender) {
+        if (!(plugin instanceof LoginCore core)) {
+            sender.sendMessage(ChatColor.RED + "Reload is unavailable.");
+            return;
+        }
+        LoginCore.ReloadOutcome outcome = core.reloadSettings();
+        if (outcome.swapped()) {
+            audit(sender, "reload", "-", "success");
+            sender.sendMessage(ChatColor.GREEN + "login-core configuration reloaded.");
+        } else if (!outcome.restartOnlyChanged().isEmpty()) {
+            audit(sender, "reload", "-", "refused-restart-only");
+            sender.sendMessage(ChatColor.RED + "Reload refused: restart required for: "
+                + String.join(", ", outcome.restartOnlyChanged()));
+        } else {
+            audit(sender, "reload", "-", "refused-invalid");
+            sender.sendMessage(ChatColor.RED + "Reload refused: " + outcome.error());
+        }
+    }
+
+    /** Single-line JSON status (counts only — no names, IPs or tokens). Read-only, not audited. */
+    private void showStatusJson(CommandSender sender) {
+        if (storage == null) {
+            sender.sendMessage("{\"error\":\"storage unavailable\"}");
+            return;
+        }
+        CompletableFuture<Integer> accounts = storage.accountCount();
+        CompletableFuture<Integer> liveSessions = sessions == null
+            ? CompletableFuture.completedFuture(0)
+            : sessions.countLive(System.currentTimeMillis());
+        accounts.whenComplete((accountCount, accountError) ->
+            liveSessions.whenComplete((sessionCount, sessionError) -> onMain(sender, () -> {
+                if (accountError != null || sessionError != null) {
+                    sender.sendMessage("{\"error\":\"status unavailable\"}");
+                    return;
+                }
+                sender.sendMessage(statusJson(pluginVersion(), settingsSnapshot(),
+                    accountCount, sessionCount, onlineCount(), unauthenticatedCount()));
+            })));
+    }
+
+    static String statusJson(String version, Settings settings, int accounts, int liveSessions,
+                             int onlinePlayers, int unauthenticated) {
+        return "{"
+            + "\"version\":\"" + version + "\""
+            + ",\"schema_version\":" + Storage.currentSchemaVersion()
+            + ",\"premium_mode\":\"" + settings.mode() + "\""
+            + ",\"bedrock_enabled\":" + settings.bedrock().enabled()
+            + ",\"bedrock_auth_mode\":\"" + settings.bedrock().authMode() + "\""
+            + ",\"session_enabled\":" + settings.session().enabled()
+            + ",\"session_mode\":\"" + settings.session().mode() + "\""
+            + ",\"accounts\":" + accounts
+            + ",\"live_sessions\":" + liveSessions
+            + ",\"online_players\":" + onlinePlayers
+            + ",\"unauthenticated\":" + unauthenticated
+            + "}";
+    }
+
+    private String pluginVersion() {
+        try {
+            String version = plugin.getDescription().getVersion();
+            return version == null || version.isBlank() ? "unknown" : version;
+        } catch (RuntimeException | LinkageError ex) {
+            return "unknown";
+        }
+    }
+
+    private Settings settingsSnapshot() {
+        if (plugin instanceof LoginCore core) {
+            return core.getSettings();
+        }
+        return Settings.defaults();
+    }
+
+    private int onlineCount() {
+        try {
+            return Bukkit.getOnlinePlayers().size();
+        } catch (RuntimeException | LinkageError ex) {
+            return 0;
+        }
+    }
+
+    private int unauthenticatedCount() {
+        return plugin instanceof LoginCore core ? core.unauthenticatedCount() : 0;
+    }
+
+    private void audit(CommandSender sender, String action, String target, String outcome) {
+        if (plugin instanceof LoginCore core) {
+            core.auditAdmin(actorLabel(sender), action, target, outcome);
+        }
+    }
+
+    private static String actorLabel(CommandSender sender) {
+        if (sender instanceof Player player) {
+            return player.getName() + "(" + player.getUniqueId() + ")";
+        }
+        return "CONSOLE";
+    }
+
     private void usage(CommandSender sender) {
         sender.sendMessage(ChatColor.YELLOW + "/logincore status [name]");
+        sender.sendMessage(ChatColor.YELLOW + "/logincore status json");
         sender.sendMessage(ChatColor.YELLOW + "/logincore sessions <name>");
         sender.sendMessage(ChatColor.YELLOW + "/logincore sessions revoke <name>");
+        sender.sendMessage(ChatColor.YELLOW + "/logincore reload");
     }
 }

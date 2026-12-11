@@ -72,7 +72,7 @@ public record SessionSettings(boolean enabled, Mode mode, Duration timeout, Dura
     }
 
     /** Parses 45s / 10m / 12h / 7d; falls back (with a warning) on anything else. */
-    static Duration parseDuration(String value, Duration fallback, Logger logger) {
+    public static Duration parseDuration(String value, Duration fallback, Logger logger) {
         if (value == null || value.isBlank()) {
             return fallback;
         }

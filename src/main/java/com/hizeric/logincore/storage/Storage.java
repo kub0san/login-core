@@ -47,6 +47,7 @@ public final class Storage implements AutoCloseable, Db {
     });
     private final Path databasePath;
     private final Duration restoreTokenTtl;
+    private final int backupsKeep;
     private Connection connection;
 
     public Storage(Path databasePath) throws SQLException, IOException {
@@ -61,11 +62,24 @@ public final class Storage implements AutoCloseable, Db {
     /** Workers run BCrypt password work off the single SQLite thread. */
     public Storage(Path databasePath, Duration restoreTokenTtl, Executor workers)
         throws SQLException, IOException {
-        this(databasePath, restoreTokenTtl, workers, false);
+        this(databasePath, restoreTokenTtl, workers, false, 5);
+    }
+
+    /** {@code backupsKeep} bounds migration backups (0 = keep all); see {@link #pruneBackups}. */
+    public Storage(Path databasePath, Duration restoreTokenTtl, Executor workers, int backupsKeep)
+        throws SQLException, IOException {
+        this(databasePath, restoreTokenTtl, workers, false, backupsKeep);
     }
 
     private Storage(Path databasePath, Duration restoreTokenTtl, Executor workers, boolean ownWorkers)
         throws SQLException, IOException {
+        this(databasePath, restoreTokenTtl, workers, ownWorkers, 5);
+    }
+
+    private Storage(Path databasePath, Duration restoreTokenTtl, Executor workers, boolean ownWorkers,
+                    int backupsKeep)
+        throws SQLException, IOException {
+        this.backupsKeep = Math.max(0, backupsKeep);
         if (workers == null) {
             this.ownedWorkers = newBcryptExecutor(2);
             this.workers = this.ownedWorkers;
@@ -1114,7 +1128,51 @@ public final class Storage implements AutoCloseable, Db {
         } catch (IOException ex) {
             throw new SQLException("Unable to back up login-core SQLite storage", ex);
         }
+        pruneBackups(databasePath, backupsKeep);
         return backup;
+    }
+
+    /**
+     * Deletes oldest {@code <db>.bak-*} siblings beyond {@code keep} (0 = keep all).
+     * Filenames carry sortable UTC timestamps, so name order is age order. Best-effort:
+     * a failed delete warns and never fails startup.
+     */
+    public static int pruneBackups(Path databasePath, int keep) {
+        if (keep <= 0 || databasePath == null) {
+            return 0;
+        }
+        Path parent = databasePath.toAbsolutePath().getParent();
+        String prefix = databasePath.getFileName() + ".bak-";
+        List<Path> backups = new ArrayList<>();
+        try (var stream = Files.list(parent)) {
+            stream.filter(path -> path.getFileName().toString().startsWith(prefix))
+                .sorted((left, right) -> right.getFileName().toString()
+                    .compareTo(left.getFileName().toString()))
+                .forEach(backups::add);
+        } catch (IOException ex) {
+            LOGGER.warning("Could not list database backups for pruning: " + ex.getMessage());
+            return 0;
+        }
+        int deleted = 0;
+        for (int i = keep; i < backups.size(); i++) {
+            try {
+                Files.deleteIfExists(backups.get(i));
+                deleted++;
+            } catch (IOException ex) {
+                LOGGER.warning("Could not prune old database backup " + backups.get(i).getFileName()
+                    + ": " + ex.getMessage());
+            }
+        }
+        return deleted;
+    }
+
+    public static int currentSchemaVersion() {
+        return CURRENT_SCHEMA_VERSION;
+    }
+
+    /** Total account rows (counts only; used by the status JSON export). */
+    public CompletableFuture<Integer> accountCount() {
+        return submit(() -> countRows("accounts"));
     }
 
     private static boolean tableExists(Statement statement, String table) throws SQLException {
@@ -1535,6 +1593,7 @@ public final class Storage implements AutoCloseable, Db {
 
     private int countRows(String table) throws SQLException {
         if (!"links".equals(table) && !"account_classification".equals(table)
+            && !"accounts".equals(table)
             && !"evicted_accounts".equals(table) && !"restore_tokens".equals(table)
             && !"login_sessions".equals(table)) {
             throw new IllegalArgumentException("Unsupported table name");

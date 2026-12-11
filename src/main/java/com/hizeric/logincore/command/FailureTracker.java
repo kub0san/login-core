@@ -1,5 +1,7 @@
 package com.hizeric.logincore.command;
 
+import com.hizeric.logincore.config.Settings;
+
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.ConcurrentHashMap;
@@ -7,19 +9,22 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.function.Supplier;
 
 /**
- * Shared per-key password-failure budget: {@value #MAX_FAILURES} failures within
- * {@value #WINDOW_SECONDS}s locks the key. Used per name by /login, /claim and
- * /changepassword, and per IP additionally by /changepassword. Keys are opaque
- * (normalized names or IPs); the caller chooses them.
+ * Shared per-key password-failure budget, read from the current {@link Settings.LoginSettings}
+ * at check/record time (historical defaults: {@value #MAX_FAILURES} failures per
+ * {@value #WINDOW_SECONDS}s). Used per name by /login, /claim and /changepassword, and per IP
+ * additionally by /changepassword. Keys are opaque (normalized names or IPs).
  */
 public final class FailureTracker {
 
+    /** Historical defaults, kept for seams/tests that build a tracker without settings. */
     public static final int MAX_FAILURES = 5;
     static final Duration WINDOW = Duration.ofSeconds(60);
     private static final int FAILURES_SWEEP_THRESHOLD = 128;
 
     private final ConcurrentMap<String, Failures> failures = new ConcurrentHashMap<>();
     private final Supplier<Instant> clock;
+    private volatile Supplier<Settings.LoginSettings> thresholds =
+        () -> Settings.defaults().login();
 
     public FailureTracker() {
         this(Instant::now);
@@ -29,12 +34,30 @@ public final class FailureTracker {
         this.clock = clock;
     }
 
+    /** Live threshold source (production wiring points this at the plugin's Settings snapshot). */
+    public void setThresholdsSupplier(Supplier<Settings.LoginSettings> thresholds) {
+        if (thresholds != null) {
+            this.thresholds = thresholds;
+        }
+    }
+
+    public int currentMaxFailures() {
+        Settings.LoginSettings login = thresholds.get();
+        return login != null ? login.maxFailures() : MAX_FAILURES;
+    }
+
+    private Duration currentWindow() {
+        Settings.LoginSettings login = thresholds.get();
+        return login != null && login.failureWindow() != null ? login.failureWindow() : WINDOW;
+    }
+
     /** Records one failure for {@code key} and returns the count within the current window. */
     public int recordFailure(String key) {
         Instant now = clock.get();
-        evictExpiredFailures(now);
+        Duration window = currentWindow();
+        evictExpiredFailures(now, window);
         return failures.compute(key, (k, previous) -> {
-            if (previous == null || !previous.firstAt().plus(WINDOW).isAfter(now)) {
+            if (previous == null || !previous.firstAt().plus(window).isAfter(now)) {
                 return new Failures(1, now);
             }
             return new Failures(previous.count() + 1, previous.firstAt());
@@ -44,8 +67,8 @@ public final class FailureTracker {
     /** True when {@code key} already reached the failure budget in the current window. */
     public boolean isLocked(String key) {
         Failures entry = failures.get(key);
-        return entry != null && entry.count() >= MAX_FAILURES
-            && entry.firstAt().plus(WINDOW).isAfter(clock.get());
+        return entry != null && entry.count() >= currentMaxFailures()
+            && entry.firstAt().plus(currentWindow()).isAfter(clock.get());
     }
 
     public void reset(String key) {
@@ -53,10 +76,10 @@ public final class FailureTracker {
     }
 
     /** Bound the map without a scheduler: sweep expired windows once it grows large. */
-    private void evictExpiredFailures(Instant now) {
+    private void evictExpiredFailures(Instant now, Duration window) {
         if (failures.size() > FAILURES_SWEEP_THRESHOLD) {
             failures.entrySet().removeIf(
-                entry -> !entry.getValue().firstAt().plus(WINDOW).isAfter(now));
+                entry -> !entry.getValue().firstAt().plus(window).isAfter(now));
         }
     }
 

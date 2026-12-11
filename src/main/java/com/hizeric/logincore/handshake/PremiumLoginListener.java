@@ -109,6 +109,16 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
                 }
             }
         }
+        if (plugin instanceof com.hizeric.logincore.LoginCore core) {
+            // Language overrides (messages/<language>.yml) win over inline config strings;
+            // snapshotted at construction, so changing them is restart-only (see Settings).
+            for (String key : com.hizeric.logincore.config.Settings.MESSAGE_KEYS) {
+                String override = core.getSettings().messageOverrides().get(key);
+                if (override != null) {
+                    snapshot.put(key, override);
+                }
+            }
+        }
         this.messages = Map.copyOf(snapshot);
         this.bedrock = bedrock != null ? bedrock : BedrockSupport.DISABLED;
         this.bedrockSettings = bedrockSettings != null ? bedrockSettings : BedrockSettings.disabled();

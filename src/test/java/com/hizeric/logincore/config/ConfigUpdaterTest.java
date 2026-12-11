@@ -11,6 +11,7 @@ import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -35,7 +36,7 @@ class ConfigUpdaterTest {
         assertTrue(result.changed());
         assertArrayEquals(Files.readAllBytes(BUNDLED), Files.readAllBytes(config));
         assertFalse(Files.exists(ConfigUpdater.backupPath(config)));
-        assertEquals(1, parse(config).getInt("config-version"));
+        assertEquals(2, parse(config).getInt("config-version"));
     }
 
     @Test
@@ -142,9 +143,37 @@ class ConfigUpdaterTest {
         assertTrue(result.changed());
         assertEquals(broken, Files.readString(ConfigUpdater.backupPath(config), StandardCharsets.UTF_8));
         YamlConfiguration yaml = parse(config);
-        assertEquals(1, yaml.getInt("config-version"));
+        assertEquals(2, yaml.getInt("config-version"));
         assertNotNull(yaml.getString("mojang.lookup-url"));
         assertEquals("ENFORCE", yaml.getString("mode"));
+    }
+
+    @Test
+    void oldV1ConfigGainsNewKeysAndKeepsValues() throws Exception {
+        Path config = temporaryDirectory.resolve("config.yml");
+        Files.writeString(config, """
+            config-version: 1
+            mode: SHADOW
+            login:
+              timeout: 45s
+            restrictions:
+              cancel-teleport-events: false
+            """, StandardCharsets.UTF_8);
+
+        reconcile(config);
+
+        YamlConfiguration yaml = parse(config);
+        assertEquals(2, yaml.getInt("config-version"));
+        assertEquals("SHADOW", yaml.getString("mode"), "existing values are kept");
+        assertEquals("45s", yaml.getString("login.timeout"), "existing values are kept");
+        assertFalse(yaml.getBoolean("restrictions.cancel-teleport-events"),
+            "existing restrictions keys keep working");
+        assertTrue(yaml.getBoolean("registration.enabled"));
+        assertEquals(List.of("password", "123456", "qwerty"), yaml.getStringList("passwords.forbidden"));
+        assertEquals("60s", yaml.getString("login.failure-window"));
+        assertEquals(5, yaml.getInt("backups.keep"));
+        assertTrue(yaml.contains("restrictions.allow-chat"));
+        assertEquals("en", yaml.getString("messages.language"));
     }
 
     private ConfigUpdater.UpdateResult reconcile(Path config) throws IOException {

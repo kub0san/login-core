@@ -1,4 +1,4 @@
-config-version: 1
+config-version: 2
 mode: ENFORCE
 # Lookup failures (UNKNOWN with no stored link) are always denied; there is no allow option.
 # Existing-account policy: REQUIRE_PASSWORD_ONCE | DENY
@@ -17,6 +17,34 @@ migration-enabled: true
 # Client-stored account cookie used to recognize a returning cracked player after eviction.
 cookie-enabled: true
 debug: false
+registration:
+  # When false, /register is refused (existing "already registered" style refusal path stays).
+  enabled: true
+  # Extra cap on successful registrations per IP this runtime. 0 = no extra cap: the shared
+  # rate-limit.ip-attempts-per-minute (20/min) budget already throttles register attempts.
+  max-per-ip: 0
+  # No email/confirm flow exists in this build; true warns at startup and is ignored.
+  require-confirm: false
+  # Reserved only: there is no /unregister command in this build (see docs/DEVIATIONS.md).
+  allow-unregister: false
+passwords:
+  # Length bounds are UTF-8 BYTE counts (BCrypt truncates at 72 bytes), as enforced historically.
+  min-length: 6
+  max-length: 72
+  # Case-insensitive exact-match rejection, applied on register and password change.
+  forbidden: [password, 123456, qwerty]
+  # Empty = no extra rule. Non-empty JAVA regex must FULL-match the password.
+  regex: ""
+login:
+  # Unauthenticated players are kicked after this long (was hardcoded 60s).
+  timeout: 60s
+  # Shared per-name failure budget for /login, /changepassword and /claim (was hardcoded 5/60s).
+  max-failures: 5
+  failure-window: 60s
+  # KICK = today's behaviour: attempts refused during the window, timeout kick unchanged.
+  # TEMPBAN is parsed but unavailable in this build (startup warns and falls back to KICK).
+  on-max-failures: KICK
+  tempban-duration: 10m
 bedrock:
   # Bedrock (Geyser + Floodgate) support. Disabled by default: enable only when Floodgate is
   # installed and Geyser runs on a trusted host listed below.
@@ -47,6 +75,9 @@ session:
   max-lifetime: 7d
   revoke-on-ip-change: true
   max-sessions-per-account: 3
+backups:
+  # Migration database backups kept (oldest pruned after each new backup). 0 = keep all.
+  keep: 5
 security:
   # Restore-token (account cookie) lifetime, e.g. 7d, 168h, 30m. Server-side expiry in restore_tokens.
   cookie-ttl: 7d
@@ -61,6 +92,17 @@ persistence:
     max-age-hours: 168
     persist-across-restarts: true
 restrictions:
+  # Pre-auth restrictions. Shipped defaults preserve the historical behaviour exactly:
+  # chat/move/other commands blocked, only login/register/claim allowed, join/quit broadcast.
+  allow-chat: false
+  allow-move: false
+  allow-commands: [login, register, claim]
+  # Hide unauthenticated players' join/quit broadcast messages. Historical default: shown (false).
+  hide-join-quit: false
+  # Descriptive today: cancelling chat (allow-chat: false) already hides it from everyone.
+  hide-chat: true
+  # Allow teleports (incl. ender pearl, portal, plugin) while unauthenticated. Historical: denied.
+  allow-teleport-when-unauth: false
   cancel-teleport-events: true
   # Allow ENDER_PEARL teleports for unauthenticated players. Trade-off: a stranded
   # unauth player can pearl out of the auth area. Default false.
@@ -78,6 +120,9 @@ throttle:
   per-ip-new-names-per-minute: 5
   max-pending-handshakes-per-ip: 2
 messages:
+  # Language tag for messages/<language>.yml overrides in the data folder (plugins/LoginCore/messages/).
+  # Missing file/keys fall back to the inline strings below. Only the kick keys below are overridable.
+  language: en
   invalid-name: "<red>That username is invalid.\n<gray>Please use a name with 3-16 letters, numbers or underscores, then reconnect."
   name-reserved: "<red>This username belongs to a premium Minecraft account.\n<gray>If it's yours, sign in with your official account and reconnect.\nOtherwise, please choose a different username."
   verify-failed: "<red>Couldn't verify your Minecraft session.\n<gray>Restart your launcher, make sure you're signed in, and try again."

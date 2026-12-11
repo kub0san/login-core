@@ -13,6 +13,7 @@ import com.hizeric.logincore.command.RegisterCommand;
 import com.hizeric.logincore.logging.PasswordCommandLogFilter;
 import com.hizeric.logincore.config.ConfigUpdater;
 import com.hizeric.logincore.config.LegacyAccountImport;
+import com.hizeric.logincore.config.Settings;
 import com.hizeric.logincore.events.LoginEvent;
 import com.hizeric.logincore.events.RegisterEvent;
 import com.hizeric.logincore.handshake.LoginMetrics;
@@ -71,6 +72,78 @@ public final class LoginCore extends JavaPlugin {
     private BedrockSettings bedrockSettings = BedrockSettings.disabled();
     private SessionSettings sessionSettings = SessionSettings.disabled();
     private SessionStore sessionStore;
+    private volatile Settings settings;
+    private AuthState authStateRef;
+
+    /** Current validated settings snapshot (volatile; swapped whole by {@code /logincore reload}). */
+    public Settings getSettings() {
+        Settings current = settings;
+        return current != null ? current : Settings.defaults();
+    }
+
+    public int unauthenticatedCount() {
+        if (authStateRef == null) {
+            return 0;
+        }
+        int count = 0;
+        for (org.bukkit.entity.Player player : Bukkit.getOnlinePlayers()) {
+            if (!authStateRef.isAuthenticated(player.getUniqueId())) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    public record ReloadOutcome(boolean swapped, List<String> restartOnlyChanged, String error) {
+    }
+
+    /**
+     * Re-reads config.yml on the main thread, validates a candidate snapshot, and swaps it in
+     * only when no restart-only key changed. Invalid or restart-only changes keep the old snapshot.
+     */
+    public ReloadOutcome reloadSettings() {
+        Settings current = getSettings();
+        reloadConfig();
+        Settings candidate;
+        try {
+            candidate = Settings.from(getConfig(), getDataFolder().toPath(), getLogger());
+        } catch (IllegalArgumentException ex) {
+            getLogger().warning("Reload refused, invalid configuration: " + ex.getMessage());
+            return new ReloadOutcome(false, List.of(), ex.getMessage());
+        }
+        List<String> restartOnly = Settings.restartOnlyChanges(current, candidate);
+        if (!restartOnly.isEmpty()) {
+            getLogger().warning("Reload refused, restart required for: " + String.join(", ", restartOnly));
+            return new ReloadOutcome(false, restartOnly, null);
+        }
+        settings = candidate;
+        getLogger().info("login-core configuration reloaded.");
+        return new ReloadOutcome(true, List.of(), null);
+    }
+
+    /** Appends one admin-audit line off the main thread; failures warn and never break the command. */
+    public void auditAdmin(String actor, String action, String target, String outcome) {
+        String line = java.time.Instant.now() + " actor=" + actor + " action=" + action
+            + " target=" + (target == null ? "-" : target) + " outcome=" + outcome;
+        ExecutorService pool = workers;
+        if (pool == null) {
+            getLogger().warning("Admin audit dropped (no worker pool): " + line);
+            return;
+        }
+        try {
+            pool.execute(() -> {
+                try {
+                    Files.writeString(getDataFolder().toPath().resolve("admin-audit.log"),
+                        line + "\n", java.nio.charset.StandardCharsets.UTF_8,
+                        java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+                } catch (IOException ex) {
+                    getLogger().warning("Could not write admin audit log: " + ex.getMessage());
+                }
+            });
+        } catch (RuntimeException ex) {
+            getLogger().warning("Could not queue admin audit write: " + ex.getMessage());
+        }
+    }
 
     /** 1-based, monotonic worker names so dumps and stack traces distinguish pooled threads. */
     static ThreadFactory workerThreadFactory(Logger logger) {
@@ -207,11 +280,12 @@ public final class LoginCore extends JavaPlugin {
             installPasswordLogFilter();
             bcryptWorkers = Storage.newBcryptExecutor(bcryptThreads);
             storage = new Storage(getDataFolder().toPath().resolve("logincore.db"),
-                parseCookieTtl(getConfig().getString("security.cookie-ttl", "7d")), bcryptWorkers);
+                getSettings().cookieTtl(), bcryptWorkers, getSettings().backupsKeep());
             sessionStore = new SessionStore(storage);
             workers = newWorkerPool(getLogger());
 
             AuthState authState = new AuthState();
+            authStateRef = authState;
             VerifiedSessions verifiedSessions = new VerifiedSessions();
             RateBudget mojangBudget = new RateBudget(
                 getConfig().getInt("mojang.global-lookups-per-10min", 400),
@@ -270,15 +344,18 @@ public final class LoginCore extends JavaPlugin {
             Consumer<Runnable> onMain = mainThread(this);
             // One per-name failure budget shared by the password commands.
             FailureTracker failureTracker = new FailureTracker();
+            failureTracker.setThresholdsSupplier(() -> getSettings().login());
             AuthService authService = new AuthService(this, workers, storage, authState,
                 authListener::onPasswordLogin, authBudget, onMain, failureTracker,
                 getConfig().getString("mode", "ENFORCE"), (name, ip) -> mojang.lookupName(name, ip),
                 cookieEnabled, uuid -> bedrockSettings.enabled() && bedrock.isBedrock(uuid),
                 sessionStore, sessionSettings);
+            authService.setSettingsSupplier(this::getSettings);
             LoginCommand loginCommand = new LoginCommand(this, authState, authService);
             RegisterCommand registerCommand = new RegisterCommand(this, authState, authService);
             ChangepasswordCommand changepasswordCommand =
                 new ChangepasswordCommand(this, workers, storage, authState, authBudget, onMain, failureTracker);
+            changepasswordCommand.setSettingsSupplier(this::getSettings);
             getCommand("login").setExecutor(loginCommand);
             getCommand("login").setTabCompleter(loginCommand);
             getCommand("register").setExecutor(registerCommand);
@@ -288,9 +365,10 @@ public final class LoginCore extends JavaPlugin {
             ClaimCommand claimCommand = new ClaimCommand(this, workers, storage, authState, authBudget, onMain, failureTracker);
             getCommand("claim").setExecutor(claimCommand);
             getCommand("claim").setTabCompleter(claimCommand);
-            getServer().getPluginManager().registerEvents(
-                new PreAuthRestrictionListener(this, authState, storage, workers, onMain,
-                    bedrock, authService, bedrockSettings, sessionStore, sessionSettings), this);
+            PreAuthRestrictionListener preAuth = new PreAuthRestrictionListener(this, authState, storage, workers, onMain,
+                    bedrock, authService, bedrockSettings, sessionStore, sessionSettings);
+            preAuth.setSettingsSupplier(this::getSettings);
+            getServer().getPluginManager().registerEvents(preAuth, this);
 
             pearlPersistence = new EnderPearlPersistence(this);
             String restoreTiming = getConfig().getString("persistence.ender-pearls.restore-timing", "ON_POST_AUTH");
@@ -434,76 +512,19 @@ public final class LoginCore extends JavaPlugin {
     }
 
     private boolean validConfiguration() {
-        String mode = getConfig().getString("mode", "ENFORCE");
-        if (!"ENFORCE".equalsIgnoreCase(mode) && !"SHADOW".equalsIgnoreCase(mode)) {
-            getLogger().severe("Invalid mode '" + mode + "'. Expected ENFORCE or SHADOW.");
-            return false;
-        }
-        String lookupFailure = getConfig().getString("on-lookup-failure", "DENY");
-        if (!validLookupFailurePolicy(lookupFailure)) {
-            getLogger().severe("Invalid on-lookup-failure value '" + lookupFailure + "'. Expected ALLOW or DENY.");
-            return false;
-        }
-        if ("ALLOW".equalsIgnoreCase(lookupFailure)) {
-            // Tolerated for compatibility only: UNKNOWN lookups are always denied.
-            getLogger().warning("on-lookup-failure: ALLOW is deprecated and ignored; UNKNOWN lookups are denied.");
-        }
-        bcryptThreads = getConfig().getInt("security.bcrypt-threads", 2);
-        if (bcryptThreads < 1) {
-            getLogger().severe("Invalid security.bcrypt-threads value '" + bcryptThreads + "'. Expected >= 1.");
-            return false;
-        }
-        String policy = getConfig().getString("existing-account-policy", "REQUIRE_PASSWORD_ONCE");
-        if (!validExistingAccountPolicy(policy)) {
-            getLogger().severe("Invalid existing-account-policy value '" + policy + "'.");
-            return false;
-        }
-        cookieEnabled = getConfig().getBoolean("cookie-enabled", true);
-        boolean configuredMigration = getConfig().getBoolean("migration-enabled", true);
-        // Q7: eviction without a cookie means an evicted cracked account can never be reclaimed.
-        migrationEnabled = configuredMigration && cookieEnabled;
-        if (configuredMigration && !cookieEnabled) {
-            getLogger().warning("migration-enabled requires cookie-enabled: premium-rename migration is disabled.");
-        }
-        for (String key : new String[]{"mojang.lookup-url", "mojang.lookup-fallback-url", "mojang.session-url"}) {
-            String url = getConfig().getString(key);
-            if (url == null || url.isBlank()) {
-                getLogger().severe("Missing required configuration value: " + key);
-                return false;
-            }
-        }
-        for (String key : new String[]{"mojang.lookup-url", "mojang.lookup-fallback-url"}) {
-            if (!validLookupTemplate(getConfig().getString(key))) {
-                getLogger().severe("Invalid " + key + " value '" + getConfig().getString(key)
-                    + "'. Expected exactly one %s placeholder and no other % characters.");
-                return false;
-            }
-        }
-        if (!validSessionUrl(getConfig().getString("mojang.session-url"))) {
-            getLogger().severe("Invalid mojang.session-url value '" + getConfig().getString("mojang.session-url")
-                + "'. Expected an https:// URL.");
-            return false;
-        }
-        var bedrockSection = getConfig().getConfigurationSection("bedrock");
+        Settings candidate;
         try {
-            var trusted = bedrockSection != null && bedrockSection.contains("trusted-addresses")
-                ? bedrockSection.getStringList("trusted-addresses")
-                : List.of("127.0.0.1", "::1");
-            bedrockSettings = BedrockSettings.from(
-                bedrockSection != null && bedrockSection.getBoolean("enabled", false),
-                bedrockSection == null ? "PASSWORD" : bedrockSection.getString("auth-mode", "PASSWORD"),
-                bedrockSection == null || bedrockSection.getBoolean("linked-only", true),
-                trusted,
-                bedrockSection == null || bedrockSection.getBoolean("forms", true),
-                bedrockSection == null ? 5 : bedrockSection.getInt("reshow-limit", 5),
-                getLogger());
+            candidate = Settings.from(getConfig(), getDataFolder().toPath(), getLogger());
         } catch (IllegalArgumentException ex) {
             getLogger().severe(ex.getMessage());
             return false;
         }
-        // Session settings use the draft's fallback+WARN parsing (single parser, like BedrockSettings
-        // is the single parser for its section); invalid values never fail startup.
-        sessionSettings = SessionSettings.from(getConfig().getConfigurationSection("session"), getLogger());
+        settings = candidate;
+        bcryptThreads = candidate.bcryptThreads();
+        cookieEnabled = candidate.cookieEnabled();
+        migrationEnabled = candidate.migrationEnabled();
+        bedrockSettings = candidate.bedrock();
+        sessionSettings = candidate.session();
         if (getCommand("logincore") == null) {
             getLogger().severe("The /logincore command is missing from plugin.yml.");
             return false;
@@ -512,7 +533,7 @@ public final class LoginCore extends JavaPlugin {
     }
 
     /** A lookup template is usable only with exactly one {@code %s} and no stray {@code %} characters. */
-    static boolean validLookupTemplate(String url) {
+    public static boolean validLookupTemplate(String url) {
         if (url == null) {
             return false;
         }
@@ -530,15 +551,15 @@ public final class LoginCore extends JavaPlugin {
         return placeholders == 1 && percents == 1;
     }
 
-    static boolean validSessionUrl(String url) {
+    public static boolean validSessionUrl(String url) {
         return url != null && url.startsWith("https://");
     }
 
-    static boolean validLookupFailurePolicy(String value) {
+    public static boolean validLookupFailurePolicy(String value) {
         return "ALLOW".equalsIgnoreCase(value) || "DENY".equalsIgnoreCase(value);
     }
 
-    static boolean validExistingAccountPolicy(String policy) {
+    public static boolean validExistingAccountPolicy(String policy) {
         return "REQUIRE_PASSWORD_ONCE".equalsIgnoreCase(policy) || "DENY".equalsIgnoreCase(policy);
     }
 

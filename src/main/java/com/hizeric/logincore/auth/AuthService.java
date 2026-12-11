@@ -3,6 +3,7 @@ package com.hizeric.logincore.auth;
 import com.hizeric.logincore.command.FailureTracker;
 import com.hizeric.logincore.command.InputSanitizer;
 import com.hizeric.logincore.command.PasswordPolicy;
+import com.hizeric.logincore.config.Settings;
 import com.hizeric.logincore.events.RegisterEvent;
 import com.hizeric.logincore.mojang.LookupResult;
 import com.hizeric.logincore.mojang.RateBudget;
@@ -27,9 +28,13 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 /**
@@ -45,7 +50,21 @@ public final class AuthService {
     public static final String SERVER_BUSY = "<red>Server is busy. Please try again.";
     public static final String LOGIN_FAILED = "<red>Login failed. Please try again.";
 
-    private static final int MAX_FAILURES = FailureTracker.MAX_FAILURES;
+    private volatile Supplier<Settings> settingsSupplier = Settings::defaults;
+    /** Successful registrations per IP this runtime (registration.max-per-ip; resets on restart). */
+    private final ConcurrentMap<String, AtomicInteger> registrationsPerIp = new ConcurrentHashMap<>();
+
+    /** Live settings source (production wiring points this at the plugin's volatile snapshot). */
+    public void setSettingsSupplier(Supplier<Settings> supplier) {
+        if (supplier != null) {
+            this.settingsSupplier = supplier;
+        }
+    }
+
+    private Settings settings() {
+        Settings current = settingsSupplier.get();
+        return current != null ? current : Settings.defaults();
+    }
 
     private final JavaPlugin plugin;
     private final Executor workers;
@@ -173,21 +192,39 @@ public final class AuthService {
             reply(player, "<red>Invalid password.");
             return;
         }
+        Settings current = settings();
+        if (!current.registration().enabled()) {
+            reply(player, "<red>Registration is disabled.");
+            return;
+        }
         if (!candidate.equals(confirmation)) {
             reply(player, "<red>Passwords do not match.");
             return;
         }
-        if (!PasswordPolicy.valid(candidate)) {
-            reply(player, "<red>Password must be between 6 and 72 bytes.");
+        if (!PasswordPolicy.valid(candidate, current.passwords())) {
+            int bytes = candidate.getBytes(StandardCharsets.UTF_8).length;
+            reply(player, bytes < current.passwords().minLength()
+                || bytes > current.passwords().maxLength()
+                ? PasswordPolicy.lengthMessage(current.passwords())
+                : "<red>That password is not allowed.");
             return;
         }
+        String ip = remoteIp(player);
+        int maxPerIp = current.registration().maxPerIp();
+        if (maxPerIp > 0) {
+            AtomicInteger count = registrationsPerIp.get(ip);
+            if (count != null && count.get() >= maxPerIp) {
+                reply(player, "<red>Registration limit reached for this IP.");
+                return;
+            }
+        }
         // One token per attempt caps both registrations and name lookups from the same IP.
-        if (!rateBudget.tryAcquireBoth(remoteIp(player))) {
+        if (!rateBudget.tryAcquireBoth(ip)) {
             reply(player, THROTTLED);
             return;
         }
         try {
-            workers.execute(() -> register(player, candidate));
+            workers.execute(() -> register(player, candidate, ip));
         } catch (RejectedExecutionException ex) {
             reply(player, SERVER_BUSY);
         }
@@ -231,11 +268,12 @@ public final class AuthService {
                 return;
             }
             int failureCount = failures.recordFailure(name);
-            if (failureCount >= MAX_FAILURES) {
+            int maxFailures = settings().login().maxFailures();
+            if (failureCount >= maxFailures) {
                 onMain.accept(() -> player.kick(miniMessage.deserialize(
                     "<red>Too many failed login attempts. Reconnect and try again.")));
             } else {
-                int remaining = Math.max(0, MAX_FAILURES - failureCount);
+                int remaining = Math.max(0, maxFailures - failureCount);
                 onMain.accept(() -> message(player, "<red>Incorrect password. " + remaining + " attempts remaining."));
             }
         } catch (TimeoutException ex) {
@@ -253,7 +291,7 @@ public final class AuthService {
         }
     }
 
-    private void register(Player player, String password) {
+    private void register(Player player, String password, String ip) {
         String name = player.getName();
         try {
             String classification = storage.classification(name).get(5, TimeUnit.SECONDS).orElse(null);
@@ -283,6 +321,7 @@ public final class AuthService {
                 onMain.accept(() -> message(player, "<red>That account is already registered. Use /login."));
                 return;
             }
+            registrationsPerIp.computeIfAbsent(ip, key -> new AtomicInteger()).incrementAndGet();
             storage.setLoggedIn(name).get(5, TimeUnit.SECONDS);
             // Register auto-auth (just-set password) goes through this same AuthService success
             // seam, so it issues a session exactly like a password login; Bedrock is excluded.

@@ -727,6 +727,12 @@ public final class LoginListener implements Listener {
     }
 
     private Component message(String key) {
+        if (plugin instanceof com.hizeric.logincore.LoginCore core) {
+            String configured = core.getSettings().message(key);
+            if (configured != null && !configured.isBlank()) {
+                return miniMessage.deserialize(configured);
+            }
+        }
         // Async pre-login paths use the construction-time snapshots; other keys fall back to config.
         String text = switch (key) {
             case "identity-conflict" -> identityConflictMessage;

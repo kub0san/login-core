@@ -57,6 +57,20 @@ The shipped `config.yml` sets `mode: ENFORCE` — that is the first-run default 
 
 Notable shipped defaults include `existing-account-policy: REQUIRE_PASSWORD_ONCE`, `use-premium-uuid: true`, `stable-offline-uuid: true`, `migration-enabled: true`, and `cookie-enabled: true`; see `src/main/resources/config.yml` for the full set, including the `rate-limit:`, `throttle:`, `security:` and `persistence.ender-pearls:` sections. Lookup failures (`UNKNOWN` with no stored link) are always denied — there is no allow option; a legacy `on-lookup-failure: ALLOW` key in an old config is ignored and logged as deprecated for one release.
 
+### AuthMe-style settings, reload, and messages (`registration:`, `passwords:`, `login:`, `restrictions:`)
+
+Config version 2 adds these sections; old files gain the new keys at startup and keep every existing value (the pre-Phase-D `restrictions.cancel-teleport-events` / `allow-ender-pearl-teleport` keys still work). Shipped defaults preserve the historical behaviour exactly:
+
+- `registration.enabled: true` — set `false` to refuse `/register`. `max-per-ip: 0` means no extra cap (the shared `rate-limit.ip-attempts-per-minute` budget of 20/min already throttles register attempts); a positive value caps successful registrations per IP per runtime (the counter resets on restart). `require-confirm` (shipped `false`) has no confirm flow in this build — `true` warns at startup and is ignored. `allow-unregister` is reserved: there is no `/unregister` command in this build.
+- `passwords:` — `min-length: 6` / `max-length: 72` are **UTF-8 byte** counts (BCrypt truncates at 72 bytes), exactly as enforced before. `forbidden: [password, 123456, qwerty]` is a tightening: those exact passwords (case-insensitive) are now refused on register and password change. `regex: ""` means no extra rule; a non-empty Java regex must full-match the password (an invalid regex refuses startup).
+- `login:` — `timeout: 60s` kicks unauthenticated players; `max-failures: 5` / `failure-window: 60s` is the shared per-name budget for `/login`, `/changepassword` and `/claim`. `on-max-failures: KICK` is today's behaviour (attempts refused during the window; the unauthenticated-timeout kick is unchanged). `TEMPBAN` is parsed but unavailable in this build — startup warns and falls back to `KICK`. Durations accept `45s`/`10m`/`12h`/`7d`.
+- `restrictions:` — `allow-chat: false`, `allow-move: false`, `allow-commands: [login, register, claim]`, `hide-join-quit: false` (join/quit messages are broadcast, as before), `hide-chat: true` (with chat blocked, cancelling already hides it), `allow-teleport-when-unauth: false`, plus the existing `cancel-teleport-events` / `allow-ender-pearl-teleport` keys.
+- `backups.keep: 5` bounds migration database backups: after each new backup the oldest are pruned (`0` keeps all).
+
+`/logincore reload` (permission `logincore.admin`) re-reads `config.yml`, validates it with the same rules as startup, and swaps the settings only if validation passes **and** no restart-only key changed (restart-only: mode/policy/premium-UUID/stable-UUID/migration/cookie/debug/handshake-timeout, `security.bcrypt-threads` and `cookie-ttl`, all `mojang.*`, `throttle.*`, `rate-limit.*`, `bedrock.*`, `session.*`, `persistence.ender-pearls.*`, and `messages.*` overrides — those components are built once at startup). A restart-only change refuses the whole reload and lists the changed keys; an invalid file keeps the running settings.
+
+`messages.language: en` loads overrides from `plugins/LoginCore/messages/<language>.yml` for the seven kick keys only (`invalid-name`, `name-reserved`, `verify-failed`, `lookup-unavailable`, `account-conflict`, `identity-conflict`, `throttled`); a missing file or key falls back to the inline `config.yml` strings. Hardcoded player-facing strings elsewhere are not translated. Because the handshake listeners snapshot kick messages at construction, language/override changes require a restart (reload refuses them).
+
 ### Passwords in the server log
 
 Paper logs every executed command, so typed `/login`, `/register`, `/changepassword` and `/claim` arguments can end up in `logs/latest.log`. Java dialog submissions no longer dispatch a command — they call the auth service directly via a dialog callback — but typed commands still can. login-core installs a Log4j2 filter that masks those arguments (`/login ***`) when Paper's bundled log4j-core is present. This is best-effort mitigation, verified by unit tests of the masking logic rather than on a live 1.21.11 server: still treat server logs and their backups as secret-bearing, restrict access to them, and rotate/shred old logs accordingly.
@@ -111,12 +125,14 @@ Only `/logincore` is gated by `logincore.admin` (default: operators); `/login`, 
 | `/logincore status [name]` | `logincore.admin` (default: op) | login-core administration; show status, optionally for one player |
 | `/logincore sessions <name>` | `logincore.admin` (default: op) | List live persistent sessions for an account (no tokens) |
 | `/logincore sessions revoke <name>` | `logincore.admin` (default: op) | Revoke all persistent sessions for an account |
+| `/logincore reload` | `logincore.admin` (default: op) | Re-read config.yml and swap reloadable settings (refuses restart-only changes) |
+| `/logincore status json` | `logincore.admin` (default: op) | Single-line JSON status with counts only (no names/IPs/tokens) |
 | `/login <password>` | — | Log in to an offline account |
 | `/register <password> <password>` | — | Register an offline account |
 | `/changepassword <old> <new>` | — | Change your offline account password |
 | `/claim <old-username> <password>` | — | Move your offline account and data to your current (new) username |
 
-Tab completion for `/logincore` offers `status` and `sessions` as the first argument and, after them, online player names.
+Tab completion for `/logincore` offers `status`, `sessions` and `reload` as the first argument and, after them, online player names (`status` also offers `json`). Admin actions (session revoke, reload success/refusals) are appended to `plugins/LoginCore/admin-audit.log` (actor, action, target name, outcome, timestamp — no IPs or tokens); the file is unbounded and is the operator's to rotate. Audit failures only log a warning and never break the command.
 
 login-core stores links, classifications and account state in `plugins/LoginCore/logincore.db`. Exemptions and the grandfather bypass are gone: there is no exemption command, table, or report field.
 

@@ -2,6 +2,7 @@ package com.hizeric.logincore.session;
 
 import com.hizeric.logincore.auth.AuthService;
 import com.hizeric.logincore.bedrock.BedrockSettings;
+import com.hizeric.logincore.config.Settings;
 import com.hizeric.logincore.bedrock.BedrockSupport;
 import com.hizeric.logincore.events.LoginEvent;
 import com.hizeric.logincore.storage.Storage;
@@ -66,6 +67,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /** Restricts players until they are authenticated. */
 public final class PreAuthRestrictionListener implements Listener {
@@ -74,7 +76,6 @@ public final class PreAuthRestrictionListener implements Listener {
     // safe to allow pre-auth (the player is by definition not logged in under the new name).
     private static final Set<String> ALLOWED_COMMANDS =
         Set.of("login", "register", "claim");
-    private static final long TIMEOUT_MILLIS = 60_000L;
     private static final long CHECK_PERIOD_TICKS = 100L; // 5 seconds at 20 TPS
     private static final MiniMessage MINI_MESSAGE = MiniMessage.miniMessage();
     private static final Component COMMAND_DENIED =
@@ -101,6 +102,23 @@ public final class PreAuthRestrictionListener implements Listener {
     private final SessionStore sessions;
     private final SessionSettings sessionSettings;
     private volatile BukkitTask timeoutTask;
+    private volatile Supplier<Settings> settingsSupplier = Settings::defaults;
+
+    /** Live settings source (production wiring points this at the plugin's volatile snapshot). */
+    public void setSettingsSupplier(Supplier<Settings> supplier) {
+        if (supplier != null) {
+            this.settingsSupplier = supplier;
+        }
+    }
+
+    private Settings settings() {
+        Settings current = settingsSupplier.get();
+        return current != null ? current : Settings.defaults();
+    }
+
+    private Settings.RestrictionsSettings restrictions() {
+        return settings().restrictions();
+    }
 
     /** Test seam: runs main-thread callbacks inline; production wiring passes a scheduling seam. */
     public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers) {
@@ -141,6 +159,13 @@ public final class PreAuthRestrictionListener implements Listener {
     @EventHandler(priority = EventPriority.LOWEST)
     public void onPlayerJoin(PlayerJoinEvent event) {
         onJoin(event.getPlayer());
+        if (restrictions().hideJoinQuit() && isRestricted(event.getPlayer())) {
+            try {
+                event.joinMessage(null);
+            } catch (RuntimeException ex) {
+                plugin.getLogger().fine("Could not hide join message: " + ex.getMessage());
+            }
+        }
     }
 
     void onJoin(Player player) {
@@ -487,6 +512,13 @@ public final class PreAuthRestrictionListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerQuit(PlayerQuitEvent event) {
+        if (restrictions().hideJoinQuit() && isRestricted(event.getPlayer())) {
+            try {
+                event.quitMessage(null);
+            } catch (RuntimeException ex) {
+                plugin.getLogger().fine("Could not hide quit message: " + ex.getMessage());
+            }
+        }
         onQuit(event.getPlayer());
     }
 
@@ -539,7 +571,11 @@ public final class PreAuthRestrictionListener implements Listener {
     }
 
     static boolean isCommandAllowed(String message) {
-        if (message == null) {
+        return isCommandAllowed(message, ALLOWED_COMMANDS);
+    }
+
+    static boolean isCommandAllowed(String message, Set<String> allowed) {
+        if (message == null || allowed == null) {
             return false;
         }
         String trimmed = message.stripLeading();
@@ -551,7 +587,11 @@ public final class PreAuthRestrictionListener implements Listener {
         if (colon >= 0) {
             label = label.substring(colon + 1);
         }
-        return ALLOWED_COMMANDS.contains(label.toLowerCase(Locale.ROOT));
+        return allowed.contains(label.toLowerCase(Locale.ROOT));
+    }
+
+    private boolean commandAllowedNow(String message) {
+        return isCommandAllowed(message, restrictions().allowCommands());
     }
 
     static boolean isTimedOut(long joinedAtMillis, long nowMillis, long timeoutMillis) {
@@ -570,7 +610,7 @@ public final class PreAuthRestrictionListener implements Listener {
         long now = System.currentTimeMillis();
         for (Map.Entry<String, Long> entry : joinedAt.entrySet()) {
             String name = entry.getKey();
-            if (!isTimedOut(entry.getValue(), now, TIMEOUT_MILLIS)) {
+            if (!isTimedOut(entry.getValue(), now, settings().login().timeout().toMillis())) {
                 continue;
             }
             UUID uuid = joinedUuids.get(name);
@@ -596,6 +636,10 @@ public final class PreAuthRestrictionListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onChat(AsyncChatEvent event) {
+        // allow-chat false (default/today): cancel, which also hides the message from everyone.
+        if (restrictions().allowChat()) {
+            return;
+        }
         if (cancelIfRestricted(event.getPlayer(), event)) {
             event.getPlayer().sendMessage(COMMAND_DENIED);
         }
@@ -603,7 +647,7 @@ public final class PreAuthRestrictionListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onCommand(PlayerCommandPreprocessEvent event) {
-        if (isCommandAllowed(event.getMessage())) {
+        if (commandAllowedNow(event.getMessage())) {
             return;
         }
         if (cancelIfRestricted(event.getPlayer(), event)) {
@@ -613,6 +657,9 @@ public final class PreAuthRestrictionListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onMove(PlayerMoveEvent event) {
+        if (restrictions().allowMove()) {
+            return;
+        }
         Player player = event.getPlayer();
         if (!cancelIfRestricted(player, event)) {
             return;
@@ -710,11 +757,15 @@ public final class PreAuthRestrictionListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onTeleport(PlayerTeleportEvent event) {
-        if (!plugin.getConfig().getBoolean("restrictions.cancel-teleport-events", true)) {
+        Settings.RestrictionsSettings restrictions = restrictions();
+        if (restrictions.allowTeleportWhenUnauth()) {
+            return;
+        }
+        if (!restrictions.cancelTeleportEvents()) {
             return;
         }
         if (event.getCause() == PlayerTeleportEvent.TeleportCause.ENDER_PEARL
-                && plugin.getConfig().getBoolean("restrictions.allow-ender-pearl-teleport", false)) {
+                && restrictions.allowEnderPearlTeleport()) {
             return;
         }
         cancelIfRestricted(event.getPlayer(), event);
@@ -772,7 +823,7 @@ public final class PreAuthRestrictionListener implements Listener {
             if (colon >= 0) {
                 label = label.substring(colon + 1);
             }
-            return !ALLOWED_COMMANDS.contains(label.toLowerCase(Locale.ROOT));
+            return !restrictions().allowCommands().contains(label.toLowerCase(Locale.ROOT));
         });
     }
 

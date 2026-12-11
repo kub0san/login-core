@@ -249,6 +249,19 @@ public final class SessionStore {
         });
     }
 
+    /** Live (unrevoked, unexpired) session count across all accounts; counts only, no tokens. */
+    public CompletableFuture<Integer> countLive(long now) {
+        return db.run(connection -> {
+            try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT COUNT(*) FROM login_sessions WHERE revoked_at IS NULL AND expires_at > ?")) {
+                statement.setLong(1, now);
+                try (ResultSet result = statement.executeQuery()) {
+                    return result.next() ? result.getInt(1) : 0;
+                }
+            }
+        });
+    }
+
     /** Deletes sessions that expired or were revoked before {@code olderThanMillis}. Run from the async cleanup task. */
     public CompletableFuture<Integer> purge(long olderThanMillis) {
         return db.run(connection -> {

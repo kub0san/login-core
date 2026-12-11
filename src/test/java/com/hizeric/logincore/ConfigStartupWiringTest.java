@@ -22,7 +22,7 @@ class ConfigStartupWiringTest {
         int validationCall = source.indexOf("validConfiguration()", prepareCall);
         int legacyImport = source.indexOf("LegacyAccountImport.importIfNeeded");
         int reconcile = source.indexOf("ConfigUpdater.reconcile");
-        int reload = source.indexOf("reloadConfig()");
+        int reload = source.indexOf("reloadConfig()", reconcile);
         int validationDecl = source.lastIndexOf("validConfiguration()");
 
         assertTrue(legacyMigration >= 0, "startup must call migrateLegacyDataFolder()");

@@ -1,5 +1,6 @@
 package com.hizeric.logincore.command;
 
+import com.hizeric.logincore.config.Settings;
 import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
@@ -19,12 +20,27 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 public final class ChangepasswordCommand implements CommandExecutor, TabCompleter {
 
-    private static final int MAX_FAILURES = FailureTracker.MAX_FAILURES;
+    private volatile Supplier<Settings> settingsSupplier = Settings::defaults;
+
+    /** Live settings source (production wiring points this at the plugin's volatile snapshot). */
+    public void setSettingsSupplier(Supplier<Settings> supplier) {
+        if (supplier != null) {
+            this.settingsSupplier = supplier;
+            ipFailures.setThresholdsSupplier(() -> settings().login());
+        }
+    }
+
+    private Settings settings() {
+        Settings current = settingsSupplier.get();
+        return current != null ? current : Settings.defaults();
+    }
 
     private final JavaPlugin plugin;
     private final RateBudget rateBudget;
@@ -72,8 +88,11 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
             message(sender, "<red>Invalid password.");
             return true;
         }
-        if (!PasswordPolicy.valid(args[1])) {
-            message(sender, "<red>Password must be between 6 and 72 bytes.");
+        Settings.PasswordSettings policy = settings().passwords();
+        if (!PasswordPolicy.valid(args[1], policy)) {
+            int bytes = args[1].getBytes(StandardCharsets.UTF_8).length;
+            message(sender, bytes < policy.minLength() || bytes > policy.maxLength()
+                ? PasswordPolicy.lengthMessage(policy) : "<red>That password is not allowed.");
             return true;
         }
         if (args[0].equals(args[1])) {
@@ -146,11 +165,12 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
         }
     }
 
-    /** Wrong old passwords count per name and per IP; either budget reaching five locks the caller out. */
+    /** Wrong old passwords count per name and per IP; either budget reaching the limit locks out. */
     private boolean tooManyFailures(String name, String ip) {
         int nameCount = failures.recordFailure(name);
         int ipCount = ipFailures.recordFailure(ip);
-        return nameCount >= MAX_FAILURES || ipCount >= MAX_FAILURES;
+        int limit = settings().login().maxFailures();
+        return nameCount >= limit || ipCount >= limit;
     }
 
     private static String remoteIp(Player player) {
