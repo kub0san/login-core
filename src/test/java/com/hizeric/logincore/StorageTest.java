@@ -29,9 +29,11 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
@@ -889,6 +891,121 @@ class StorageTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void sqlQueueSaturationRejectsOverflowExceptionallyWhileThreadBlocked() throws Exception {
+        Path database = temporaryDirectory.resolve("sql-saturation.db");
+        Storage storage = new Storage(database);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            CompletableFuture<Object> blocker = storage.run(connection -> {
+                started.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new SQLException("blocked SQL work interrupted", ex);
+                }
+                return null;
+            });
+            assertTrue(started.await(5, TimeUnit.SECONDS), "blocking SQL work should be running");
+
+            List<CompletableFuture<Boolean>> futures = new ArrayList<>();
+            for (int i = 0; i < 600; i++) {
+                futures.add(storage.isRegistered("OverflowGuy"));
+            }
+            CompletableFuture<Boolean> rejected = futures.stream()
+                .filter(CompletableFuture::isCompletedExceptionally)
+                .findFirst()
+                .orElseThrow(() -> new AssertionError(
+                    "overflow must complete exceptionally while the SQL thread is blocked, not queue unbounded"));
+            ExecutionException ex = assertThrows(ExecutionException.class,
+                () -> rejected.get(1, TimeUnit.SECONDS));
+            assertTrue(ex.getCause() instanceof RejectedExecutionException,
+                "overflow cause must be RejectedExecutionException, was " + ex.getCause());
+            assertFalse(blocker.isDone(), "blocker is still holding the SQL thread");
+        } finally {
+            release.countDown();
+            storage.close();
+        }
+    }
+
+    @Test
+    void cancelledRegistrationAttemptWritesNoRow() throws Exception {
+        // registerOffline chains BCrypt (workers) into the SQL insert via a derived future:
+        // cancelling the returned future must stop the queued SQL write, not just discard it.
+        Path database = temporaryDirectory.resolve("cancelled-write.db");
+        CountDownLatch hashRelease = new CountDownLatch(1);
+        CountDownLatch hashDone = new CountDownLatch(1);
+        java.util.concurrent.ExecutorService backing = java.util.concurrent.Executors.newSingleThreadExecutor();
+        Executor blockingWorkers = task -> backing.execute(() -> {
+            try {
+                hashRelease.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            try {
+                task.run();
+            } finally {
+                hashDone.countDown();
+            }
+        });
+        Storage storage = new Storage(database, Duration.ofDays(7), blockingWorkers);
+        CountDownLatch sqlStarted = new CountDownLatch(1);
+        CountDownLatch sqlRelease = new CountDownLatch(1);
+        try {
+            // Occupy the single SQL thread so the registration insert stays queued behind it.
+            storage.run(connection -> {
+                sqlStarted.countDown();
+                try {
+                    sqlRelease.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new SQLException("blocked SQL work interrupted", ex);
+                }
+                return null;
+            });
+            assertTrue(sqlStarted.await(5, TimeUnit.SECONDS), "blocking SQL work should be running");
+
+            CompletableFuture<Boolean> attempt = storage.registerOffline("GhostReg", "secret12");
+            hashRelease.countDown();
+            assertTrue(hashDone.await(10, TimeUnit.SECONDS), "BCrypt task should have run");
+            // The insert is now queued on the blocked SQL thread; cancelling the attempt must
+            // stop that queued write when it is eventually dequeued.
+            assertTrue(attempt.cancel(true), "attempt should cancel while its insert is queued");
+            sqlRelease.countDown();
+            // Barrier: any SQL work enqueued by the (pre-fix) chain is ahead of this in the
+            // single-threaded FIFO queue, so completing it means the write had its chance.
+            storage.summary().get(10, TimeUnit.SECONDS);
+
+            assertTrue(attempt.isCancelled());
+            assertFalse(storage.isRegistered("GhostReg").get(), "cancelled attempt must write no account row");
+            try (Connection connection = open(database)) {
+                assertEquals(0, countAccounts(connection), "cancelled attempt must write no account row");
+                assertNull(classification(connection, "ghostreg"),
+                    "cancelled attempt must write no classification row");
+            }
+        } finally {
+            hashRelease.countDown();
+            sqlRelease.countDown();
+            backing.shutdownNow();
+            storage.close();
+        }
+    }
+
+    @Test
+    void submitAfterCloseFailsExceptionally() throws Exception {
+        Storage storage = new Storage(temporaryDirectory.resolve("submit-after-close.db"));
+        storage.close();
+
+        CompletableFuture<Boolean> future = storage.isRegistered("LateGuy");
+        assertTrue(future.isCompletedExceptionally(), "submit after close must fail exceptionally, not enqueue");
+        ExecutionException ex = assertThrows(ExecutionException.class,
+            () -> future.get(1, TimeUnit.SECONDS));
+        assertTrue(ex.getCause() instanceof RejectedExecutionException,
+            "closed-storage cause must be RejectedExecutionException, was " + ex.getCause());
     }
 
     @Test

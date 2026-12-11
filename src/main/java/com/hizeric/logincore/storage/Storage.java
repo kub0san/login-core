@@ -23,12 +23,17 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.logging.Logger;
 
 public final class Storage implements AutoCloseable, Db {
@@ -40,11 +45,18 @@ public final class Storage implements AutoCloseable, Db {
     private final Executor workers;
     /** Non-null only when this instance created (and must shut down) the BCrypt workers. */
     private final ExecutorService ownedWorkers;
-    private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "login-core-SQLite");
-        thread.setDaemon(true);
-        return thread;
-    });
+    /** Bounds queued SQL work so a login flood cannot grow memory without limit (#12). */
+    private static final int SQL_QUEUE_CAPACITY = 256;
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1,
+        0L, TimeUnit.MILLISECONDS,
+        new ArrayBlockingQueue<>(SQL_QUEUE_CAPACITY),
+        runnable -> {
+            Thread thread = new Thread(runnable, "login-core-SQLite");
+            thread.setDaemon(true);
+            return thread;
+        },
+        new ThreadPoolExecutor.AbortPolicy());
     private final Path databasePath;
     private final Duration restoreTokenTtl;
     private final int backupsKeep;
@@ -533,8 +545,8 @@ public final class Storage implements AutoCloseable, Db {
         }
         String normalized = normalize(name);
         // BCrypt off the caller thread; only the insert touches the SQL connection.
-        return CompletableFuture.supplyAsync(() -> hashPassword(password), workers)
-            .thenCompose(hashed -> submit(() -> inTransaction(() -> {
+        return chain(CompletableFuture.supplyAsync(() -> hashPassword(password), workers),
+            hashed -> submit(() -> inTransaction(() -> {
             if (!insertAccountRow(normalized, name, hashed)) {
                 connection.rollback();
                 return false;
@@ -553,8 +565,8 @@ public final class Storage implements AutoCloseable, Db {
             return CompletableFuture.completedFuture(false);
         }
         String normalized = classificationKey(name);
-        return CompletableFuture.supplyAsync(() -> hashPassword(password), workers)
-            .thenCompose(hashed -> submit(() -> inTransaction(() -> {
+        return chain(CompletableFuture.supplyAsync(() -> hashPassword(password), workers),
+            hashed -> submit(() -> inTransaction(() -> {
             int inserted = insertClassification(normalized, "OFFLINE");
             if (inserted == 0 && !"OFFLINE".equals(storedClassification(normalized))) {
                 connection.rollback();
@@ -718,12 +730,12 @@ public final class Storage implements AutoCloseable, Db {
                 || newPassword.isBlank()) {
             return CompletableFuture.completedFuture(false);
         }
-        return verifyPassword(name, oldPassword).thenCompose(ok -> {
+        return chain(verifyPassword(name, oldPassword), ok -> {
             if (!ok) {
                 return CompletableFuture.completedFuture(false);
             }
-            return CompletableFuture.supplyAsync(() -> hashPassword(newPassword), workers)
-                .thenCompose(hashed -> submit(() -> inTransaction(() -> {
+            return chain(CompletableFuture.supplyAsync(() -> hashPassword(newPassword), workers),
+                hashed -> submit(() -> inTransaction(() -> {
                     long now = Instant.now().toEpochMilli();
                     int updated;
                     try (PreparedStatement statement = connection.prepareStatement(
@@ -1729,13 +1741,81 @@ public final class Storage implements AutoCloseable, Db {
     }
 
     private <T> CompletableFuture<T> submit(SqlOperation<T> operation) {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return operation.run();
-            } catch (SQLException ex) {
-                throw new CompletionException(new IllegalStateException("login-core storage operation failed", ex));
+        CompletableFuture<T> future = new CompletableFuture<>();
+        if (closed.get()) {
+            future.completeExceptionally(new RejectedExecutionException("login-core storage is closed"));
+            return future;
+        }
+        try {
+            executor.execute(() -> {
+                // Cancellation check at execution time: a future cancelled while queued
+                // must skip its write entirely, not merely discard the result (#12).
+                if (future.isCancelled()) {
+                    return;
+                }
+                try {
+                    future.complete(operation.run());
+                } catch (SQLException ex) {
+                    future.completeExceptionally(new CompletionException(
+                        new IllegalStateException("login-core storage operation failed", ex)));
+                } catch (Throwable ex) {
+                    future.completeExceptionally(ex);
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            // Queue saturated (AbortPolicy): fail the future, never run on the caller thread.
+            future.completeExceptionally(ex);
+        }
+        return future;
+    }
+
+    /**
+     * Like {@code thenCompose}, but cancellation propagates: cancelling the returned future
+     * before the prior stage completes skips the next stage, and cancelling it while the next
+     * stage is queued cancels that stage (whose {@link #submit} then skips its write) (#12).
+     * Plain {@code thenCompose} does neither for an already-created inner future.
+     */
+    private <A, T> CompletableFuture<T> chain(CompletableFuture<A> prior,
+                                              Function<A, CompletableFuture<T>> next) {
+        CompletableFuture<T> result = new CompletableFuture<>();
+        AtomicReference<CompletableFuture<T>> inner = new AtomicReference<>();
+        prior.whenComplete((value, error) -> {
+            if (error != null) {
+                result.completeExceptionally(error);
+                return;
             }
-        }, executor);
+            if (result.isDone()) {
+                return; // cancelled while the prior stage ran: never create the write
+            }
+            CompletableFuture<T> nextFuture;
+            try {
+                nextFuture = next.apply(value);
+            } catch (Throwable ex) {
+                result.completeExceptionally(ex);
+                return;
+            }
+            inner.set(nextFuture);
+            if (result.isCancelled()) {
+                nextFuture.cancel(true);
+                return;
+            }
+            nextFuture.whenComplete((nextValue, nextError) -> {
+                if (nextError != null) {
+                    result.completeExceptionally(nextError);
+                } else {
+                    result.complete(nextValue);
+                }
+            });
+        });
+        result.whenComplete((value, error) -> {
+            if (result.isCancelled()) {
+                CompletableFuture<T> nextFuture = inner.get();
+                if (nextFuture != null) {
+                    nextFuture.cancel(true);
+                }
+            }
+        });
+        return result;
     }
 
     private static String normalize(String name) {
@@ -1751,6 +1831,7 @@ public final class Storage implements AutoCloseable, Db {
 
     @Override
     public void close() {
+        closed.set(true);
         executor.shutdown();
         try {
             if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {

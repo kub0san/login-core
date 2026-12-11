@@ -106,13 +106,13 @@ public final class LoginListener implements Listener {
                                boolean migrationEnabled, boolean cookieEnabled,
                                BedrockSupport bedrock, boolean bedrockEnabled) {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin,
-            name -> storage.setLoggedIn(name).join(),
-            name -> storage.isRegistered(name).join(),
+            name -> await(storage.setLoggedIn(name)),
+            name -> await(storage.isRegistered(name)),
             (name, password) -> {
-                if (!storage.registerPlayer(name, password).join()) {
+                if (!await(storage.registerPlayer(name, password))) {
                     return false;
                 }
-                storage.setLoggedIn(name).join();
+                await(storage.setLoggedIn(name));
                 return true;
             }, bukkitBanCheck(plugin), mainThreadExecutor(plugin), bedrock, bedrockEnabled);
         this.migrationEnabled = migrationEnabled;
@@ -122,13 +122,13 @@ public final class LoginListener implements Listener {
     public LoginListener(Plugin plugin, AuthState authState, Storage storage,
                                VerifiedSessions verifiedSessions, Consumer<String> onVerifiedLogin) {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin,
-            name -> storage.setLoggedIn(name).join(),
-            name -> storage.isRegistered(name).join(),
+            name -> await(storage.setLoggedIn(name)),
+            name -> await(storage.isRegistered(name)),
             (name, password) -> {
-                if (!storage.registerPlayer(name, password).join()) {
+                if (!await(storage.registerPlayer(name, password))) {
                     return false;
                 }
-                storage.setLoggedIn(name).join();
+                await(storage.setLoggedIn(name));
                 return true;
             }, bukkitBanCheck(plugin), mainThreadExecutor(plugin));
     }
@@ -276,8 +276,8 @@ public final class LoginListener implements Listener {
             if (session.link().isEmpty()
                     && session.mojangSession().status() == MojangClient.SessionStatus.VERIFIED
                     && session.mojangSession().uuid() != null) {
-                Optional<UUID> renamedUuid = storage.premiumRenameStableUuid(
-                    session.mojangSession().uuid().toString(), event.getName()).join();
+                Optional<UUID> renamedUuid = await(storage.premiumRenameStableUuid(
+                    session.mojangSession().uuid().toString(), event.getName()));
                 if (renamedUuid.isPresent()) {
                     event.setPlayerProfile(profileFactory.apply(renamedUuid.get(), event.getName()));
                     return;
@@ -296,7 +296,7 @@ public final class LoginListener implements Listener {
             if (original == null) {
                 throw new IllegalStateException("no offline UUID supplied by Paper");
             }
-            resolved = storage.resolveOfflineIdentity(event.getName(), original).join();
+            resolved = await(storage.resolveOfflineIdentity(event.getName(), original));
         } catch (CompletionException | RejectedExecutionException | IllegalStateException ex) {
             plugin.getLogger().severe("Offline identity resolution failed for " + event.getName()
                 + ": " + ex.getMessage());
@@ -426,7 +426,7 @@ public final class LoginListener implements Listener {
                 String key = registrationKey(event.getName(), event.getAddress());
                 String token = "";
                 try {
-                    token = storage.authmeToken(event.getName()).join().orElse("");
+                    token = await(storage.authmeToken(event.getName())).orElse("");
                 } catch (CompletionException | RejectedExecutionException ex) {
                     plugin.getLogger().warning("Could not read the created account token for "
                         + event.getName() + ": " + ex.getMessage());
@@ -446,8 +446,8 @@ public final class LoginListener implements Listener {
 
     /**
      * IP-only persistent-session restore at pre-login (Phase C3b). Runs on the async pre-login
-     * thread like the surrounding handler (storage waits via {@code join()} are the existing
-     * pattern here). The IP key comes from {@code event.getAddress()} — the same source
+     * thread like the surrounding handler (storage waits use {@link #await}, bounded like
+     * AuthService's). The IP key comes from {@code event.getAddress()} — the same source
      * {@link VerifiedSessions} uses — inheriting defect K-1; do not rely on this behind a proxy
      * (see DEVIATIONS). Fail closed on every doubt; no cookie is presented in this mode.
      */
@@ -463,7 +463,7 @@ public final class LoginListener implements Listener {
         }
         try {
             String nameLower = event.getName().toLowerCase(Locale.ROOT);
-            String classification = storage.classification(event.getName()).join().orElse(null);
+            String classification = await(storage.classification(event.getName())).orElse(null);
             boolean bedrockPlayer = bedrock.isBedrock(event.getUniqueId());
             if (!SessionStore.eligibleForSession(classification, bedrockPlayer)
                     || !isRegistered.test(event.getName())) {
@@ -474,7 +474,7 @@ public final class LoginListener implements Listener {
                 return false;
             }
             Optional<SessionStore.Stored> found =
-                sessions.findByNameAndIp(nameLower, ipKey, sessionSettings.ipMatch()).join();
+                await(sessions.findByNameAndIp(nameLower, ipKey, sessionSettings.ipMatch()));
             if (found.isEmpty()) {
                 return false;
             }
@@ -484,12 +484,12 @@ public final class LoginListener implements Listener {
                 false, ipKey, now);
             switch (verdict) {
                 case RESTORE -> {
-                    sessions.touch(stored.id(), now).join();
+                    await(sessions.touch(stored.id(), now));
                     authState.authenticate(event.getUniqueId());
                     return true;
                 }
-                case IP_CHANGED -> sessions.revoke(stored.id(), "IP_CHANGED", now).join();
-                case EXPIRED -> sessions.revoke(stored.id(), "EXPIRED", now).join();
+                case IP_CHANGED -> await(sessions.revoke(stored.id(), "IP_CHANGED", now));
+                case EXPIRED -> await(sessions.revoke(stored.id(), "EXPIRED", now));
                 case NONE -> {
                     // No grant; leave the row for the normal password flow.
                 }
@@ -568,7 +568,7 @@ public final class LoginListener implements Listener {
             return false;
         }
         try {
-            return storage.linkByUuid(session.mojangSession().uuid().toString()).join()
+            return await(storage.linkByUuid(session.mojangSession().uuid().toString()))
                 .map(byUuid -> !byUuid.name().equalsIgnoreCase(session.name()))
                 .orElse(false);
         } catch (RuntimeException ex) {
@@ -589,7 +589,7 @@ public final class LoginListener implements Listener {
         try {
             String mojangUuid = session.mojangSession().uuid().toString();
             if (session.link().isEmpty()) {
-                Optional<Storage.Link> byUuid = storage.linkByUuid(mojangUuid).join();
+                Optional<Storage.Link> byUuid = await(storage.linkByUuid(mojangUuid));
                 if (byUuid.isPresent() && !byUuid.get().name().equalsIgnoreCase(session.name())) {
                     String oldName = byUuid.get().name();
                     if (!migrationEnabled) {
@@ -599,8 +599,8 @@ public final class LoginListener implements Listener {
                         return CommitResult.CONFLICT;
                     }
                     String newToken = UUID.randomUUID().toString();
-                    Storage.RenameMigrationResult migrated = storage.migratePremiumRename(
-                        oldName, session.name(), mojangUuid, newToken).join();
+                    Storage.RenameMigrationResult migrated = await(storage.migratePremiumRename(
+                        oldName, session.name(), mojangUuid, newToken));
                     if (migrated != Storage.RenameMigrationResult.COMMITTED) {
                         plugin.getLogger().severe("Premium rename " + oldName + " -> " + session.name()
                             + " could not be persisted; refusing to grant access.");
@@ -612,8 +612,8 @@ public final class LoginListener implements Listener {
                     return CommitResult.MIGRATED;
                 }
             }
-            return storage.commitPremiumIdentity(session.name(), mojangUuid,
-                session.mojangSession().canonicalName(), session.linkSource()).join()
+            return await(storage.commitPremiumIdentity(session.name(), mojangUuid,
+                session.mojangSession().canonicalName(), session.linkSource()))
                 ? CommitResult.COMMITTED : CommitResult.CONFLICT;
         } catch (CompletionException | RejectedExecutionException ex) {
             return CommitResult.CONFLICT;
@@ -797,6 +797,34 @@ public final class LoginListener implements Listener {
             });
         } catch (RuntimeException ex) {
             plugin.getLogger().warning("Could not look up account token: " + ex.getMessage());
+        }
+    }
+
+    /** Same bound AuthService uses for storage futures; a stuck SQL queue must not hang logins (#12). */
+    private static final long STORAGE_TIMEOUT_SECONDS = 5;
+
+    /**
+     * Timed replacement for bare {@code join()} on storage futures. On timeout/interrupt the
+     * future is cancelled so a still-queued write is skipped by Storage instead of landing
+     * after this login attempt has already failed closed. Failures surface as
+     * {@link CompletionException}, matching what {@code join()} callers already catch.
+     */
+    private static <T> T await(CompletableFuture<T> future) {
+        try {
+            return future.get(STORAGE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            future.cancel(true);
+            throw new CompletionException(ex);
+        } catch (TimeoutException ex) {
+            future.cancel(true);
+            throw new CompletionException(ex);
+        } catch (ExecutionException ex) {
+            Throwable cause = ex.getCause();
+            if (cause instanceof CompletionException completion) {
+                throw completion;
+            }
+            throw new CompletionException(cause);
         }
     }
 
