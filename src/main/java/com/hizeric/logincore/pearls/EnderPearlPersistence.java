@@ -70,17 +70,21 @@ public final class EnderPearlPersistence {
             return;
         }
         List<PearlState> states = new ArrayList<>();
-        for (EnderPearl pearl : player.getWorld().getEntitiesByClass(EnderPearl.class)) {
-            if (!(pearl.getShooter() instanceof Player shooter)
-                    || !shooter.getUniqueId().equals(player.getUniqueId())) {
-                continue;
+        // A pearl can be in flight in any world while the player quits from another:
+        // scan every loaded world, not just the player's current one.
+        for (World world : Bukkit.getWorlds()) {
+            for (EnderPearl pearl : world.getEntitiesByClass(EnderPearl.class)) {
+                if (!(pearl.getShooter() instanceof Player shooter)
+                        || !shooter.getUniqueId().equals(player.getUniqueId())) {
+                    continue;
+                }
+                Location loc = pearl.getLocation();
+                Vector vel = pearl.getVelocity();
+                states.add(new PearlState(loc.getWorld().getName(),
+                    loc.getX(), loc.getY(), loc.getZ(), vel.getX(), vel.getY(), vel.getZ(),
+                    System.currentTimeMillis()));
+                pearl.remove();
             }
-            Location loc = pearl.getLocation();
-            Vector vel = pearl.getVelocity();
-            states.add(new PearlState(loc.getWorld().getName(),
-                loc.getX(), loc.getY(), loc.getZ(), vel.getX(), vel.getY(), vel.getZ(),
-                System.currentTimeMillis()));
-            pearl.remove();
         }
         if (!states.isEmpty()) {
             pending.merge(player.getUniqueId(), states, (a, b) -> { a.addAll(b); return a; });

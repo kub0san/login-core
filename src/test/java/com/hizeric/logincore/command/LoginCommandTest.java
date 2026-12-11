@@ -371,13 +371,19 @@ class LoginCommandTest {
 
     @SuppressWarnings("unchecked")
     private static ConcurrentMap<String, Object> failuresOf(LoginCommand target) throws Exception {
-        Field field = LoginCommand.class.getDeclaredField("failures");
+        Field serviceField = LoginCommand.class.getDeclaredField("authService");
+        serviceField.setAccessible(true);
+        Object service = serviceField.get(target);
+        Field field = service.getClass().getDeclaredField("failures");
         field.setAccessible(true);
-        return (ConcurrentMap<String, Object>) field.get(target);
+        Object tracker = field.get(service);
+        Field map = FailureTracker.class.getDeclaredField("failures");
+        map.setAccessible(true);
+        return (ConcurrentMap<String, Object>) map.get(tracker);
     }
 
     private static Object failureEntry(Instant firstAt) throws Exception {
-        Class<?> type = Class.forName(LoginCommand.class.getName() + "$Failures");
+        Class<?> type = Class.forName(FailureTracker.class.getName() + "$Failures");
         var constructor = type.getDeclaredConstructor(int.class, Instant.class);
         constructor.setAccessible(true);
         return constructor.newInstance(1, firstAt);

@@ -63,6 +63,30 @@ class RegisterCommandTest {
     }
 
     @Test
+    void registrationDisabledRefusesRegistration() throws Exception {
+        var plugin = TestPlugin.create();
+        var config = org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(
+            java.io.Reader.class.cast(java.nio.file.Files.newBufferedReader(
+                java.nio.file.Path.of("src/main/resources/config.yml"), java.nio.charset.StandardCharsets.UTF_8)));
+        config.set("registration.enabled", false);
+        var settings = com.hizeric.logincore.config.Settings.from(config, null,
+            java.util.logging.Logger.getLogger("test"));
+        var service = new com.hizeric.logincore.auth.AuthService(plugin, Runnable::run, storage, state,
+            "ENFORCE", (name, ip) -> LookupResult.notPremium(),
+            PasswordCommandTestSupport.permissiveBudget(), Runnable::run, true);
+        service.setSettingsSupplier(() -> settings);
+        var disabledCommand = new RegisterCommand(plugin, state, service);
+        Recorder player = PasswordCommandTestSupport.player("DisabledGuy");
+
+        assertTrue(disabledCommand.onCommand(player.player(), null, "register",
+            new String[]{"secret12", "secret12"}));
+
+        assertFalse(state.isAuthenticated(TestUuids.of("disabledguy")));
+        assertFalse(storage.verifyPassword("DisabledGuy", "secret12").get());
+        assertTrue(player.said("Registration is disabled"), player.transcript());
+    }
+
+    @Test
     void mismatchedPasswordsDoNotRegister() throws Exception {
         Recorder player = PasswordCommandTestSupport.player("MismatchGuy");
 

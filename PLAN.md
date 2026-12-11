@@ -194,7 +194,7 @@ sequenceDiagram
 | 2 | Name is on the **exempt** list | Pass through (cracked flow, AuthMe password). |
 | 3 | Lookup `NOT_PREMIUM`, no stored link | Pass through. |
 | 4 | Lookup `UNKNOWN` and a link exists for the name | **Handshake**, expected UUID taken from the link (fail closed). |
-| 5 | Lookup `UNKNOWN`, no link | Per `on-lookup-failure`: `ALLOW` (pass through, log WARN) or `DENY` (kick "try again later"). |
+| 5 | Lookup `UNKNOWN`, no link | Always `DENY` (kick "try again later"). There is no allow option; a legacy `on-lookup-failure: ALLOW` key is ignored with a deprecation warning. |
 | 6 | Lookup `PREMIUM`, client UUID hint present **and ≠** premium UUID | Kick `name-reserved` (no handshake). |
 | 7 | Lookup `PREMIUM` otherwise | **Handshake.** |
 | 8 | Handshake OK (token valid, `hasJoined` = 200, name and UUID match) | Post-verify table below. |
@@ -226,7 +226,8 @@ All access through one single-thread executor. Names always stored **lowercase**
 
 ```yaml
 mode: ENFORCE                    # ENFORCE | SHADOW
-on-lookup-failure: ALLOW         # ALLOW | DENY   (only for names we have no link for)
+# (no on-lookup-failure key: UNKNOWN lookups with no link are always denied;
+#  a legacy ALLOW value in an old config is ignored with a deprecation warning)
 existing-account-policy: REQUIRE_PASSWORD_ONCE   # REQUIRE_PASSWORD_ONCE | DENY  (ADOPT dropped)
 handshake-timeout-seconds: 10
 # Verified premium players use their Mojang UUID instead of their offline UUID.
@@ -440,6 +441,19 @@ Admin commands (permission `logincore.admin`): `/logincore status [name]` (link,
 | Integration (automated) | `FakeClient` vs a mock Mojang (M3), covering success, bad token, `hasJoined` 204, `hasJoined` timeout, disconnect mid-handshake, two simultaneous handshakes for one name, flood of bad names. |
 | Manual matrix | (a) real premium client, new name; (b) same, reconnect; (c) cracked client + premium name; (d) cracked client + other name; (e) premium owner of an already-registered name; (f) Mojang unreachable (block outbound DNS on the test box); (g) three accounts from one IP; (h) two clients, same name, same time. Run on the latest client and one older supported client. |
 | Soak | 100 rapid connects with random names; confirm no leaked `ConnectionState`, pending handshakes capped, budget respected. |
+| Bedrock form register/login (Phase B/E) | Geyser+Floodgate lane: `.Name` join reaches the Cumulus form when enabled+trusted; register via form, relog, login via form. **UNVERIFIED-live** (no Geyser lane; seam unit-tested, SPIKE V1–V4/V9). |
+| Bedrock close-reshow limit | Closing the form reshows it up to `bedrock.reshow-limit`, then the text `/login`/`/register` prompt appears. **UNVERIFIED-live** (reshow counting unit-tested). |
+| Bedrock wrong password form | A wrong password via form counts against the shared failure tracker. **UNVERIFIED-live** (tracker unit-covered). |
+| Floodgate absent | Plugin starts with `bedrock.enabled: true` (warning logged), Bedrock joins keep normal behaviour; `false` restores the old invalid-name kick. Absent-plugin start **unit-covered** (`DISABLED` seam); live join UNVERIFIED. |
+| TRUSTED ± linked-only | `TRUSTED` + `linked-only: true` authenticates Floodgate-linked players with no password; without `linked-only` it downgrades to `PASSWORD` with a startup warning. Downgrade/warning **unit-covered**; linked semantics UNVERIFIED-live (V2/V9). |
+| Session cookie restore (Phase C) | Enabled session: password login issues a cookie, reconnect restores without a password prompt (atomic rotate). **UNVERIFIED-live** on 1.21.11 (policy/store unit-covered; SPIKE V6). |
+| Session IP-change revoke | Reconnect from a different IP key revokes the session and prompts for a password. **UNVERIFIED-live** (policy/store unit-covered). |
+| Session timeout expiry | Idle past `session.timeout` (or past `max-lifetime`) refuses restore and revokes. **UNVERIFIED-live** (policy unit-covered). |
+| Revoke on password change | `/changepassword` (and `/claim`, premium rename, admin revoke) revokes live sessions. **Unit-covered** at the storage seam; live reconnect UNVERIFIED. |
+| `/claim` lockout (Phase A) | Sixth wrong-password attempt against one old name is refused even from a fresh IP, with the generic message. **Unit-covered.** |
+| Whitelist-rejected join leaves no account (Phase A) | A join rejected at `PlayerLoginEvent` deletes only the token-matched orphan row. **Unit-covered** (A3). |
+| `/logincore reload` (Phase D) | Reloadable edits (timeouts, failure thresholds, password policy) swap atomically; invalid config keeps the old settings; restart-only changes refuse the whole reload listing the keys. **Unit-covered** at the Settings-diff/validation seam; live command UNVERIFIED. |
+| Log filter masks typed `/login` (Phase A) | Typed `/login <password>` appears in `latest.log` only as `/login ***`. Masking logic **unit-covered**; live-server log line UNVERIFIED (SPIKE V7). |
 
 ---
 

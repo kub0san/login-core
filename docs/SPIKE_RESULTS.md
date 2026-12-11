@@ -42,3 +42,76 @@ These results distinguish compile-time/source inspection from live Paper/client 
 ## Automated verification
 - `.\gradlew.bat test build --console=plain` — **passed** after the latest code changes.
 - Build/test success does not verify the pending live-server spikes above.
+
+## V1-V9 (production pass, Phase A stub; V1-V4/V9 updated in Phase B, 2026-12-12)
+
+V1, V3 and V4 are resolved at jar/source level. V2/V9 remain runtime-unverified (no local
+Geyser/Floodgate lane exists); the evidence below is the basis for the fail-closed design.
+
+- **V1 RESOLVED (name + coordinates)** — Floodgate's Bukkit plugin name is `floodgate` (lowercase):
+  Floodgate's build-logic expands `plugin.yml` with `name: "floodgate"`, and published plugin jars
+  show `name: floodgate`. Coordinates: `org.geysermc.floodgate:api` has **no release version** —
+  OpenCollab `main` metadata lists only `*-SNAPSHOT` versions (latest `2.2.5-SNAPSHOT`) and Maven
+  Central returns 404 for the artifact. `org.geysermc.cumulus:cumulus` **does** have releases
+  (`1.1.2` is `<release>` in OpenCollab metadata). Because the project never pins `-SNAPSHOT`,
+  Phase B adds no compile-time Floodgate dependency; `FloodgateBedrockSupport` calls the API
+  reflectively (see DEVIATIONS). Evidence: maven-metadata fetched from
+  `repo.opencollab.dev/main` and Maven Central, 2026-12-12.
+- **V2 SOURCE-REASONED, runtime UNVERIFIED** — PacketEvents installs its decoder ahead of
+  Floodgate's `SpigotDataHandler` (PacketEvents' `SpigotChannelInjector` registers after
+  `floodgate-init`; the Minekube Connect integration docs describe the same ordering), so a
+  PacketEvents LOGIN_START listener runs before Floodgate processes that packet. However,
+  Floodgate registers the player while handling the earlier HANDSHAKE packet on the same channel
+  (`SpigotDataHandler.handle` → handshake handler), so `isFloodgatePlayer(uuid)` /
+  `getPlayer(uuid)` are expected to be populated by LOGIN_START time. All Floodgate seam calls
+  fail closed, so a wrong answer degrades to the normal Java path, never to a grant.
+- **V3 RESOLVED at API level, runtime UNVERIFIED** — `FloodgatePlayer.getCorrectUsername()` returns
+  the server-visible (prefixed) name, e.g. `.Steve` with the default `username-prefix`, while
+  `getUsername()` returns the bare Bedrock name (javap of the published api jar; Context7 Floodgate
+  docs show the same example). `matchesLogin` compares the packet name to `getCorrectUsername()`;
+  the prefix itself is never trusted as an identity signal. Annotation (AuthMe validation pass,
+  2026-12-12): AuthMe's default username regex likewise rejects prefixed names, independently
+  confirming that login-core's invalid-name kick needs an explicit Floodgate bypass for Bedrock
+  prefixed names. No V-item is closed by AuthMe evidence; V3 stays runtime-UNVERIFIED.
+- **V4 RESOLVED (jar-verified), runtime UNVERIFIED** — Verified with `javap` against the published
+  `cumulus-1.1.2.jar` (release) and `api-2.2.5-SNAPSHOT.jar` downloaded from OpenCollab:
+  `org.geysermc.cumulus.form.CustomForm.builder()`; builder `title`/`label`/`input(String,String,String)`;
+  `closedOrInvalidResultHandler(Runnable)` overload exists; `validResultHandler(Consumer<CustomFormResponse>)`;
+  `FloodgateApi.sendForm(UUID, org.geysermc.cumulus.form.util.FormBuilder)` exists (the draft's builder
+  resolves to this overload, not the deprecated Cumulus 1.0 one). `CustomFormResponse` has both
+  sequential `asInput()` and indexed `asInput(int)`; the draft's indexed reads assumed the leading
+  label is not entry 0, which the jar cannot confirm, so the implementation uses sequential
+  `asInput()` reads (labels are not visible entries). Cumulus inputs are plain text and cannot be
+  masked. Form thread semantics remain runtime-unverified; submissions hop to the worker pool.
+- **V5 OPEN/UNVERIFIED** — jar inspection of the pinned 1.21.11 paper-api shows no `Player#showDialog` method (reflection retained in `AccountDialogs` per A10); live-server confirmation still pending.
+- **V6 PARTIAL (Phase C, 2026-12-12)** — no pre-login cookie event is used: session cookies are read/written
+  post-join via `Player#retrieveCookie`/`storeCookie` (`session/AccountCookie.java:45,49-50` for the
+  `session` key; the older `acct` restore-token key at `:36,40`). The restore chain runs one tick after
+  `PlayerJoinEvent` (`session/PreAuthRestrictionListener.java:163` scheduling, session read at `:246`),
+  so cookie-mode restore is necessarily post-join while the player is restricted — exactly the guide C3
+  design. The same post-join cookie mechanism already carries the live-verified evicted-account restore
+  (see DEVIATIONS schema-v6 bullet); live timing of the new session-cookie read/rotate on a real
+  1.21.11 client remains UNVERIFIED (no local 1.21.11 server). Annotation (AuthMe validation pass,
+  2026-12-12): AuthMe checks its session flag post-join like this design, and additionally peeks
+  side-effect-free before/at configuration to skip dialogs (`hasValidSession` in
+  `PaperDialogFlowListener.shouldSkipDialogs`) — a peek-vs-consume precedent on a different
+  transport. It closes no part of V6; live 1.21.11 timing remains UNVERIFIED.
+- **V7 PARTIAL** — logger name for `issued server command:` lines unconfirmed on the 1.21.11 lane; the Phase A Log4j2 filter therefore attaches to the root logger config and matches on the formatted message, denying and re-logging masked (unit-tested masking; live-server verification pending).
+- **V8 OPEN/UNVERIFIED** — `Player#getAddress()` for Geyser/Floodgate sessions not tested live. Phase C
+  therefore excludes Bedrock players from session issuance and restore entirely (V8 exclusion in
+  `SessionStore.eligibleForSession` callers) until a Geyser lane answers it.
+- **V9 SOURCE-REASONED, runtime UNVERIFIED** — same evidence as V2: registration happens at
+  Floodgate's HANDSHAKE handling, before LOGIN_START; the remote address PacketEvents sees is the
+  Geyser socket address (which is why the B3 bypass also requires `bedrock.trusted-addresses`).
+  A live Geyser lane must confirm both before `bedrock.enabled: true` is used anywhere real.
+- **Manual Geyser lane (UNVERIFIED-runbook, Phase B)** — cases still to run on a real
+  Geyser+Floodgate lane: (1) Bedrock join with `.Name` reaches the Cumulus form when enabled and
+  the Geyser host is trusted; (2) forged UUID + premium name is kicked on the normal path;
+  (3) correct pair from an untrusted address is kicked; (4) register via form, relog, login via
+  form; (5) wrong password counts against the failure tracker; (6) closing the form reshows it
+  up to `reshow-limit`, then the text prompt appears; (7) `forms: false` shows only the text
+  prompt; (8) `TRUSTED` + `linked-only` authenticates a Floodgate-linked player with no password,
+  and `TRUSTED` without `linked-only` falls back to PASSWORD with the startup warning;
+  (9) Floodgate absent: the plugin starts, `bedrock.enabled: true` logs the not-detected warning,
+  and Bedrock joins keep the old behaviour; (10) `bedrock.enabled: false` restores the old
+  invalid-name kick under PacketEvents.

@@ -11,6 +11,8 @@ login-core securely verifies Mojang account ownership on offline-mode Paper serv
 
 login-core is for a direct Paper server, not a proxy network. An offline-mode server accepts unverified names for accounts that are not linked to premium identities; restrict network access appropriately and do not expose an offline-mode backend to untrusted clients.
 
+**login-core v1 is for a direct Paper server, no proxy support.** Do not run it behind Velocity/BungeeCord or similar proxies in v1: IP-keyed identity/session checks use the socket address the server sees (see the proxy warning under persistent sessions), so a proxy breaks them.
+
 **Author:** hizeric
 
 ## Features
@@ -35,6 +37,10 @@ login-core is for a direct Paper server, not a proxy network. An offline-mode se
 3. Set `online-mode=false`.
 4. Start the server once to create `plugins/LoginCore/config.yml`. Very old dev installs that still have `data.db` (plus `-wal`/`-shm` siblings) must rename those files to `authme.db` in the legacy `plugins/AuthMe` folder before the first start; from there the one-time migrations below take over automatically. The database file is `logincore.db`.
 
+### Upgrading to 1.0.0
+
+1.0.0 is the first production release (see [CHANGELOG.md](./CHANGELOG.md) for the full migration notes). In short: `config.yml` moves to config version 2 — your existing file gains the new `registration`/`passwords`/`login`/`restrictions`/`backups` keys at startup with every value kept, and the shipped defaults preserve the previous behaviour. Two things to know before upgrading: the shipped `on-lookup-failure` key is gone (unknown lookups are always denied; a legacy `ALLOW` is ignored with a deprecation warning), and the new `passwords.forbidden` list refuses passwords like `123456` on register/password change. The database moves to schema v7 (`login_sessions` added after a backup, kept to `backups.keep: 5`). Back up `plugins/LoginCore` before upgrading.
+
 ### Upgrading from the AuthMe-named build
 
 On the first start, login-core performs these one-time migrations automatically (back up first; files whose target already exists are never overwritten, so an interrupted migration can simply be retried):
@@ -51,11 +57,29 @@ Breaking change: downstream plugins that declared `depend: [AuthMe]` no longer r
 
 ## Configuration
 
-The generated `plugins/LoginCore/config.yml` controls Mojang lookup endpoints, lookup-failure behavior, existing-account policy, throttles, premium UUID mode, timeouts, and kick messages (`invalid-name`, `name-reserved`, `verify-failed`, `lookup-unavailable`, `account-conflict`, `identity-conflict`, `throttled`). Skin forwarding is intentionally not provided; use a dedicated skin-restoration plugin.
+The generated `plugins/LoginCore/config.yml` controls Mojang lookup endpoints, existing-account policy, throttles, premium UUID mode, timeouts, and kick messages (`invalid-name`, `name-reserved`, `verify-failed`, `lookup-unavailable`, `account-conflict`, `identity-conflict`, `throttled`). Skin forwarding is intentionally not provided; use a dedicated skin-restoration plugin.
 
 The shipped `config.yml` sets `mode: ENFORCE` — that is the first-run default on a fresh install, so enforcement starts as soon as the plugin first enables. `SHADOW` is an opt-in config value: it performs name lookups and logs decisions but does not start the premium handshake or block the login, so an operator can set `mode: SHADOW` to observe decisions before switching back to `ENFORCE`.
 
-Notable shipped defaults include `on-lookup-failure: DENY`, `existing-account-policy: REQUIRE_PASSWORD_ONCE`, `use-premium-uuid: true`, `stable-offline-uuid: true`, `migration-enabled: true`, and `cookie-enabled: true`; see `src/main/resources/config.yml` for the full set, including the `rate-limit:`, `throttle:`, `security:` and `persistence.ender-pearls:` sections.
+Notable shipped defaults include `existing-account-policy: REQUIRE_PASSWORD_ONCE`, `use-premium-uuid: true`, `stable-offline-uuid: true`, `migration-enabled: true`, and `cookie-enabled: true`; see `src/main/resources/config.yml` for the full set, including the `rate-limit:`, `throttle:`, `security:` and `persistence.ender-pearls:` sections. Lookup failures (`UNKNOWN` with no stored link) are always denied — there is no allow option; a legacy `on-lookup-failure: ALLOW` key in an old config is ignored and logged as deprecated for one release. A login whose name is already held by an online player is refused at pre-login (always on; the premium-rename migration still evicts its squatter first).
+
+### AuthMe-style settings, reload, and messages (`registration:`, `passwords:`, `login:`, `restrictions:`)
+
+Config version 2 adds these sections; old files gain the new keys at startup and keep every existing value (the pre-Phase-D `restrictions.cancel-teleport-events` / `allow-ender-pearl-teleport` keys still work). Shipped defaults preserve the historical behaviour exactly:
+
+- `registration.enabled: true` — set `false` to refuse `/register`. `max-per-ip: 0` means no extra cap (the shared `rate-limit.ip-attempts-per-minute` budget of 20/min already throttles register attempts); a positive value caps successful registrations per IP per runtime (the counter resets on restart). `require-confirm` (shipped `false`) has no confirm flow in this build — `true` warns at startup and is ignored. `allow-unregister` is reserved: there is no `/unregister` command in this build.
+- `passwords:` — `min-length: 6` / `max-length: 72` are **UTF-8 byte** counts (BCrypt truncates at 72 bytes), exactly as enforced before. `forbidden: [password, 123456, qwerty]` is a tightening: those exact passwords (case-insensitive) are now refused on register and password change. `regex: ""` means no extra rule; a non-empty Java regex must full-match the password (an invalid regex refuses startup).
+- `login:` — `timeout: 60s` kicks unauthenticated players; `max-failures: 5` / `failure-window: 60s` is the shared per-name budget for `/login`, `/changepassword` and `/claim`. `on-max-failures: KICK` is today's behaviour (attempts refused during the window; the unauthenticated-timeout kick is unchanged). `TEMPBAN` is parsed but unavailable in this build — startup warns and falls back to `KICK`. Durations accept `45s`/`10m`/`12h`/`7d`.
+- `restrictions:` — `allow-chat: false`, `allow-move: false`, `allow-commands: [login, register, claim]`, `hide-join-quit: false` (join/quit messages are broadcast, as before), `hide-chat: true` (with chat blocked, cancelling already hides it), `allow-teleport-when-unauth: false`, plus the existing `cancel-teleport-events` / `allow-ender-pearl-teleport` keys.
+- `backups.keep: 5` bounds migration database backups: after each new backup the oldest are pruned (`0` keeps all).
+
+`/logincore reload` (permission `logincore.admin`) re-reads `config.yml`, validates it with the same rules as startup, and swaps the settings only if validation passes **and** no restart-only key changed (restart-only: mode/policy/premium-UUID/stable-UUID/migration/cookie/debug/handshake-timeout, `security.bcrypt-threads` and `cookie-ttl`, all `mojang.*`, `throttle.*`, `rate-limit.*`, `bedrock.*`, `session.*`, `persistence.ender-pearls.*`, and `messages.*` overrides — those components are built once at startup). A restart-only change refuses the whole reload and lists the changed keys; an invalid file keeps the running settings.
+
+`messages.language: en` loads overrides from `plugins/LoginCore/messages/<language>.yml` for the seven kick keys only (`invalid-name`, `name-reserved`, `verify-failed`, `lookup-unavailable`, `account-conflict`, `identity-conflict`, `throttled`); a missing file or key falls back to the inline `config.yml` strings. Hardcoded player-facing strings elsewhere are not translated. Because the handshake listeners snapshot kick messages at construction, language/override changes require a restart (reload refuses them).
+
+### Passwords in the server log
+
+Paper logs every executed command, so typed `/login`, `/register`, `/changepassword` and `/claim` arguments can end up in `logs/latest.log`. Java dialog submissions no longer dispatch a command — they call the auth service directly via a dialog callback — but typed commands still can. login-core installs a Log4j2 filter that masks those arguments (`/login ***`) when Paper's bundled log4j-core is present. This is best-effort mitigation, verified by unit tests of the masking logic rather than on a live 1.21.11 server: still treat server logs and their backups as secret-bearing, restrict access to them, and rotate/shred old logs accordingly.
 
 ### Premium UUID mode
 
@@ -66,6 +90,28 @@ Notable shipped defaults include `on-lookup-failure: DENY`, `existing-account-po
 An offline player's first Paper-generated offline UUID is recorded as their persistent identity (`offline_player_identities`, schema v6), so existing player data is preserved with no file migration. If a cracked player changes username, they join under the new name (with a temporary UUID and pre-auth restrictions), run `/claim <old-username> <password>` to prove ownership of the old account, and reconnect; the account and stable UUID transfer in one transaction, so the reconnect loads their original inventory, position, advancements, and UUID-keyed plugin data. The old name stops resolving to that identity. Verified premium players with `use-premium-uuid: true` are unaffected (Mojang UUID wins); premium players with it `false` resolve through the same offline identity. No automatic merging between premium and offline identities is performed.
 
 Without PacketEvents there is no premium-client handshake: stored PREMIUM identities fail closed (the player is kicked, with no password fallback). In ENFORCE mode a new, unclassified name can only be registered after a PacketEvents-free Mojang lookup returns NOT_PREMIUM; a premium or unavailable lookup is refused.
+
+### Bedrock players (Geyser + Floodgate)
+
+With [Geyser](https://geysermc.org/) and [Floodgate](https://github.com/GeyserMC/Floodgate) installed, Bedrock players can join an offline-mode server through login-core's password flow. Floodgate is a soft dependency (`softdepend: [packetevents, floodgate]` in `plugin.yml`): Java-only servers never load it, and login-core never links Floodgate or Cumulus at compile time (upstream publishes no release `floodgate:api` artifact, so the seam calls the API reflectively when the plugin is present).
+
+Bedrock support is **disabled by default** (`bedrock.enabled: false`) and stays off until you opt in: the LOGIN_START bypass trusts Floodgate's word about a connection, so it must be deliberately enabled. When enabled, a Bedrock login is let past the Java name/premium checks only when **all three** hold: Floodgate confirms the exact UUID + prefixed-name pair (`matchesLogin`), the connection's remote address is in `bedrock.trusted-addresses`, and `bedrock.enabled` is true. Anything else takes the normal path — a forged Bedrock UUID paired with a premium name, or a dotted name from a Java client, gets no bypass. Keep `trusted-addresses` tight: loopback only (`127.0.0.1`, `::1`) is the default for a same-host Geyser; for a standalone Geyser list exactly its host address. Never expose the bypass to untrusted hosts.
+
+Bedrock accounts keep their Floodgate UUID/profile as the account key, classify as OFFLINE, and use the password flow. Registered players get a Cumulus login form, new players a register form (config `bedrock.forms`, default true; closing the form reshows it up to `bedrock.reshow-limit` times, then a text `/login`/`/register` prompt). **Cumulus password inputs are plain text and are not masked on Bedrock clients** — anyone looking at the screen can read the password while it is typed; set `forms: false` if that is unacceptable. `bedrock.auth-mode` defaults to `PASSWORD`. `TRUSTED` (Floodgate-linked players skip the password prompt) is honoured only with `bedrock.linked-only: true`, warns at startup whenever it is in effect, and is a deliberate security trade-off — read the warning before enabling it. TRUSTED still requires an existing registered account for that name (an unregistered linked name gets the register prompt, never an auto-grant). Bedrock behaviour is not yet verified on a live Geyser lane (see `docs/SPIKE_RESULTS.md` V1–V4/V9 and the manual runbook there).
+
+### Persistent sessions ("stay logged in")
+
+Optional and **disabled by default** (`session.enabled: false`). When enabled, a successful password login (or registration) issues a session: a high-entropy client cookie (only its SHA-256 hash is stored, in the `login_sessions` table, schema v7) bound to the account name and an IP key. On reconnect the session can authenticate the player without the password prompt, subject to an idle timeout (`session.timeout`, default 10m, clamped to at least 30s) and an absolute lifetime (`session.max-lifetime`, default 7d) that is fixed at issuance — cookie rotation on restore never extends that cap.
+
+Modes (`session.mode`):
+
+- `IP_AND_COOKIE` (default): cookie presented after join **and** IP key must match. Cookie restore is atomic: the presented session is consumed and rotated in one transaction, so a replayed or raced cookie cannot restore twice.
+- `COOKIE_ONLY`: cookie only; the IP is not checked (roaming players).
+- `IP`: name + IP only, no cookie secret — the weak AuthMe-style mode. It requires `session.allow-ip-only: true`; without it startup warns and downgrades to `IP_AND_COOKIE`. IP matching is `EXACT` or `SUBNET` (`/24` IPv4, `/64` IPv6) via `session.ip-match`.
+
+Safety rules: PREMIUM-classified accounts and Bedrock players never get sessions issued or restored (premium identity is the Mojang handshake's job; Bedrock session IPs are unverified, see spike V8). Sessions are revoked on password change, `/claim` transfer, premium-rename migration, IP change (when `session.revoke-on-ip-change` is true, the default), and by an admin (`/logincore sessions revoke <name>`, permission `logincore.admin`); `/logincore sessions <name>` lists live sessions (ids, IP keys and timestamps — never tokens). At most `session.max-sessions-per-account` (default 3) live sessions are kept per account, evicting the least recent.
+
+**Proxy warning:** do not rely on IP-based sessions behind Velocity/Bungee or similar proxies. The IP key comes from the socket address the server sees today (inheriting the known K-1 defect), so behind a proxy every player may present the proxy's address. login-core is a direct-Paper plugin, not a proxy-network plugin — see `docs/DEVIATIONS.md`.
 
 ### Existing legacy accounts
 
@@ -78,17 +124,22 @@ Newly encountered premium identities are registered locally in `plugins/LoginCor
 
 ## Commands & Permissions
 
-Only `/logincore` is gated by `logincore.admin` (default: operators); `/login`, `/register`, `/changepassword` and `/claim` have no permission gate in `plugin.yml`.
+Only `/logincore` is gated by `logincore.admin` (default: operators); `/login`, `/register`, `/logout`, `/changepassword` and `/claim` have no permission gate in `plugin.yml`.
 
 | Command | Permission | Description |
 |---|---|---|
 | `/logincore status [name]` | `logincore.admin` (default: op) | login-core administration; show status, optionally for one player |
+| `/logincore sessions <name>` | `logincore.admin` (default: op) | List live persistent sessions for an account (no tokens) |
+| `/logincore sessions revoke <name>` | `logincore.admin` (default: op) | Revoke all persistent sessions for an account |
+| `/logincore reload` | `logincore.admin` (default: op) | Re-read config.yml and swap reloadable settings (refuses restart-only changes) |
+| `/logincore status json` | `logincore.admin` (default: op) | Single-line JSON status with counts only (no names/IPs/tokens) |
 | `/login <password>` | — | Log in to an offline account |
 | `/register <password> <password>` | — | Register an offline account |
 | `/changepassword <old> <new>` | — | Change your offline account password |
 | `/claim <old-username> <password>` | — | Move your offline account and data to your current (new) username |
+| `/logout` | — | Log out; revokes your persistent sessions |
 
-Tab completion for `/logincore` offers `status` as the first argument and, after it, online player names.
+Tab completion for `/logincore` offers `status`, `sessions` and `reload` as the first argument and, after them, online player names (`status` also offers `json`). Admin actions (session revoke, reload success/refusals) are appended to `plugins/LoginCore/admin-audit.log` (actor, action, target name, outcome, timestamp — no IPs or tokens); the file is unbounded and is the operator's to rotate. Audit failures only log a warning and never break the command.
 
 login-core stores links, classifications and account state in `plugins/LoginCore/logincore.db`. Exemptions and the grandfather bypass are gone: there is no exemption command, table, or report field.
 

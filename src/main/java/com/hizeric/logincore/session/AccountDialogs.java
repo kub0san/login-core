@@ -8,6 +8,7 @@ import io.papermc.paper.registry.data.dialog.input.DialogInput;
 import io.papermc.paper.registry.data.dialog.action.DialogAction;
 import io.papermc.paper.registry.data.dialog.type.DialogType;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.event.ClickCallback;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 
@@ -81,6 +82,39 @@ public final class AccountDialogs {
         return create(base, "Login", LOGIN_TEMPLATE);
     }
 
+    /**
+     * Login dialog whose button invokes {@code callback} directly with the dialog inputs instead
+     * of dispatching a {@code /login} command, so the password never appears in the
+     * "issued server command" log line. Signatures verified against the pinned 1.21.11 paper-api
+     * jar with javap (DialogAction.customClick, DialogActionCallback, DialogResponseView.getText).
+     */
+    public static Dialog buildLoginDialog(io.papermc.paper.registry.data.dialog.action.DialogActionCallback callback) {
+        DialogBase base = DialogBase.builder(Component.text("Login"))
+            .inputs(List.of(DialogInput.text("password", Component.text("Password")).maxLength(100).build()))
+            .body(List.of(DialogBody.plainMessage(
+                Component.text("Enter your account password to log in."))))
+            .canCloseWithEscape(false)
+            .afterAction(DialogBase.DialogAfterAction.CLOSE)
+            .build();
+        return create(base, "Login", DialogAction.customClick(callback,
+            ClickCallback.Options.builder().uses(1).build()));
+    }
+
+    /** Register variant of {@link #buildLoginDialog(io.papermc.paper.registry.data.dialog.action.DialogActionCallback)}. */
+    public static Dialog buildRegisterDialog(io.papermc.paper.registry.data.dialog.action.DialogActionCallback callback) {
+        DialogBase base = DialogBase.builder(Component.text("Register"))
+            .inputs(List.of(
+                DialogInput.text("password", Component.text("Password")).maxLength(100).build(),
+                DialogInput.text("confirm", Component.text("Confirm password")).maxLength(100).build()))
+            .body(List.of(DialogBody.plainMessage(
+                Component.text("Enter a new password twice to secure your account."))))
+            .canCloseWithEscape(false)
+            .afterAction(DialogBase.DialogAfterAction.CLOSE)
+            .build();
+        return create(base, "Register", DialogAction.customClick(callback,
+            ClickCallback.Options.builder().uses(1).build()));
+    }
+
     /** Best-effort show on the main thread; returns false when the runtime has no dialog API. */
     public static boolean show(Player player, Dialog dialog) {
         if (!canShow() || player == null || dialog == null) {
@@ -95,8 +129,12 @@ public final class AccountDialogs {
     }
 
     private static Dialog create(DialogBase base, String label, String commandTemplate) {
+        return create(base, label, DialogAction.commandTemplate(commandTemplate));
+    }
+
+    private static Dialog create(DialogBase base, String label, DialogAction action) {
         ActionButton button = ActionButton.builder(Component.text(label))
-            .action(DialogAction.commandTemplate(commandTemplate))
+            .action(action)
             .build();
         return Dialog.create(factory -> factory.empty()
             .base(base)

@@ -1,7 +1,13 @@
 package com.hizeric.logincore.session;
 
+import com.hizeric.logincore.auth.AuthService;
+import com.hizeric.logincore.bedrock.BedrockSettings;
+import com.hizeric.logincore.config.Settings;
+import com.hizeric.logincore.bedrock.BedrockSupport;
+import com.hizeric.logincore.events.LoginEvent;
 import com.hizeric.logincore.storage.Storage;
 import io.papermc.paper.event.player.AsyncChatEvent;
+import net.kyori.adventure.audience.Audience;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Bukkit;
@@ -61,6 +67,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /** Restricts players until they are authenticated. */
 public final class PreAuthRestrictionListener implements Listener {
@@ -69,7 +76,6 @@ public final class PreAuthRestrictionListener implements Listener {
     // safe to allow pre-auth (the player is by definition not logged in under the new name).
     private static final Set<String> ALLOWED_COMMANDS =
         Set.of("login", "register", "claim");
-    private static final long TIMEOUT_MILLIS = 60_000L;
     private static final long CHECK_PERIOD_TICKS = 100L; // 5 seconds at 20 TPS
     private static final MiniMessage MINI_MESSAGE = MiniMessage.miniMessage();
     private static final Component COMMAND_DENIED =
@@ -88,7 +94,31 @@ public final class PreAuthRestrictionListener implements Listener {
     private final ConcurrentMap<String, Long> joinedAt = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, UUID> joinedUuids = new ConcurrentHashMap<>();
     private final Set<String> moveWarned = ConcurrentHashMap.newKeySet();
+    /** Bedrock form close/reshow count per player UUID for this join. */
+    private final ConcurrentMap<UUID, Integer> formReshows = new ConcurrentHashMap<>();
+    private final BedrockSupport bedrock;
+    private final BedrockSettings bedrockSettings;
+    private final AuthService authService;
+    private final SessionStore sessions;
+    private final SessionSettings sessionSettings;
     private volatile BukkitTask timeoutTask;
+    private volatile Supplier<Settings> settingsSupplier = Settings::defaults;
+
+    /** Live settings source (production wiring points this at the plugin's volatile snapshot). */
+    public void setSettingsSupplier(Supplier<Settings> supplier) {
+        if (supplier != null) {
+            this.settingsSupplier = supplier;
+        }
+    }
+
+    private Settings settings() {
+        Settings current = settingsSupplier.get();
+        return current != null ? current : Settings.defaults();
+    }
+
+    private Settings.RestrictionsSettings restrictions() {
+        return settings().restrictions();
+    }
 
     /** Test seam: runs main-thread callbacks inline; production wiring passes a scheduling seam. */
     public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers) {
@@ -97,17 +127,45 @@ public final class PreAuthRestrictionListener implements Listener {
 
     public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers,
                                       Consumer<Runnable> onMain) {
+        this(plugin, authState, storage, workers, onMain, BedrockSupport.DISABLED, null,
+            BedrockSettings.disabled());
+    }
+
+    public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers,
+                                      Consumer<Runnable> onMain, BedrockSupport bedrock,
+                                      AuthService authService, BedrockSettings bedrockSettings) {
+        this(plugin, authState, storage, workers, onMain, bedrock, authService, bedrockSettings,
+            null, SessionSettings.disabled());
+    }
+
+    /** Production wiring with persistent-session cookie restore (Phase C); null sessions = disabled. */
+    public PreAuthRestrictionListener(JavaPlugin plugin, AuthState authState, Storage storage, Executor workers,
+                                      Consumer<Runnable> onMain, BedrockSupport bedrock,
+                                      AuthService authService, BedrockSettings bedrockSettings,
+                                      SessionStore sessions, SessionSettings sessionSettings) {
         this.plugin = plugin;
         this.authState = authState;
         this.storage = storage;
         this.accountCookie = new AccountCookie(plugin);
         this.workers = workers;
         this.onMain = onMain;
+        this.bedrock = bedrock != null ? bedrock : BedrockSupport.DISABLED;
+        this.authService = authService;
+        this.bedrockSettings = bedrockSettings != null ? bedrockSettings : BedrockSettings.disabled();
+        this.sessions = sessions;
+        this.sessionSettings = sessionSettings != null ? sessionSettings : SessionSettings.disabled();
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onPlayerJoin(PlayerJoinEvent event) {
         onJoin(event.getPlayer());
+        if (restrictions().hideJoinQuit() && isRestricted(event.getPlayer())) {
+            try {
+                event.joinMessage(null);
+            } catch (RuntimeException ex) {
+                plugin.getLogger().fine("Could not hide join message: " + ex.getMessage());
+            }
+        }
     }
 
     void onJoin(Player player) {
@@ -171,11 +229,8 @@ public final class PreAuthRestrictionListener implements Listener {
                     }
                     return storage.isRegistered(name);
                 }, workers)
-                .thenAcceptAsync(registered -> {
-                    if (restoreAllowed(player, name)) {
-                        showPrompt(player, name, Boolean.TRUE.equals(registered));
-                    }
-                }, workers)
+                .thenComposeAsync(registered -> restoreSessionThenPrompt(player, name,
+                    Boolean.TRUE.equals(registered)), workers)
                 .exceptionally(ex -> {
                     Throwable cause = ex instanceof CompletionException && ex.getCause() != null
                         ? ex.getCause() : ex;
@@ -187,11 +242,130 @@ public final class PreAuthRestrictionListener implements Listener {
         }
     }
 
+    /**
+     * Persistent-session cookie restore (Phase C3), inserted after the evicted-account restore
+     * and before the password prompt. PREMIUM-classified and Bedrock players are refused before
+     * any session lookup ({@link SessionStore#eligibleForSession}). A RESTORE verdict grants only
+     * through the atomic consume+rotate (the race gate); IP_CHANGED/EXPIRED revoke the presented
+     * session and fall through to the normal prompt. All storage work runs async via the Db
+     * thread/workers; authentication and the new cookie happen on main.
+     */
+    private CompletableFuture<Void> restoreSessionThenPrompt(Player player, String name, boolean registered) {
+        boolean bedrockPlayer = bedrock.isBedrock(player.getUniqueId());
+        if (sessions == null || !sessionSettings.enabled() || !sessionSettings.requiresCookie()
+                || bedrockPlayer || !restoreAllowed(player, name)) {
+            if (restoreAllowed(player, name)) {
+                showPrompt(player, name, registered);
+            }
+            return CompletableFuture.completedFuture(null);
+        }
+        return storage.classification(name)
+            .thenComposeAsync(classification -> {
+                if (!restoreAllowed(player, name)) {
+                    return CompletableFuture.completedFuture(null);
+                }
+                if (!SessionStore.eligibleForSession(classification.orElse(null), bedrockPlayer)) {
+                    showPrompt(player, name, registered);
+                    return CompletableFuture.completedFuture(null);
+                }
+                return accountCookie.readSession(player)
+                    .thenComposeAsync(raw -> sessionByCookie(player, name, registered, raw), workers);
+            }, workers)
+            .exceptionally(ex -> {
+                Throwable cause = ex instanceof CompletionException && ex.getCause() != null
+                    ? ex.getCause() : ex;
+                plugin.getLogger().warning("Session restore failed for " + name + ": " + cause.getMessage());
+                if (restoreAllowed(player, name)) {
+                    showPrompt(player, name, registered);
+                }
+                return null;
+            });
+    }
+
+    private CompletableFuture<Void> sessionByCookie(Player player, String name, boolean registered, String raw) {
+        if (!restoreAllowed(player, name) || raw == null || raw.isBlank()) {
+            if (restoreAllowed(player, name)) {
+                showPrompt(player, name, registered);
+            }
+            return CompletableFuture.completedFuture(null);
+        }
+        long now = System.currentTimeMillis();
+        String ipKey = sessionSettings.checksIp()
+            ? IpNormalizer.key(player.getAddress(), sessionSettings.ipMatch()) : null;
+        return sessions.findByCookie(raw, name)
+            .thenComposeAsync(found -> {
+                if (!restoreAllowed(player, name) || found.isEmpty()) {
+                    if (restoreAllowed(player, name)) {
+                        showPrompt(player, name, registered);
+                    }
+                    return CompletableFuture.completedFuture(null);
+                }
+                SessionStore.Stored stored = found.orElseThrow();
+                SessionPolicy.Verdict verdict = SessionPolicy.decide(sessionSettings, stored.candidate(),
+                    true, ipKey, now);
+                return switch (verdict) {
+                    case RESTORE -> sessions.consumeAndRotate(raw, name, now,
+                            stored.candidate().expiresAt(),
+                            sessionSettings.maxSessionsPerAccount())
+                        .thenComposeAsync(rotated -> {
+                            if (!restoreAllowed(player, name) || rotated.isEmpty()) {
+                                if (restoreAllowed(player, name)) {
+                                    showPrompt(player, name, registered);
+                                }
+                                return CompletableFuture.completedFuture(null);
+                            }
+                            return storage.setLoggedIn(name).thenAccept(ignored -> onMain.accept(() -> {
+                                if (!restoreAllowed(player, name)) {
+                                    return;
+                                }
+                                authState.authenticate(player.getUniqueId());
+                                try {
+                                    accountCookie.storeSession(player, rotated.orElseThrow().rawToken());
+                                } catch (RuntimeException ex) {
+                                    plugin.getLogger().warning("Could not store rotated session cookie for "
+                                        + name + ": " + ex.getMessage());
+                                }
+                                plugin.getServer().getPluginManager().callEvent(new LoginEvent(player));
+                                plugin.getLogger().info("restored session for " + name);
+                            }));
+                        }, workers);
+                    case IP_CHANGED -> sessions.revoke(stored.id(), "IP_CHANGED", now)
+                        .thenRun(() -> {
+                            if (restoreAllowed(player, name)) {
+                                onMain.accept(() -> {
+                                    if (player.isOnline()) {
+                                        player.sendMessage(MINI_MESSAGE.deserialize(
+                                            "<yellow>Your session expired. Log in again."));
+                                    }
+                                });
+                                showPrompt(player, name, registered);
+                            }
+                        });
+                    case EXPIRED -> sessions.revoke(stored.id(), "EXPIRED", now)
+                        .thenRun(() -> promptIfAllowed(player, name, registered));
+                    case NONE -> {
+                        promptIfAllowed(player, name, registered);
+                        yield CompletableFuture.completedFuture(null);
+                    }
+                };
+            }, workers);
+    }
+
+    private void promptIfAllowed(Player player, String name, boolean registered) {
+        if (restoreAllowed(player, name)) {
+            showPrompt(player, name, registered);
+        }
+    }
+
     private boolean restoreAllowed(Player player, String name) {
         return player.isOnline() && joinedAt.containsKey(name) && isRestricted(player);
     }
 
     private void showPrompt(Player player, String name, boolean registered) {
+        if (bedrockSettings.enabled() && bedrock.isBedrock(player.getUniqueId())) {
+            showBedrockPrompt(player, name, registered);
+            return;
+        }
         if (!AccountDialogs.isSupported() || !AccountDialogs.canBuild() || !AccountDialogs.canShow()) {
             return;
         }
@@ -200,22 +374,179 @@ public final class PreAuthRestrictionListener implements Listener {
                 if (!player.isOnline() || !joinedAt.containsKey(name) || !isRestricted(player)) {
                     return;
                 }
-                var dialog = registered
-                    ? AccountDialogs.buildLoginDialog()
-                    : AccountDialogs.buildRegisterDialog();
+                io.papermc.paper.dialog.Dialog dialog = buildJavaDialog(player, registered);
                 AccountDialogs.show(player, dialog);
-            } catch (RuntimeException ex) {
+            } catch (RuntimeException | LinkageError ex) {
                 plugin.getLogger().warning("Could not show account dialog for " + name + ": " + ex.getMessage());
+            }
+        });
+    }
+
+    /**
+     * Java dialog with a direct {@link AuthService} callback (no dispatched command, so the
+     * password never reaches the server log). Falls back to the command-template dialog if the
+     * callback API cannot be linked or built on this runtime.
+     */
+    private io.papermc.paper.dialog.Dialog buildJavaDialog(Player player, boolean registered) {
+        if (authService == null) {
+            return registered ? AccountDialogs.buildLoginDialog() : AccountDialogs.buildRegisterDialog();
+        }
+        try {
+            UUID playerId = player.getUniqueId();
+            var callback = new io.papermc.paper.registry.data.dialog.action.DialogActionCallback() {
+                @Override
+                public void accept(io.papermc.paper.dialog.DialogResponseView view, Audience audience) {
+                    if (!(audience instanceof Player responder)
+                            || !playerId.equals(responder.getUniqueId())) {
+                        return;
+                    }
+                    String password = view.getText("password");
+                    if (password == null) {
+                        return;
+                    }
+                    // Cheap bookkeeping here; AuthService hops to the worker pool for all I/O.
+                    if (registered) {
+                        authService.submitLogin(player, password);
+                    } else {
+                        authService.submitRegister(player, password, view.getText("confirm"));
+                    }
+                }
+            };
+            return registered
+                ? AccountDialogs.buildLoginDialog(callback)
+                : AccountDialogs.buildRegisterDialog(callback);
+        } catch (RuntimeException | LinkageError ex) {
+            plugin.getLogger().warning("Dialog callback unavailable; falling back to command dialog: "
+                + ex.getMessage());
+            return registered ? AccountDialogs.buildLoginDialog() : AccountDialogs.buildRegisterDialog();
+        }
+    }
+
+    private void showBedrockPrompt(Player player, String name, boolean registered) {
+        UUID playerId = player.getUniqueId();
+        // TRUSTED mode: a Floodgate-linked, already-registered account (linked-only was
+        // validated at startup) needs no password. An unregistered name falls through to the
+        // form/text prompts below: a linked Bedrock identity must never become an account (or
+        // an authenticated session) without registering one. Runtime semantics of Floodgate
+        // linking are UNVERIFIED without a Geyser lane. No stored Floodgate UUID is bound to
+        // Bedrock accounts (registration stores a name-derived UUID and Bedrock pre-login
+        // creates no stable identity), so there is no stored UUID to compare here.
+        if (bedrockSettings.trustedMode() && bedrock.isLinked(playerId) && registered) {
+            try {
+                storage.setLoggedIn(name).whenComplete((ignored, error) -> {
+                    if (error != null) {
+                        plugin.getLogger().warning("Could not mark trusted Bedrock login for "
+                            + name + ": " + error.getMessage());
+                        return;
+                    }
+                    onMain.accept(() -> {
+                        if (player.isOnline() && joinedAt.containsKey(name) && isRestricted(player)) {
+                            formReshows.remove(playerId);
+                            authState.authenticate(playerId);
+                            plugin.getServer().getPluginManager().callEvent(new LoginEvent(player));
+                        }
+                    });
+                });
+            } catch (RuntimeException ex) {
+                plugin.getLogger().warning("Could not mark trusted Bedrock login for " + name
+                    + ": " + ex.getMessage());
+            }
+            return;
+        }
+        if (!bedrockSettings.forms() || authService == null) {
+            sendTextPrompt(player, registered);
+            return;
+        }
+        onMain.accept(() -> {
+            try {
+                if (!player.isOnline() || !joinedAt.containsKey(name) || !isRestricted(player)) {
+                    return;
+                }
+                boolean sent = bedrock.sendAuthForm(player, registered,
+                    submission -> submitBedrockForm(player, registered, submission),
+                    () -> onBedrockFormClosed(player, name, registered));
+                if (!sent) {
+                    sendTextPrompt(player, registered);
+                }
+            } catch (RuntimeException ex) {
+                plugin.getLogger().warning("Could not send Bedrock auth form for " + name + ": " + ex.getMessage());
+                sendTextPrompt(player, registered);
+            }
+        });
+    }
+
+    private void submitBedrockForm(Player player, boolean registered, BedrockSupport.Submission submission) {
+        formReshows.remove(player.getUniqueId());
+        if (authService == null || submission == null) {
+            sendTextPrompt(player, registered);
+            return;
+        }
+        if (registered) {
+            authService.submitLogin(player, submission.password());
+        } else {
+            authService.submitRegister(player, submission.password(), submission.confirm());
+        }
+    }
+
+    /** Form callbacks may arrive off the main thread: only count here, reshow via the scheduler. */
+    private void onBedrockFormClosed(Player player, String name, boolean registered) {
+        UUID playerId = player.getUniqueId();
+        int closed = formReshows.merge(playerId, 1, Integer::sum);
+        if (closed > bedrockSettings.reshowLimit()) {
+            formReshows.remove(playerId);
+            sendTextPrompt(player, registered);
+            return;
+        }
+        try {
+            if (plugin.isEnabled()) {
+                Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                    if (player.isOnline() && joinedAt.containsKey(name) && isRestricted(player)) {
+                        showBedrockPrompt(player, name, registered);
+                    }
+                }, 20L);
+            } else {
+                onMain.accept(() -> {
+                    if (player.isOnline() && isRestricted(player)) {
+                        showBedrockPrompt(player, name, registered);
+                    }
+                });
+            }
+        } catch (RuntimeException ex) {
+            plugin.getLogger().warning("Could not reshow Bedrock auth form for " + name + ": " + ex.getMessage());
+            sendTextPrompt(player, registered);
+        }
+    }
+
+    private void sendTextPrompt(Player player, boolean registered) {
+        onMain.accept(() -> {
+            if (player.isOnline() && isRestricted(player)) {
+                player.sendMessage(MINI_MESSAGE.deserialize(registered
+                    ? "<yellow>Log in with /login <password>"
+                    : "<yellow>Register with /register <password> <password>"));
             }
         });
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerQuit(PlayerQuitEvent event) {
+        if (restrictions().hideJoinQuit() && isRestricted(event.getPlayer())) {
+            try {
+                event.quitMessage(null);
+            } catch (RuntimeException ex) {
+                plugin.getLogger().fine("Could not hide quit message: " + ex.getMessage());
+            }
+        }
         onQuit(event.getPlayer());
     }
 
     void onQuit(Player player) {
+        if (player != null) {
+            cleanup(normalize(player.getName()), player.getUniqueId());
+        }
+    }
+
+    /** {@code /logout} seam: the same cleanup quit/kick use (untrack + de-authenticate). Main thread only. */
+    public void deauthenticate(Player player) {
         if (player != null) {
             cleanup(normalize(player.getName()), player.getUniqueId());
         }
@@ -237,6 +568,9 @@ public final class PreAuthRestrictionListener implements Listener {
         joinedAt.remove(name);
         joinedUuids.remove(name);
         moveWarned.remove(name);
+        if (uuid != null) {
+            formReshows.remove(uuid);
+        }
         authState.logout(uuid);
         if (joinedAt.isEmpty() && timeoutTask != null) {
             timeoutTask.cancel();
@@ -261,7 +595,11 @@ public final class PreAuthRestrictionListener implements Listener {
     }
 
     static boolean isCommandAllowed(String message) {
-        if (message == null) {
+        return isCommandAllowed(message, ALLOWED_COMMANDS);
+    }
+
+    static boolean isCommandAllowed(String message, Set<String> allowed) {
+        if (message == null || allowed == null) {
             return false;
         }
         String trimmed = message.stripLeading();
@@ -273,7 +611,11 @@ public final class PreAuthRestrictionListener implements Listener {
         if (colon >= 0) {
             label = label.substring(colon + 1);
         }
-        return ALLOWED_COMMANDS.contains(label.toLowerCase(Locale.ROOT));
+        return allowed.contains(label.toLowerCase(Locale.ROOT));
+    }
+
+    private boolean commandAllowedNow(String message) {
+        return isCommandAllowed(message, restrictions().allowCommands());
     }
 
     static boolean isTimedOut(long joinedAtMillis, long nowMillis, long timeoutMillis) {
@@ -292,7 +634,7 @@ public final class PreAuthRestrictionListener implements Listener {
         long now = System.currentTimeMillis();
         for (Map.Entry<String, Long> entry : joinedAt.entrySet()) {
             String name = entry.getKey();
-            if (!isTimedOut(entry.getValue(), now, TIMEOUT_MILLIS)) {
+            if (!isTimedOut(entry.getValue(), now, settings().login().timeout().toMillis())) {
                 continue;
             }
             UUID uuid = joinedUuids.get(name);
@@ -318,6 +660,10 @@ public final class PreAuthRestrictionListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onChat(AsyncChatEvent event) {
+        // allow-chat false (default/today): cancel, which also hides the message from everyone.
+        if (restrictions().allowChat()) {
+            return;
+        }
         if (cancelIfRestricted(event.getPlayer(), event)) {
             event.getPlayer().sendMessage(COMMAND_DENIED);
         }
@@ -325,7 +671,7 @@ public final class PreAuthRestrictionListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onCommand(PlayerCommandPreprocessEvent event) {
-        if (isCommandAllowed(event.getMessage())) {
+        if (commandAllowedNow(event.getMessage())) {
             return;
         }
         if (cancelIfRestricted(event.getPlayer(), event)) {
@@ -335,6 +681,9 @@ public final class PreAuthRestrictionListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onMove(PlayerMoveEvent event) {
+        if (restrictions().allowMove()) {
+            return;
+        }
         Player player = event.getPlayer();
         if (!cancelIfRestricted(player, event)) {
             return;
@@ -432,11 +781,15 @@ public final class PreAuthRestrictionListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onTeleport(PlayerTeleportEvent event) {
-        if (!plugin.getConfig().getBoolean("restrictions.cancel-teleport-events", true)) {
+        Settings.RestrictionsSettings restrictions = restrictions();
+        if (restrictions.allowTeleportWhenUnauth()) {
+            return;
+        }
+        if (!restrictions.cancelTeleportEvents()) {
             return;
         }
         if (event.getCause() == PlayerTeleportEvent.TeleportCause.ENDER_PEARL
-                && plugin.getConfig().getBoolean("restrictions.allow-ender-pearl-teleport", false)) {
+                && restrictions.allowEnderPearlTeleport()) {
             return;
         }
         cancelIfRestricted(event.getPlayer(), event);
@@ -494,7 +847,7 @@ public final class PreAuthRestrictionListener implements Listener {
             if (colon >= 0) {
                 label = label.substring(colon + 1);
             }
-            return !ALLOWED_COMMANDS.contains(label.toLowerCase(Locale.ROOT));
+            return !restrictions().allowCommands().contains(label.toLowerCase(Locale.ROOT));
         });
     }
 

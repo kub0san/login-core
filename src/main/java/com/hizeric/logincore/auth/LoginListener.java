@@ -1,10 +1,15 @@
 package com.hizeric.logincore.auth;
 
+import com.hizeric.logincore.bedrock.BedrockSupport;
 import com.hizeric.logincore.events.LoginEvent;
 import com.hizeric.logincore.events.RegisterEvent;
 import com.hizeric.logincore.mojang.MojangClient;
 import com.hizeric.logincore.session.AccountCookie;
 import com.hizeric.logincore.session.AuthState;
+import com.hizeric.logincore.session.IpNormalizer;
+import com.hizeric.logincore.session.SessionPolicy;
+import com.hizeric.logincore.session.SessionSettings;
+import com.hizeric.logincore.session.SessionStore;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.session.VerifiedSessions.VerifiedSession;
 import com.hizeric.logincore.storage.Storage;
@@ -25,12 +30,16 @@ import java.net.InetSocketAddress;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -49,8 +58,13 @@ public final class LoginListener implements Listener {
     private final BiPredicate<String, String> register;
     private final BiPredicate<String, InetAddress> isBanned;
     private final Consumer<Runnable> onMain;
+    private static final long PENDING_REGISTRATION_TTL_MILLIS = 60_000L;
+
     // Registration is committed at pre-login; only an event marker survives to PlayerLoginEvent.
-    private final Set<String> pendingRegistrations = ConcurrentHashMap.newKeySet();
+    // Key (name@ip) -> account_token minted at row creation ("" when the seam created no row),
+    // so a rejected join can delete exactly the row this attempt created.
+    private final Map<String, String> pendingRegistrations = new ConcurrentHashMap<>();
+    private final Map<String, Long> pendingRegistrationCreatedAt = new ConcurrentHashMap<>();
     /** Seam for tests: resolves an online squatter; production uses Bukkit#getPlayerExact. */
     Function<String, Player> onlinePlayerLookup;
     /** Seam for tests: exact-profile creation needs a live server; production uses Paper's API. */
@@ -66,12 +80,41 @@ public final class LoginListener implements Listener {
     private final boolean stableOfflineUuid;
     private final String identityConflictMessage;
     private final String accountConflictMessage;
+    private final BedrockSupport bedrock;
+    private final boolean bedrockEnabled;
+    private SessionStore sessions;
+    private SessionSettings sessionSettings = SessionSettings.disabled();
+
+    /** Phase C: enables pre-login IP-only session restore (mode IP + allow-ip-only only). */
+    public void configureSessions(SessionStore sessions, SessionSettings sessionSettings) {
+        this.sessions = sessions;
+        this.sessionSettings = sessionSettings != null ? sessionSettings : SessionSettings.disabled();
+    }
 
     /** Production wiring: LoginCore supplies the effective (Q7-reconciled) config toggles. */
     public LoginListener(Plugin plugin, AuthState authState, Storage storage,
                                VerifiedSessions verifiedSessions, Consumer<String> onVerifiedLogin,
                                boolean migrationEnabled, boolean cookieEnabled) {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin);
+        this.migrationEnabled = migrationEnabled;
+        this.cookieEnabled = cookieEnabled;
+    }
+
+    /** Production wiring with the Bedrock seam (B4 profile early-return). */
+    public LoginListener(Plugin plugin, AuthState authState, Storage storage,
+                               VerifiedSessions verifiedSessions, Consumer<String> onVerifiedLogin,
+                               boolean migrationEnabled, boolean cookieEnabled,
+                               BedrockSupport bedrock, boolean bedrockEnabled) {
+        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin,
+            name -> storage.setLoggedIn(name).join(),
+            name -> storage.isRegistered(name).join(),
+            (name, password) -> {
+                if (!storage.registerPlayer(name, password).join()) {
+                    return false;
+                }
+                storage.setLoggedIn(name).join();
+                return true;
+            }, bukkitBanCheck(plugin), mainThreadExecutor(plugin), bedrock, bedrockEnabled);
         this.migrationEnabled = migrationEnabled;
         this.cookieEnabled = cookieEnabled;
     }
@@ -107,6 +150,15 @@ public final class LoginListener implements Listener {
                         Consumer<String> onVerifiedLogin, Consumer<String> grant,
                         Predicate<String> isRegistered, BiPredicate<String, String> register,
                         BiPredicate<String, InetAddress> isBanned, Consumer<Runnable> onMain) {
+        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, isRegistered, register,
+            isBanned, onMain, BedrockSupport.DISABLED, false);
+    }
+
+    LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
+                        Consumer<String> onVerifiedLogin, Consumer<String> grant,
+                        Predicate<String> isRegistered, BiPredicate<String, String> register,
+                        BiPredicate<String, InetAddress> isBanned, Consumer<Runnable> onMain,
+                        BedrockSupport bedrock, boolean bedrockEnabled) {
         this.plugin = plugin;
         this.usePremiumUuid = plugin.getConfig().getBoolean("use-premium-uuid", true);
         this.stableOfflineUuid = plugin.getConfig().getBoolean("stable-offline-uuid", true);
@@ -122,6 +174,8 @@ public final class LoginListener implements Listener {
         this.register = register;
         this.isBanned = isBanned;
         this.onMain = onMain;
+        this.bedrock = bedrock != null ? bedrock : BedrockSupport.DISABLED;
+        this.bedrockEnabled = bedrockEnabled;
         this.onlinePlayerLookup = bukkitOnlinePlayerLookup(plugin);
     }
 
@@ -196,6 +250,11 @@ public final class LoginListener implements Listener {
     }
 
     private void resolveLoginProfile(AsyncPlayerPreLoginEvent event) {
+        // Bedrock (B4): keep Floodgate's profile and UUID as the account key. Floodgate linking
+        // depends on its own UUID, so never substitute an offline or premium UUID here.
+        if (bedrockEnabled && bedrock.isBedrock(event.getUniqueId())) {
+            return;
+        }
         Optional<VerifiedSession> pending = verifiedSessions.find(event.getName(), event.getAddress());
         Optional<UUID> premiumUuid = pending.flatMap(session -> session.playerUuid(usePremiumUuid));
         if (premiumUuid.isPresent()) {
@@ -261,6 +320,19 @@ public final class LoginListener implements Listener {
     public void onAsyncPreLogin(AsyncPlayerPreLoginEvent event) {
         Optional<VerifiedSession> pending = verifiedSessions.find(event.getName(), event.getAddress());
         if (pending.isEmpty()) {
+            // Duplicate-name refusal (always on): a different connection already holds this
+            // name online. Checked before any session grant so a live holder is never doubled.
+            if (isDuplicateOnline(event)) {
+                authState.logout(event.getUniqueId());
+                event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
+                    "Another player with this name is already online. Please reconnect.");
+                return;
+            }
+            // Phase C IP-only mode: a live IP-bound session may authenticate this connection
+            // pre-login (no cookie exists in this mode). PREMIUM/Bedrock are refused inside.
+            if (tryIpSessionRestore(event)) {
+                return;
+            }
             // No proof for this connection: a grant left by an aborted verified join must not
             // survive into it (e.g. cracked reconnect under use-premium-uuid:false).
             authState.logout(event.getUniqueId());
@@ -276,6 +348,17 @@ public final class LoginListener implements Listener {
             verifiedSessions.consume(event.getName(), event.getAddress());
             authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, "You are banned from this server.");
+            return;
+        }
+        // Duplicate-name refusal, verified path: same rule as the pending-empty branch, but
+        // a premium-rename migration keeps its priority — commitIdentity evicts the online
+        // squatter instead of refusing the premium newcomer, so the migration check (which
+        // short-circuits the online lookup) runs first.
+        if (!migrationApplies(session) && isDuplicateOnline(event)) {
+            verifiedSessions.consume(event.getName(), event.getAddress());
+            authState.logout(event.getUniqueId());
+            event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
+                "Another player with this name is already online. Please reconnect.");
             return;
         }
         if (session.requiresPasswordOnce()) {
@@ -340,7 +423,16 @@ public final class LoginListener implements Listener {
             // Mark for events only after every step succeeded, so a failure caught below cannot
             // leave a marker that later disallows a retry as an existing account.
             if (needsRegistration) {
-                pendingRegistrations.add(registrationKey(event.getName(), event.getAddress()));
+                String key = registrationKey(event.getName(), event.getAddress());
+                String token = "";
+                try {
+                    token = storage.authmeToken(event.getName()).join().orElse("");
+                } catch (CompletionException | RejectedExecutionException ex) {
+                    plugin.getLogger().warning("Could not read the created account token for "
+                        + event.getName() + ": " + ex.getMessage());
+                }
+                pendingRegistrations.put(key, token);
+                pendingRegistrationCreatedAt.put(key, System.currentTimeMillis());
             }
         } catch (RuntimeException ex) {
             plugin.getLogger().severe("Login verification rejected the verified login for "
@@ -349,6 +441,122 @@ public final class LoginListener implements Listener {
             authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
                 "Authentication could not be completed. Please try again later.");
+        }
+    }
+
+    /**
+     * IP-only persistent-session restore at pre-login (Phase C3b). Runs on the async pre-login
+     * thread like the surrounding handler (storage waits via {@code join()} are the existing
+     * pattern here). The IP key comes from {@code event.getAddress()} — the same source
+     * {@link VerifiedSessions} uses — inheriting defect K-1; do not rely on this behind a proxy
+     * (see DEVIATIONS). Fail closed on every doubt; no cookie is presented in this mode.
+     */
+    private boolean tryIpSessionRestore(AsyncPlayerPreLoginEvent event) {
+        if (sessions == null || !sessionSettings.enabled()
+                || sessionSettings.mode() != SessionSettings.Mode.IP || !sessionSettings.allowIpOnly()) {
+            return false;
+        }
+        if (event.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED
+                || isBanned.test(event.getName(), event.getAddress())
+                || isUuidBanned(event.getUniqueId())) {
+            return false;
+        }
+        try {
+            String nameLower = event.getName().toLowerCase(Locale.ROOT);
+            String classification = storage.classification(event.getName()).join().orElse(null);
+            boolean bedrockPlayer = bedrock.isBedrock(event.getUniqueId());
+            if (!SessionStore.eligibleForSession(classification, bedrockPlayer)
+                    || !isRegistered.test(event.getName())) {
+                return false;
+            }
+            String ipKey = IpNormalizer.key(event.getAddress(), sessionSettings.ipMatch());
+            if (ipKey == null) {
+                return false;
+            }
+            Optional<SessionStore.Stored> found =
+                sessions.findByNameAndIp(nameLower, ipKey, sessionSettings.ipMatch()).join();
+            if (found.isEmpty()) {
+                return false;
+            }
+            SessionStore.Stored stored = found.orElseThrow();
+            long now = System.currentTimeMillis();
+            SessionPolicy.Verdict verdict = SessionPolicy.decide(sessionSettings, stored.candidate(),
+                false, ipKey, now);
+            switch (verdict) {
+                case RESTORE -> {
+                    sessions.touch(stored.id(), now).join();
+                    authState.authenticate(event.getUniqueId());
+                    return true;
+                }
+                case IP_CHANGED -> sessions.revoke(stored.id(), "IP_CHANGED", now).join();
+                case EXPIRED -> sessions.revoke(stored.id(), "EXPIRED", now).join();
+                case NONE -> {
+                    // No grant; leave the row for the normal password flow.
+                }
+            }
+            return false;
+        } catch (RuntimeException ex) {
+            plugin.getLogger().warning("IP session restore failed for " + event.getName()
+                + "; refusing session grant: " + ex.getMessage());
+            authState.logout(event.getUniqueId());
+            return false;
+        }
+    }
+
+    /**
+     * True when a player with this login name (case-insensitive) is already online. Bedrock
+     * logins are exempt (Floodgate owns that identity path). The lookup itself is main-thread
+     * state (Phase A H-4, as in {@link #evictOnlineSquatter}): off-main callers hop via
+     * {@code onMain} and wait bounded — timeout/interrupt/failure fails OPEN, so a slow or
+     * stuck main thread never hangs logins. Already on the main thread, lookup runs inline.
+     */
+    private boolean isDuplicateOnline(AsyncPlayerPreLoginEvent event) {
+        if (bedrockEnabled && bedrock.isBedrock(event.getUniqueId())) {
+            return false;
+        }
+        if (isPrimaryThread()) {
+            try {
+                return lookupDuplicate(event.getName());
+            } catch (RuntimeException ex) {
+                plugin.getLogger().fine("Could not check for an online duplicate of " + event.getName()
+                    + ": " + ex.getMessage());
+                return false;
+            }
+        }
+        CompletableFuture<Boolean> result = new CompletableFuture<>();
+        try {
+            onMain.accept(() -> {
+                try {
+                    result.complete(lookupDuplicate(event.getName()));
+                } catch (RuntimeException ex) {
+                    result.completeExceptionally(ex);
+                }
+            });
+            return result.get(1, TimeUnit.SECONDS);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            plugin.getLogger().fine("Duplicate check interrupted for " + event.getName()
+                + "; failing open");
+            return false;
+        } catch (ExecutionException | TimeoutException | RuntimeException ex) {
+            plugin.getLogger().fine("Could not check for an online duplicate of " + event.getName()
+                + ": " + ex.getMessage());
+            return false;
+        }
+    }
+
+    /** Main-thread only: resolves the online player and compares names case-insensitively. */
+    private boolean lookupDuplicate(String name) {
+        Player online = onlinePlayerLookup.apply(name);
+        return online != null && online.getName() != null
+            && online.getName().equalsIgnoreCase(name);
+    }
+
+    private static boolean isPrimaryThread() {
+        try {
+            return Bukkit.isPrimaryThread();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
         }
     }
 
@@ -363,7 +571,7 @@ public final class LoginListener implements Listener {
             return storage.linkByUuid(session.mojangSession().uuid().toString()).join()
                 .map(byUuid -> !byUuid.name().equalsIgnoreCase(session.name()))
                 .orElse(false);
-        } catch (CompletionException | RejectedExecutionException ex) {
+        } catch (RuntimeException ex) {
             return false;
         }
     }
@@ -417,32 +625,61 @@ public final class LoginListener implements Listener {
      * in-flight auth. A failure to look up or kick them must not block the rename migration.
      */
     private void evictOnlineSquatter(String name) {
-        Player squatter;
-        try {
-            squatter = onlinePlayerLookup.apply(name);
-        } catch (RuntimeException ex) {
-            plugin.getLogger().warning("Could not look up an online squatter for " + name
-                + ": " + ex.getMessage());
-            return;
-        }
-        if (squatter == null) {
-            return;
-        }
-        try {
-            InetSocketAddress address = squatter.getAddress();
-            pendingRegistrations.remove(registrationKey(name, address == null ? null : address.getAddress()));
-            verifiedSessions.consume(name, address);
-            onMain.accept(() -> {
-                try {
-                    squatter.kick(message("account-conflict"));
-                } catch (RuntimeException ex) {
-                    plugin.getLogger().warning("Could not kick online squatter " + name + ": " + ex.getMessage());
+        // Bukkit player lookup is main-thread state: the async caller only schedules the
+        // eviction; the lookup, pending-marker removal and kick all run inside onMain.
+        onMain.accept(() -> {
+            Player squatter;
+            try {
+                squatter = onlinePlayerLookup.apply(name);
+            } catch (RuntimeException ex) {
+                plugin.getLogger().warning("Could not look up an online squatter for " + name
+                    + ": " + ex.getMessage());
+                return;
+            }
+            if (squatter == null) {
+                return;
+            }
+            try {
+                InetSocketAddress address = squatter.getAddress();
+                String key = registrationKey(name, address == null ? null : address.getAddress());
+                pendingRegistrations.remove(key);
+                pendingRegistrationCreatedAt.remove(key);
+                verifiedSessions.consume(name, address);
+                squatter.kick(message("account-conflict"));
+                plugin.getLogger().info("Evicted online squatter holding the name " + name);
+            } catch (RuntimeException ex) {
+                plugin.getLogger().warning("Could not cancel in-flight auth for online squatter " + name
+                    + ": " + ex.getMessage());
+            }
+        });
+    }
+
+    /**
+     * Sweeps pending-registration markers older than 60s (a connection that dropped before
+     * PlayerLoginEvent never consumes its marker) and deletes the token-matched orphan rows.
+     * Runs on the async rate-cleanup task; never blocks the caller on storage.
+     */
+    public void sweepStalePendingRegistrations() {
+        long cutoff = System.currentTimeMillis() - PENDING_REGISTRATION_TTL_MILLIS;
+        for (Map.Entry<String, Long> entry : pendingRegistrationCreatedAt.entrySet()) {
+            if (entry.getValue() > cutoff) {
+                continue;
+            }
+            String key = entry.getKey();
+            if (!pendingRegistrationCreatedAt.remove(key, entry.getValue())) {
+                continue;
+            }
+            String token = pendingRegistrations.remove(key);
+            if (token == null || token.isBlank()) {
+                continue;
+            }
+            String name = key.substring(0, key.indexOf('@'));
+            storage.deleteAccountIfToken(name, token).whenComplete((deleted, error) -> {
+                if (error != null) {
+                    plugin.getLogger().warning("Could not sweep orphaned pending registration for "
+                        + name + ": " + error.getMessage());
                 }
             });
-            plugin.getLogger().info("Evicted online squatter holding the name " + name);
-        } catch (RuntimeException ex) {
-            plugin.getLogger().warning("Could not cancel in-flight auth for online squatter " + name
-                + ": " + ex.getMessage());
         }
     }
 
@@ -459,9 +696,22 @@ public final class LoginListener implements Listener {
         }
         String name = player.getName();
         // Consume the marker before the result check so a rejected join cannot leave a stale event.
-        boolean registered = pendingRegistrations.remove(registrationKey(name, event.getAddress()));
+        String key = registrationKey(name, event.getAddress());
+        String createdToken = pendingRegistrations.remove(key);
+        pendingRegistrationCreatedAt.remove(key);
+        boolean registered = createdToken != null;
         if (event.getResult() != PlayerLoginEvent.Result.ALLOWED) {
             authState.logout(player.getUniqueId());
+            if (registered) {
+                // This attempt created the row at pre-login; the join was rejected, so delete
+                // exactly that row (token-matched) instead of orphaning the account.
+                storage.deleteAccountIfToken(name, createdToken).whenComplete((deleted, error) -> {
+                    if (error != null) {
+                        plugin.getLogger().warning("Could not delete orphaned account for rejected join "
+                            + name + ": " + error.getMessage());
+                    }
+                });
+            }
             return;
         }
         if (registered) {
@@ -557,6 +807,12 @@ public final class LoginListener implements Listener {
     }
 
     private Component message(String key) {
+        if (plugin instanceof com.hizeric.logincore.LoginCore core) {
+            String configured = core.getSettings().message(key);
+            if (configured != null && !configured.isBlank()) {
+                return miniMessage.deserialize(configured);
+            }
+        }
         // Async pre-login paths use the construction-time snapshots; other keys fall back to config.
         String text = switch (key) {
             case "identity-conflict" -> identityConflictMessage;

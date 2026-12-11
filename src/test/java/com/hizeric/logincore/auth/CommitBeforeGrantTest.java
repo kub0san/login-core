@@ -208,8 +208,8 @@ class CommitBeforeGrantTest {
             List<String> grants = new ArrayList<>();
             LoginListener listener = listener(storage, sessions, grants);
             listener.onlinePlayerLookup = name -> name.equalsIgnoreCase("new") ? squatter : null;
-            Set<String> pending = pendingRegistrations(listener);
-            pending.add("new@10.0.0.2");
+            java.util.Map<String, String> pending = pendingRegistrations(listener);
+            pending.put("new@10.0.0.2", "squatter-token");
             AsyncPlayerPreLoginEvent event = event("new");
 
             listener.onAsyncPreLogin(event);
@@ -244,6 +244,65 @@ class CommitBeforeGrantTest {
             assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult());
             assertEquals(List.of("new"), grants);
             assertEquals(UUID_TEXT, storage.link("new").get().orElseThrow().mojangUuid());
+        }
+    }
+
+    @Test
+    void squatterLookupRunsOnlyInsideTheMainThreadSeam() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("squatter-seam.db"))) {
+            storage.putLink("Old", UUID_TEXT, "Old", "AUTO").get();
+            VerifiedSessions sessions = new VerifiedSessions();
+            sessions.put(session("new"));
+            List<String> kicks = new ArrayList<>();
+            Player squatter = player("new", new InetSocketAddress("10.0.0.2", 25565), kicks);
+            List<Runnable> queued = new ArrayList<>();
+            List<String> grants = new ArrayList<>();
+            LoginListener listener = new LoginListener(plugin(), new AuthState(), storage, sessions,
+                ignored -> { }, grants::add, name -> true, (name, password) -> true,
+                (name, address) -> false, queued::add);
+            java.util.concurrent.atomic.AtomicInteger lookups = new java.util.concurrent.atomic.AtomicInteger();
+            listener.onlinePlayerLookup = name -> {
+                lookups.incrementAndGet();
+                return squatter;
+            };
+            AsyncPlayerPreLoginEvent event = event("new");
+
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult());
+            assertEquals(0, lookups.get(),
+                "the async pre-login path must not touch the Bukkit player lookup");
+            assertTrue(kicks.isEmpty(), "no kick before the main-thread seam runs");
+
+            queued.forEach(Runnable::run);
+
+            assertEquals(1, lookups.get(), "the lookup runs exactly once, inside onMain");
+            assertEquals(1, kicks.size(), kicks.toString());
+        }
+    }
+
+    @Test
+    void rejectedJoinDeletesTheAccountThisAttemptCreated() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("rejected-join.db"))) {
+            assertTrue(storage.registerPlayer("Notch", "secret12").get());
+            String token = storage.authmeToken("Notch").get().orElseThrow();
+            VerifiedSessions sessions = new VerifiedSessions();
+            List<String> grants = new ArrayList<>();
+            LoginListener listener = listener(storage, sessions, grants);
+            pendingRegistrations(listener).put("notch@127.0.0.1", token);
+
+            PlayerLoginEvent rejected = loginEvent();
+            rejected.disallow(PlayerLoginEvent.Result.KICK_BANNED, "banned");
+            listener.onPlayerLogin(rejected);
+
+            boolean deleted = false;
+            for (int attempt = 0; attempt < 50 && !deleted; attempt++) {
+                deleted = !storage.isRegistered("Notch").get();
+                if (!deleted) {
+                    Thread.sleep(20);
+                }
+            }
+            assertTrue(deleted, "a rejected join must delete the token-matched orphan account");
         }
     }
 
@@ -979,10 +1038,10 @@ class CommitBeforeGrantTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static Set<String> pendingRegistrations(LoginListener listener) throws Exception {
+    private static java.util.Map<String, String> pendingRegistrations(LoginListener listener) throws Exception {
         Field field = LoginListener.class.getDeclaredField("pendingRegistrations");
         field.setAccessible(true);
-        return (Set<String>) field.get(listener);
+        return (java.util.Map<String, String>) field.get(listener);
     }
 
     private static VerifiedSession session() {

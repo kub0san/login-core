@@ -28,7 +28,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RejectedExecutionPolicyTest {
 
     @Test
-    void saturatedPoolRunsOverflowOnTheSubmittingThread() throws Exception {
+    void saturatedPoolRejectsOverflowInsteadOfRunningOnTheSubmittingThread() throws Exception {
         ThreadPoolExecutor pool = LoginCore.newWorkerPool(Logger.getLogger("rejection-policy-test"));
         int core = pool.getCorePoolSize();
         int max = pool.getMaximumPoolSize();
@@ -54,10 +54,14 @@ class RejectedExecutionPolicyTest {
                 pool.execute(blocker);
             }
             assertTrue(started.await(5, TimeUnit.SECONDS), "all workers should be occupied");
-            AtomicReference<String> callerThread = new AtomicReference<>();
-            pool.execute(() -> callerThread.set(Thread.currentThread().getName()));
-            assertEquals(Thread.currentThread().getName(), callerThread.get(),
-                "CallerRunsPolicy must backpressure the submitter instead of dropping work");
+            AtomicBoolean ranOnCaller = new AtomicBoolean();
+            org.junit.jupiter.api.Assertions.assertThrows(RejectedExecutionException.class,
+                () -> pool.execute(() -> ranOnCaller.set(true)),
+                "AbortPolicy must reject overflow so the caller can reply SERVER_BUSY");
+            assertFalse(ranOnCaller.get(), "overflow work must never run on the submitting thread");
+            assertFalse(pool.getQueue().stream().anyMatch(
+                task -> task.toString().contains("ranOnCaller")),
+                "rejected work must not be queued either");
         } finally {
             release.countDown();
             pool.shutdownNow();
@@ -65,12 +69,14 @@ class RejectedExecutionPolicyTest {
     }
 
     @Test
-    void shutdownSilentlyDiscardsTasksAndFactoryStillNamesThreads() {
+    void shutdownRejectsTasksAndFactoryStillNamesThreads() {
         ThreadPoolExecutor pool = LoginCore.newWorkerPool(Logger.getLogger("rejection-shutdown-test"));
         pool.shutdownNow();
         AtomicBoolean ran = new AtomicBoolean();
-        pool.execute(() -> ran.set(true));
-        assertFalse(ran.get(), "CallerRunsPolicy silently discards work once the executor is shut down");
+        org.junit.jupiter.api.Assertions.assertThrows(RejectedExecutionException.class,
+            () -> pool.execute(() -> ran.set(true)),
+            "AbortPolicy must reject work once the executor is shut down");
+        assertFalse(ran.get(), "rejected work must not run");
         Thread thread = pool.getThreadFactory().newThread(() -> { });
         assertTrue(thread.getName().matches("login-core-worker-\\d+"));
     }

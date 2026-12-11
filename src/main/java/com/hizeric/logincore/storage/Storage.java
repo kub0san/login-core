@@ -28,17 +28,18 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 
-public final class Storage implements AutoCloseable {
+public final class Storage implements AutoCloseable, Db {
 
-    private static final int CURRENT_SCHEMA_VERSION = 6;
+    private static final int CURRENT_SCHEMA_VERSION = 7;
     private static final Duration DEFAULT_RESTORE_TTL = Duration.ofDays(7);
     private static final Logger LOGGER = Logger.getLogger(Storage.class.getName());
 
     private final Executor workers;
+    /** Non-null only when this instance created (and must shut down) the BCrypt workers. */
+    private final ExecutorService ownedWorkers;
     private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "login-core-SQLite");
         thread.setDaemon(true);
@@ -46,21 +47,46 @@ public final class Storage implements AutoCloseable {
     });
     private final Path databasePath;
     private final Duration restoreTokenTtl;
+    private final int backupsKeep;
     private Connection connection;
 
     public Storage(Path databasePath) throws SQLException, IOException {
-        this(databasePath, DEFAULT_RESTORE_TTL, ForkJoinPool.commonPool());
+        this(databasePath, DEFAULT_RESTORE_TTL, null, true);
     }
 
     /** TTL is injectable so token expiry can be tuned without a config-file change. */
     public Storage(Path databasePath, Duration restoreTokenTtl) throws SQLException, IOException {
-        this(databasePath, restoreTokenTtl, ForkJoinPool.commonPool());
+        this(databasePath, restoreTokenTtl, null, true);
     }
 
     /** Workers run BCrypt password work off the single SQLite thread. */
     public Storage(Path databasePath, Duration restoreTokenTtl, Executor workers)
         throws SQLException, IOException {
-        this.workers = workers == null ? ForkJoinPool.commonPool() : workers;
+        this(databasePath, restoreTokenTtl, workers, false, 5);
+    }
+
+    /** {@code backupsKeep} bounds migration backups (0 = keep all); see {@link #pruneBackups}. */
+    public Storage(Path databasePath, Duration restoreTokenTtl, Executor workers, int backupsKeep)
+        throws SQLException, IOException {
+        this(databasePath, restoreTokenTtl, workers, false, backupsKeep);
+    }
+
+    private Storage(Path databasePath, Duration restoreTokenTtl, Executor workers, boolean ownWorkers)
+        throws SQLException, IOException {
+        this(databasePath, restoreTokenTtl, workers, ownWorkers, 5);
+    }
+
+    private Storage(Path databasePath, Duration restoreTokenTtl, Executor workers, boolean ownWorkers,
+                    int backupsKeep)
+        throws SQLException, IOException {
+        this.backupsKeep = Math.max(0, backupsKeep);
+        if (workers == null) {
+            this.ownedWorkers = newBcryptExecutor(2);
+            this.workers = this.ownedWorkers;
+        } else {
+            this.workers = workers;
+            this.ownedWorkers = ownWorkers && workers instanceof ExecutorService service ? service : null;
+        }
         this.restoreTokenTtl = restoreTokenTtl;
         this.databasePath = databasePath.toAbsolutePath();
         Path parent = databasePath.toAbsolutePath().getParent();
@@ -284,10 +310,30 @@ public final class Storage implements AutoCloseable {
                             statement.executeUpdate(
                                 "ALTER TABLE accounts ADD COLUMN realname VARCHAR(255) NOT NULL DEFAULT 'Player'");
                         }
+                        // v7: persistent login sessions (hash-only tokens; see SessionStore).
+                        statement.executeUpdate("""
+                            CREATE TABLE IF NOT EXISTS login_sessions (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                token_hash TEXT NOT NULL UNIQUE,
+                                account_name_lower TEXT NOT NULL,
+                                ip_key TEXT,
+                                ip_match TEXT NOT NULL,
+                                created_at INTEGER NOT NULL,
+                                last_seen_at INTEGER NOT NULL,
+                                expires_at INTEGER NOT NULL,
+                                revoked_at INTEGER,
+                                revoke_reason TEXT
+                            )
+                            """);
+                        statement.executeUpdate("""
+                            CREATE INDEX IF NOT EXISTS idx_sessions_account
+                            ON login_sessions(account_name_lower)
+                            """);
                         int identitiesBackfilled = backfillOfflineIdentities();
                         LOGGER.info("login-core storage migration complete: "
                             + countRows("evicted_accounts") + " archived account(s), "
                             + countRows("restore_tokens") + " restore token(s), "
+                            + countRows("login_sessions") + " login session(s), "
                             + identitiesBackfilled + " offline identity(ies) backfilled");
                         // Stamped last, inside the same transaction, so a partial migration is never marked done.
                         statement.execute("PRAGMA user_version = " + CURRENT_SCHEMA_VERSION);
@@ -523,6 +569,45 @@ public final class Storage implements AutoCloseable {
         })));
     }
 
+    /**
+     * Dedicated bounded BCrypt executor: password hashing/verification must not share the
+     * common pool (tiny and contended on small hosts) or the command worker pool (whose
+     * threads block on these futures). Caller owns shutdown unless Storage created it.
+     */
+    public static java.util.concurrent.ThreadPoolExecutor newBcryptExecutor(int threads) {
+        int poolSize = Math.max(1, threads);
+        java.util.concurrent.atomic.AtomicInteger sequence =
+            new java.util.concurrent.atomic.AtomicInteger(1);
+        return new java.util.concurrent.ThreadPoolExecutor(poolSize, poolSize,
+            0L, TimeUnit.MILLISECONDS,
+            new java.util.concurrent.ArrayBlockingQueue<>(256),
+            runnable -> {
+                Thread thread = new Thread(runnable,
+                    "login-core-bcrypt-" + sequence.getAndIncrement());
+                thread.setDaemon(true);
+                return thread;
+            });
+    }
+
+    /**
+     * Deletes an account row only when its stored {@code account_token} matches, so a
+     * rejected-then-succeeded registration is never removed by a stale marker. Returns
+     * false (no-op) for a missing name or a wrong/blank token.
+     */
+    public CompletableFuture<Boolean> deleteAccountIfToken(String name, String token) {
+        if (name == null || name.isBlank() || token == null || token.isBlank()) {
+            return CompletableFuture.completedFuture(false);
+        }
+        return submit(() -> {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "DELETE FROM accounts WHERE username = ? COLLATE NOCASE AND account_token = ?")) {
+                statement.setString(1, normalize(name));
+                statement.setString(2, token);
+                return statement.executeUpdate() > 0;
+            }
+        });
+    }
+
     private static String hashPassword(String password) {
         String salt = com.hizeric.logincore.auth.BCrypt.gensalt(12);
         return com.hizeric.logincore.auth.BCrypt.hashpw(password, salt);
@@ -660,6 +745,7 @@ public final class Storage implements AutoCloseable {
                         statement.setString(2, classificationKey(name));
                         statement.executeUpdate();
                     }
+                    revokeLiveSessions(classificationKey(name), "PASSWORD_CHANGED", now);
                     connection.commit();
                     return true;
                 })));
@@ -906,6 +992,9 @@ public final class Storage implements AutoCloseable {
                 consume.setString(2, oldKey);
                 consume.executeUpdate();
             }
+            // Persistent sessions are bound to the old name; neither name may keep one (Phase C5 CLAIM).
+            revokeLiveSessions(oldKey, "CLAIM", now);
+            revokeLiveSessions(newKey, "CLAIM", now);
             connection.commit();
             return OfflineTransferResult.COMMITTED;
         }));
@@ -974,6 +1063,19 @@ public final class Storage implements AutoCloseable {
         }
     }
 
+    /** Revokes live {@code login_sessions} for a name inside the caller's transaction (Phase C5). */
+    private void revokeLiveSessions(String nameLower, String reason, long now) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+            UPDATE login_sessions SET revoked_at = ?, revoke_reason = ?
+            WHERE account_name_lower = ? AND revoked_at IS NULL
+            """)) {
+            statement.setLong(1, now);
+            statement.setString(2, reason);
+            statement.setString(3, nameLower);
+            statement.executeUpdate();
+        }
+    }
+
     private Long accountIdByName(String normalizedName) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
             "SELECT id FROM accounts WHERE username = ? COLLATE NOCASE")) {
@@ -1026,7 +1128,51 @@ public final class Storage implements AutoCloseable {
         } catch (IOException ex) {
             throw new SQLException("Unable to back up login-core SQLite storage", ex);
         }
+        pruneBackups(databasePath, backupsKeep);
         return backup;
+    }
+
+    /**
+     * Deletes oldest {@code <db>.bak-*} siblings beyond {@code keep} (0 = keep all).
+     * Filenames carry sortable UTC timestamps, so name order is age order. Best-effort:
+     * a failed delete warns and never fails startup.
+     */
+    public static int pruneBackups(Path databasePath, int keep) {
+        if (keep <= 0 || databasePath == null) {
+            return 0;
+        }
+        Path parent = databasePath.toAbsolutePath().getParent();
+        String prefix = databasePath.getFileName() + ".bak-";
+        List<Path> backups = new ArrayList<>();
+        try (var stream = Files.list(parent)) {
+            stream.filter(path -> path.getFileName().toString().startsWith(prefix))
+                .sorted((left, right) -> right.getFileName().toString()
+                    .compareTo(left.getFileName().toString()))
+                .forEach(backups::add);
+        } catch (IOException ex) {
+            LOGGER.warning("Could not list database backups for pruning: " + ex.getMessage());
+            return 0;
+        }
+        int deleted = 0;
+        for (int i = keep; i < backups.size(); i++) {
+            try {
+                Files.deleteIfExists(backups.get(i));
+                deleted++;
+            } catch (IOException ex) {
+                LOGGER.warning("Could not prune old database backup " + backups.get(i).getFileName()
+                    + ": " + ex.getMessage());
+            }
+        }
+        return deleted;
+    }
+
+    public static int currentSchemaVersion() {
+        return CURRENT_SCHEMA_VERSION;
+    }
+
+    /** Total account rows (counts only; used by the status JSON export). */
+    public CompletableFuture<Integer> accountCount() {
+        return submit(() -> countRows("accounts"));
     }
 
     private static boolean tableExists(Statement statement, String table) throws SQLException {
@@ -1237,6 +1383,9 @@ public final class Storage implements AutoCloseable {
                 statement.setString(2, newKey);
                 statement.executeUpdate();
             }
+            // Persistent sessions must not survive a premium rename on either name (Phase C5).
+            revokeLiveSessions(oldKey, "PREMIUM_RENAME", now);
+            revokeLiveSessions(newKey, "PREMIUM_RENAME", now);
             connection.commit();
             return RenameMigrationResult.COMMITTED;
         }));
@@ -1444,7 +1593,9 @@ public final class Storage implements AutoCloseable {
 
     private int countRows(String table) throws SQLException {
         if (!"links".equals(table) && !"account_classification".equals(table)
-            && !"evicted_accounts".equals(table) && !"restore_tokens".equals(table)) {
+            && !"accounts".equals(table)
+            && !"evicted_accounts".equals(table) && !"restore_tokens".equals(table)
+            && !"login_sessions".equals(table)) {
             throw new IllegalArgumentException("Unsupported table name");
         }
         try (Statement statement = connection.createStatement();
@@ -1539,6 +1690,21 @@ public final class Storage implements AutoCloseable {
         }
     }
 
+    /**
+     * {@link Db} seam on the single SQLite thread. Commit convention (see {@link Db}): the work
+     * itself calls {@code connection.commit()}/{@code rollback()}; {@link #inTransaction} rolls
+     * back on any throw and restores auto-commit, and never commits.
+     */
+    @Override
+    public <T> CompletableFuture<T> run(SqlWork<T> work) {
+        return submit(() -> work.run(connection));
+    }
+
+    @Override
+    public <T> CompletableFuture<T> runInTransaction(SqlWork<T> work) {
+        return submit(() -> inTransaction(() -> work.run(connection)));
+    }
+
     /** Rolls back on any Throwable, then restores the prior auto-commit state. */
     private <T> T inTransaction(SqlOperation<T> operation) throws SQLException {
         boolean autoCommit = connection.getAutoCommit();
@@ -1605,6 +1771,17 @@ public final class Storage implements AutoCloseable {
                 connection.close();
             } catch (SQLException ex) {
                 throw new IllegalStateException("Unable to close login-core SQLite storage", ex);
+            }
+        }
+        if (ownedWorkers != null) {
+            ownedWorkers.shutdown();
+            try {
+                if (!ownedWorkers.awaitTermination(5, TimeUnit.SECONDS)) {
+                    ownedWorkers.shutdownNow();
+                }
+            } catch (InterruptedException ex) {
+                ownedWorkers.shutdownNow();
+                Thread.currentThread().interrupt();
             }
         }
     }

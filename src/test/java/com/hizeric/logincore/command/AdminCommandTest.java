@@ -46,8 +46,25 @@ class AdminCommandTest {
             (proxy, method, args) -> "hasPermission".equals(method.getName()) ? Boolean.TRUE : null);
 
         // The command's own root arg list, as exposed by tab completion, is the registered subcommand set.
-        assertEquals(List.of("status"),
+        assertEquals(List.of("status", "sessions", "reload"),
             command.onTabComplete(sender, null, "logincore", new String[]{""}));
+    }
+
+    @Test
+    void statusJsonHasCountsOnly() {
+        String json = AdminCommand.statusJson("1.0.0",
+            com.hizeric.logincore.config.Settings.defaults(), 42, 3, 10, 4);
+        assertTrue(json.startsWith("{") && json.endsWith("}"), json);
+        assertTrue(json.contains("\"version\":\"1.0.0\""), json);
+        assertTrue(json.contains("\"schema_version\":7"), json);
+        assertTrue(json.contains("\"premium_mode\":\"ENFORCE\""), json);
+        assertTrue(json.contains("\"bedrock_enabled\":false"), json);
+        assertTrue(json.contains("\"session_enabled\":false"), json);
+        assertTrue(json.contains("\"accounts\":42"), json);
+        assertTrue(json.contains("\"live_sessions\":3"), json);
+        assertTrue(json.contains("\"online_players\":10"), json);
+        assertTrue(json.contains("\"unauthenticated\":4"), json);
+        assertFalse(json.contains("127.0.0.1"), "no IPs in status json: " + json);
     }
 
     @Test

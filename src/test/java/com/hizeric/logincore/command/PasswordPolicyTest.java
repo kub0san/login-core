@@ -52,6 +52,30 @@ class PasswordPolicyTest {
         assertTrue(PasswordPolicy.valid("  ab  "), "non-whitespace content keeps the password valid");
     }
 
+    @Test
+    void settingsPolicyRejectsForbiddenCaseInsensitivelyAndAppliesRegex() {
+        var policy = new com.hizeric.logincore.config.Settings.PasswordSettings(
+            6, 72, java.util.List.of("password", "123456", "qwerty"), "");
+        assertFalse(PasswordPolicy.valid("PASSWORD", policy));
+        assertFalse(PasswordPolicy.valid("123456", policy));
+        assertTrue(PasswordPolicy.valid("password1", policy), "exact match only, not substring");
+        assertTrue(PasswordPolicy.valid("secret12", policy));
+
+        var regexPolicy = new com.hizeric.logincore.config.Settings.PasswordSettings(
+            6, 72, java.util.List.of(), "[A-Za-z0-9]+");
+        assertTrue(PasswordPolicy.valid("abc123", regexPolicy));
+        assertFalse(PasswordPolicy.valid("abc 123!", regexPolicy), "full match is required");
+    }
+
+    @Test
+    void settingsPolicyUsesConfiguredByteBounds() {
+        var policy = new com.hizeric.logincore.config.Settings.PasswordSettings(
+            10, 20, java.util.List.of(), "");
+        assertFalse(PasswordPolicy.valid("secret12", policy));
+        assertTrue(PasswordPolicy.valid("secret1234", policy));
+        assertFalse(PasswordPolicy.valid("x".repeat(21), policy));
+    }
+
     private static void assertEqualsBytes(int expected, String password) {
         assertEquals(expected, password.getBytes(StandardCharsets.UTF_8).length);
     }

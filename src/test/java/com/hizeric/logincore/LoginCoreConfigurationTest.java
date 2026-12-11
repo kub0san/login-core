@@ -42,6 +42,20 @@ class LoginCoreConfigurationTest {
     }
 
     @Test
+    void mojangUrlTemplatesRequireExactlyOnePlaceholderAndHttpsSessionUrl() {
+        assertTrue(LoginCore.validLookupTemplate(
+            "https://api.minecraftservices.com/minecraft/profile/lookup/name/%s"));
+        assertFalse(LoginCore.validLookupTemplate("https://example.com/%s/%s"), "two placeholders");
+        assertFalse(LoginCore.validLookupTemplate("https://example.com/name"), "zero placeholders");
+        assertFalse(LoginCore.validLookupTemplate("https://example.com/%s?x=100%"), "stray percent");
+        assertFalse(LoginCore.validLookupTemplate("https://example.com/%%s"), "escaped percent is a stray %");
+        assertFalse(LoginCore.validLookupTemplate(null));
+        assertTrue(LoginCore.validSessionUrl("https://sessionserver.mojang.com/session/minecraft/hasJoined"));
+        assertFalse(LoginCore.validSessionUrl("http://sessionserver.mojang.com/session/minecraft/hasJoined"));
+        assertFalse(LoginCore.validSessionUrl(null));
+    }
+
+    @Test
     void lookupFailurePolicyAcceptsDeprecatedAllowAndDenyOnly() {
         assertTrue(LoginCore.validLookupFailurePolicy("ALLOW"));
         assertTrue(LoginCore.validLookupFailurePolicy("allow"));
@@ -56,9 +70,12 @@ class LoginCoreConfigurationTest {
     @Test
     void configKeysNeverChangeStoredClassification() throws Exception {
         List<String> keys = leafKeys();
-        assertTrue(keys.containsAll(List.of("mode", "on-lookup-failure", "existing-account-policy",
+        assertTrue(keys.containsAll(List.of("mode", "existing-account-policy",
             "use-premium-uuid", "debug", "throttle.per-ip-new-names-per-minute",
-            "throttle.max-pending-handshakes-per-ip", "mojang.lookup-url", "mojang.session-url")), keys.toString());
+            "throttle.max-pending-handshakes-per-ip", "mojang.lookup-url", "mojang.session-url",
+            "security.bcrypt-threads")), keys.toString());
+        assertFalse(keys.contains("on-lookup-failure"),
+            "the shipped config must not carry on-lookup-failure (absent key is OK; DENY is unconditional)");
 
         try (Storage storage = new Storage(temporaryDirectory.resolve("config.db"))) {
             storage.setClassification("PremiumGuy", "PREMIUM").get();
@@ -71,9 +88,7 @@ class LoginCoreConfigurationTest {
                 // These are the only config reads that reach a decision; every other key
                 // (mojang.*, throttle.*, debug, use-premium-uuid) is read, never persisted as a type.
                 boolean shadow = "SHADOW".equalsIgnoreCase(config.getString("mode", "ENFORCE"));
-                boolean allow = "ALLOW".equalsIgnoreCase(config.getString("on-lookup-failure", "DENY"));
                 assertEquals("mode".equals(key), shadow, key);
-                assertEquals("on-lookup-failure".equals(key), allow, key);
 
                 decide(premiumInput(shadow));
                 decide(offlineInput(shadow));
@@ -123,7 +138,6 @@ class LoginCoreConfigurationTest {
         }
         return switch (key) {
             case "mode" -> "SHADOW";
-            case "on-lookup-failure" -> "ALLOW";
             case "existing-account-policy" -> "DENY";
             default -> "flipped-" + current;
         };

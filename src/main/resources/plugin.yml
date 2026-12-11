@@ -5,13 +5,13 @@ description: Securely verifies Mojang account ownership and automates logins on 
 authors: [hizeric]
 api-version: '1.21.11'
 load: POSTWORLD
-softdepend: [packetevents]
+softdepend: [packetevents, floodgate]
 libraries:
   - org.xerial:sqlite-jdbc:3.54.1.0
 commands:
   logincore:
     description: login-core administration
-    usage: /logincore status [name]
+    usage: /logincore status [name]|reload
     permission: logincore.admin
   login:
     description: Log in to an offline account
@@ -25,6 +25,9 @@ commands:
   claim:
     description: Move your offline account and data to your current (new) username
     usage: /claim <old-username> <password>
+  logout:
+    description: Log out and revoke your persistent sessions
+    usage: /logout
 permissions:
   logincore.admin:
     description: Allows administration of login-core

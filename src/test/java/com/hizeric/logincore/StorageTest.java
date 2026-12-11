@@ -212,7 +212,7 @@ class StorageTest {
     void newerSchemaVersionIsRejected() throws Exception {
         Path database = temporaryDirectory.resolve("newer-schema.db");
         try (Connection connection = open(database); Statement statement = connection.createStatement()) {
-            statement.execute("PRAGMA user_version = 7");
+            statement.execute("PRAGMA user_version = 8");
         }
 
         SQLException failure = assertThrows(SQLException.class, () -> new Storage(database));
@@ -220,7 +220,7 @@ class StorageTest {
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
             messages.append(cause.getMessage()).append('\n');
         }
-        assertTrue(messages.toString().contains("user_version 7"));
+        assertTrue(messages.toString().contains("user_version 8"));
         assertTrue(messages.toString().contains("newer login-core"));
     }
 
@@ -232,7 +232,7 @@ class StorageTest {
         try (Storage storage = new Storage(database)) {
             assertEquals("PREMIUM", storage.classification("notch").get().orElseThrow());
             assertFalse(hasColumn(database, "links", "classification"));
-            assertEquals(6, userVersion(database));
+            assertEquals(7, userVersion(database));
             assertEquals(1, backups(database).size(), "startup takes exactly one backup before the migration DDL");
         }
     }
@@ -244,7 +244,7 @@ class StorageTest {
             assertEquals(0, storage.summary().get().links());
         }
         assertTrue(backups(database).isEmpty(), "no pre-existing file means nothing to back up");
-        assertEquals(6, userVersion(database));
+        assertEquals(7, userVersion(database));
     }
 
     @Test
@@ -262,7 +262,7 @@ class StorageTest {
             assertEquals("PREMIUM", second.classification("notch").get().orElseThrow());
         }
         assertEquals(afterFirst, backups(database), "a second startup must not take another backup");
-        assertEquals(6, userVersion(database));
+        assertEquals(7, userVersion(database));
     }
 
     @Test
@@ -711,7 +711,7 @@ class StorageTest {
             assertTrue(token != null && !token.isBlank());
             assertEquals(token, java.util.UUID.fromString(token).toString(),
                 "the backfilled token must be a random UUID");
-            assertEquals(6, userVersion(database));
+            assertEquals(7, userVersion(database));
         }
         try (Storage second = new Storage(database); Connection connection = open(database)) {
             assertEquals(token, accountString(connection, "oldguy", "account_token"),
@@ -721,7 +721,7 @@ class StorageTest {
     }
 
     @Test
-    void v4DatabaseIsMigratedToAccountsTableAtVersion6() throws Exception {
+    void v4DatabaseIsMigratedToAccountsTableAtVersion7() throws Exception {
         Path database = temporaryDirectory.resolve("v4-to-v5.db");
         try (Connection connection = open(database); Statement statement = connection.createStatement()) {
             statement.executeUpdate("""
@@ -756,7 +756,7 @@ class StorageTest {
         }
 
         try (Storage storage = new Storage(database)) {
-            assertEquals(6, userVersion(database));
+            assertEquals(7, userVersion(database));
             assertTrue(hasTable(database, "accounts"));
             assertFalse(hasTable(database, "authme"), "the v4 table must be renamed, not copied");
             assertEquals(java.util.Optional.of("veteran-hash"), storage.authmePassword("VETERAN").get());
@@ -765,6 +765,30 @@ class StorageTest {
             assertEquals(42L, storage.playerInfo("veteran").get().orElseThrow().registeredAt().toEpochMilli());
         }
         assertEquals(1, backups(database).size(), "the v4 upgrade takes exactly one backup");
+    }
+
+    @Test
+    void v6DatabaseGainsLoginSessionsTableAtVersion7() throws Exception {
+        Path database = temporaryDirectory.resolve("v6-to-v7.db");
+        try (Storage storage = new Storage(database)) {
+            assertTrue(storage.registerPlayer("Veteran", "hunter2").get());
+        }
+        // Rewind to a v6-shaped database: drop the v7 table and stamp version 6.
+        try (Connection connection = open(database); Statement statement = connection.createStatement()) {
+            statement.executeUpdate("DROP TABLE login_sessions");
+            statement.execute("PRAGMA user_version = 6");
+        }
+        assertFalse(hasTable(database, "login_sessions"));
+
+        try (Storage storage = new Storage(database)) {
+            assertEquals(7, userVersion(database));
+            assertTrue(hasTable(database, "login_sessions"));
+            assertTrue(storage.isRegistered("veteran").get(), "existing accounts survive the v7 migration");
+            assertTrue(storage.verifyPassword("veteran", "hunter2").get());
+        }
+        try (Storage second = new Storage(database)) {
+            assertTrue(hasTable(database, "login_sessions"), "a second startup keeps the table");
+        }
     }
 
     @Test
@@ -821,6 +845,49 @@ class StorageTest {
             assertTrue(storage.verifyPassword("GuyB", "newsecret").get());
         } finally {
             commandPool.shutdownNow(); // interrupts any handler still blocked on a deadlocked future
+        }
+    }
+
+    @Test
+    void deleteAccountIfTokenOnlyDeletesTheTokenMatchedRow() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("delete-token.db"))) {
+            assertTrue(storage.registerPlayer("Victim", "secret12").get());
+            assertTrue(storage.registerPlayer("Bystander", "secret12").get());
+            String token = storage.authmeToken("Victim").get().orElseThrow();
+            String bystanderToken = storage.authmeToken("Bystander").get().orElseThrow();
+
+            assertFalse(storage.deleteAccountIfToken("Victim", "wrong-token").get(),
+                "a wrong token must be a no-op");
+            assertTrue(storage.isRegistered("Victim").get());
+
+            assertFalse(storage.deleteAccountIfToken("Bystander", token).get(),
+                "another account's token must not delete this row");
+            assertTrue(storage.isRegistered("Bystander").get());
+
+            assertFalse(storage.deleteAccountIfToken("Victim", "").get(), "blank token is a no-op");
+            assertFalse(storage.deleteAccountIfToken("Ghost", token).get(), "unknown name is a no-op");
+
+            assertTrue(storage.deleteAccountIfToken("victim", token).get(),
+                "the token minted at row creation deletes the row (case-insensitive name)");
+            assertFalse(storage.isRegistered("Victim").get());
+            assertTrue(storage.isRegistered("Bystander").get());
+            assertEquals(bystanderToken, storage.authmeToken("Bystander").get().orElseThrow());
+
+            assertFalse(storage.deleteAccountIfToken("Victim", token).get(),
+                "a second delete finds no row");
+        }
+    }
+
+    @Test
+    void bcryptExecutorUsesBoundedNamedDaemonThreads() throws Exception {
+        java.util.concurrent.ThreadPoolExecutor pool = Storage.newBcryptExecutor(2);
+        try {
+            assertEquals(2, pool.getMaximumPoolSize());
+            Thread thread = pool.getThreadFactory().newThread(() -> { });
+            assertTrue(thread.getName().matches("login-core-bcrypt-\\d+"), thread.getName());
+            assertTrue(thread.isDaemon());
+        } finally {
+            pool.shutdownNow();
         }
     }
 

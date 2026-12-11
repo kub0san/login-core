@@ -1,13 +1,20 @@
 package com.hizeric.logincore;
 
+import com.hizeric.logincore.auth.AuthService;
 import com.hizeric.logincore.auth.LoginListener;
+import com.hizeric.logincore.bedrock.BedrockSettings;
+import com.hizeric.logincore.bedrock.BedrockSupport;
 import com.hizeric.logincore.command.AdminCommand;
 import com.hizeric.logincore.command.ChangepasswordCommand;
 import com.hizeric.logincore.command.ClaimCommand;
+import com.hizeric.logincore.command.FailureTracker;
 import com.hizeric.logincore.command.LoginCommand;
+import com.hizeric.logincore.command.LogoutCommand;
 import com.hizeric.logincore.command.RegisterCommand;
+import com.hizeric.logincore.logging.PasswordCommandLogFilter;
 import com.hizeric.logincore.config.ConfigUpdater;
 import com.hizeric.logincore.config.LegacyAccountImport;
+import com.hizeric.logincore.config.Settings;
 import com.hizeric.logincore.events.LoginEvent;
 import com.hizeric.logincore.events.RegisterEvent;
 import com.hizeric.logincore.handshake.LoginMetrics;
@@ -20,6 +27,8 @@ import com.hizeric.logincore.mojang.MojangClient;
 import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.session.PreAuthRestrictionListener;
+import com.hizeric.logincore.session.SessionSettings;
+import com.hizeric.logincore.session.SessionStore;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.storage.Storage;
 import org.bukkit.Bukkit;
@@ -40,7 +49,6 @@ import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -53,11 +61,90 @@ public final class LoginCore extends JavaPlugin {
 
     private PremiumSupport premiumSupport;
     private ExecutorService workers;
+    private ExecutorService bcryptWorkers;
+    private Object passwordLogFilter;
+    private int bcryptThreads = 2;
     private Storage storage;
     private EnderPearlPersistence pearlPersistence;
     private BukkitTask rateCleanupTask;
     private boolean migrationEnabled = true;
     private boolean cookieEnabled = true;
+    private BedrockSupport bedrock = BedrockSupport.DISABLED;
+    private BedrockSettings bedrockSettings = BedrockSettings.disabled();
+    private SessionSettings sessionSettings = SessionSettings.disabled();
+    private SessionStore sessionStore;
+    private volatile Settings settings;
+    private AuthState authStateRef;
+
+    /** Current validated settings snapshot (volatile; swapped whole by {@code /logincore reload}). */
+    public Settings getSettings() {
+        Settings current = settings;
+        return current != null ? current : Settings.defaults();
+    }
+
+    public int unauthenticatedCount() {
+        if (authStateRef == null) {
+            return 0;
+        }
+        int count = 0;
+        for (org.bukkit.entity.Player player : Bukkit.getOnlinePlayers()) {
+            if (!authStateRef.isAuthenticated(player.getUniqueId())) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    public record ReloadOutcome(boolean swapped, List<String> restartOnlyChanged, String error) {
+    }
+
+    /**
+     * Re-reads config.yml on the main thread, validates a candidate snapshot, and swaps it in
+     * only when no restart-only key changed. Invalid or restart-only changes keep the old snapshot.
+     */
+    public ReloadOutcome reloadSettings() {
+        Settings current = getSettings();
+        reloadConfig();
+        Settings candidate;
+        try {
+            candidate = Settings.from(getConfig(), getDataFolder().toPath(), getLogger());
+        } catch (IllegalArgumentException ex) {
+            getLogger().warning("Reload refused, invalid configuration: " + ex.getMessage());
+            return new ReloadOutcome(false, List.of(), ex.getMessage());
+        }
+        List<String> restartOnly = Settings.restartOnlyChanges(current, candidate);
+        if (!restartOnly.isEmpty()) {
+            getLogger().warning("Reload refused, restart required for: " + String.join(", ", restartOnly));
+            return new ReloadOutcome(false, restartOnly, null);
+        }
+        settings = candidate;
+        getLogger().info("login-core configuration reloaded.");
+        return new ReloadOutcome(true, List.of(), null);
+    }
+
+    /** Appends one admin-audit line off the main thread; failures warn and never break the command. */
+    public void auditAdmin(String actor, String action, String target, String outcome) {
+        String line = java.time.Instant.now() + " actor=" + actor + " action=" + action
+            + " target=" + (target == null ? "-" : target) + " outcome=" + outcome;
+        ExecutorService pool = workers;
+        if (pool == null) {
+            getLogger().warning("Admin audit dropped (no worker pool): " + line);
+            return;
+        }
+        try {
+            pool.execute(() -> {
+                try {
+                    Files.writeString(getDataFolder().toPath().resolve("admin-audit.log"),
+                        line + "\n", java.nio.charset.StandardCharsets.UTF_8,
+                        java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+                } catch (IOException ex) {
+                    getLogger().warning("Could not write admin audit log: " + ex.getMessage());
+                }
+            });
+        } catch (RuntimeException ex) {
+            getLogger().warning("Could not queue admin audit write: " + ex.getMessage());
+        }
+    }
 
     /** 1-based, monotonic worker names so dumps and stack traces distinguish pooled threads. */
     static ThreadFactory workerThreadFactory(Logger logger) {
@@ -78,15 +165,15 @@ public final class LoginCore extends JavaPlugin {
      * concurrent logins occupy both core threads waiting on BCrypt tasks queued behind them.
      */
     static Executor storageWorkers() {
-        return ForkJoinPool.commonPool();
+        return Storage.newBcryptExecutor(2);
     }
 
     static ThreadPoolExecutor newWorkerPool(Logger logger) {
-        // CallerRunsPolicy: a saturated bounded queue pushes work back to the submitting
-        // thread; once the executor is shut down, tasks are silently discarded (not rejected).
+        // AbortPolicy: a saturated bounded queue rejects on the submitting thread so command
+        // handlers can reply SERVER_BUSY instead of running BCrypt/blocking work on main.
         return new ThreadPoolExecutor(2, 4, 30, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(256), workerThreadFactory(logger),
-            new ThreadPoolExecutor.CallerRunsPolicy());
+            new ThreadPoolExecutor.AbortPolicy());
     }
 
     /** Shared main-thread seam: schedule while enabled, log and drop once disabled. */
@@ -191,11 +278,15 @@ public final class LoginCore extends JavaPlugin {
         }
 
         try {
+            installPasswordLogFilter();
+            bcryptWorkers = Storage.newBcryptExecutor(bcryptThreads);
             storage = new Storage(getDataFolder().toPath().resolve("logincore.db"),
-                parseCookieTtl(getConfig().getString("security.cookie-ttl", "7d")), storageWorkers());
+                getSettings().cookieTtl(), bcryptWorkers, getSettings().backupsKeep());
+            sessionStore = new SessionStore(storage);
             workers = newWorkerPool(getLogger());
 
             AuthState authState = new AuthState();
+            authStateRef = authState;
             VerifiedSessions verifiedSessions = new VerifiedSessions();
             RateBudget mojangBudget = new RateBudget(
                 getConfig().getInt("mojang.global-lookups-per-10min", 400),
@@ -211,15 +302,23 @@ public final class LoginCore extends JavaPlugin {
                 mojangBudget
             );
             LoginMetrics loginMetrics = new LoginMetrics();
-            premiumSupport = PremiumSupportFactory.create(this, storage, verifiedSessions, mojang, workers, loginMetrics);
+            bedrock = BedrockSupport.load(this);
+            if (bedrockSettings.enabled() && !bedrock.available()) {
+                getLogger().warning("bedrock.enabled is true but Floodgate was not detected; "
+                    + "the Bedrock login bypass stays inactive (fail closed).");
+            }
+            premiumSupport = PremiumSupportFactory.create(this, storage, verifiedSessions, mojang, workers,
+                loginMetrics, bedrock, bedrockSettings);
             premiumSupport.registerBukkitEvents();
             LoginListener authListener =
                 new LoginListener(this, authState, storage, verifiedSessions,
-                    premiumSupport.release()::releaseAfterAuth, migrationEnabled, cookieEnabled);
+                    premiumSupport.release()::releaseAfterAuth, migrationEnabled, cookieEnabled,
+                    bedrock, bedrockSettings.enabled());
+            authListener.configureSessions(sessionStore, sessionSettings);
             getServer().getPluginManager().registerEvents(authListener, this);
 
             AdminCommand adminCommand =
-                new AdminCommand(this, storage, mojang, workers, loginMetrics);
+                new AdminCommand(this, storage, mojang, workers, loginMetrics, sessionStore);
             getCommand("logincore").setExecutor(adminCommand);
             getCommand("logincore").setTabCompleter(adminCommand);
 
@@ -234,26 +333,47 @@ public final class LoginCore extends JavaPlugin {
                 mojangBudget.evictIdle();
                 authBudget.evictIdle();
                 verifiedSessions.evictExpired();
+                authListener.sweepStalePendingRegistrations();
+                if (sessionStore != null) {
+                    sessionStore.purge(System.currentTimeMillis()).whenComplete((purged, error) -> {
+                        if (error != null) {
+                            getLogger().warning("Session purge failed: " + error.getMessage());
+                        }
+                    });
+                }
             }, cleanupSeconds * 20L, cleanupSeconds * 20L);
             Consumer<Runnable> onMain = mainThread(this);
-            LoginCommand loginCommand = new LoginCommand(this, workers, storage, authState,
-                authListener::onPasswordLogin, authBudget, onMain);
-            RegisterCommand registerCommand = new RegisterCommand(this, workers, storage, authState,
+            // One per-name failure budget shared by the password commands.
+            FailureTracker failureTracker = new FailureTracker();
+            failureTracker.setThresholdsSupplier(() -> getSettings().login());
+            AuthService authService = new AuthService(this, workers, storage, authState,
+                authListener::onPasswordLogin, authBudget, onMain, failureTracker,
                 getConfig().getString("mode", "ENFORCE"), (name, ip) -> mojang.lookupName(name, ip),
-                authBudget, onMain);
+                cookieEnabled, uuid -> bedrockSettings.enabled() && bedrock.isBedrock(uuid),
+                sessionStore, sessionSettings);
+            authService.setSettingsSupplier(this::getSettings);
+            LoginCommand loginCommand = new LoginCommand(this, authState, authService);
+            RegisterCommand registerCommand = new RegisterCommand(this, authState, authService);
             ChangepasswordCommand changepasswordCommand =
-                new ChangepasswordCommand(this, workers, storage, authState, authBudget, onMain);
+                new ChangepasswordCommand(this, workers, storage, authState, authBudget, onMain, failureTracker);
+            changepasswordCommand.setSettingsSupplier(this::getSettings);
             getCommand("login").setExecutor(loginCommand);
             getCommand("login").setTabCompleter(loginCommand);
             getCommand("register").setExecutor(registerCommand);
             getCommand("register").setTabCompleter(registerCommand);
             getCommand("changepassword").setExecutor(changepasswordCommand);
             getCommand("changepassword").setTabCompleter(changepasswordCommand);
-            ClaimCommand claimCommand = new ClaimCommand(this, workers, storage, authState, authBudget, onMain);
+            ClaimCommand claimCommand = new ClaimCommand(this, workers, storage, authState, authBudget, onMain, failureTracker);
             getCommand("claim").setExecutor(claimCommand);
             getCommand("claim").setTabCompleter(claimCommand);
-            getServer().getPluginManager().registerEvents(
-                new PreAuthRestrictionListener(this, authState, storage, workers, onMain), this);
+            PreAuthRestrictionListener preAuth = new PreAuthRestrictionListener(this, authState, storage, workers, onMain,
+                    bedrock, authService, bedrockSettings, sessionStore, sessionSettings);
+            preAuth.setSettingsSupplier(this::getSettings);
+            getServer().getPluginManager().registerEvents(preAuth, this);
+            LogoutCommand logoutCommand = new LogoutCommand(authState, storage, sessionStore, onMain,
+                preAuth::deauthenticate);
+            getCommand("logout").setExecutor(logoutCommand);
+            getCommand("logout").setTabCompleter(logoutCommand);
 
             pearlPersistence = new EnderPearlPersistence(this);
             String restoreTiming = getConfig().getString("persistence.ender-pearls.restore-timing", "ON_POST_AUTH");
@@ -309,6 +429,7 @@ public final class LoginCore extends JavaPlugin {
     public void onDisable() {
         // Ordered drain; each step is isolated so one failure cannot skip the rest.
         // storage.close() is last because it waits for its single SQL worker to finish first.
+        uninstallPasswordLogFilter();
         if (rateCleanupTask != null) {
             try { rateCleanupTask.cancel(); }
             catch (Throwable t) { getLogger().log(Level.WARNING, "Cancel rate-limit cleanup task failed", t); }
@@ -329,6 +450,20 @@ public final class LoginCore extends JavaPlugin {
                 workers.shutdownNow();
             } catch (Throwable t) {
                 getLogger().log(Level.SEVERE, "Worker pool shutdown failed", t);
+            }
+        }
+        if (bcryptWorkers != null) {
+            try {
+                bcryptWorkers.shutdown();
+                if (!bcryptWorkers.awaitTermination(5, TimeUnit.SECONDS)) {
+                    bcryptWorkers.shutdownNow();
+                    bcryptWorkers.awaitTermination(2, TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                bcryptWorkers.shutdownNow();
+            } catch (Throwable t) {
+                getLogger().log(Level.SEVERE, "BCrypt worker pool shutdown failed", t);
             }
         }
         try {
@@ -361,40 +496,40 @@ public final class LoginCore extends JavaPlugin {
         }
     }
 
-    private boolean validConfiguration() {
-        String mode = getConfig().getString("mode", "ENFORCE");
-        if (!"ENFORCE".equalsIgnoreCase(mode) && !"SHADOW".equalsIgnoreCase(mode)) {
-            getLogger().severe("Invalid mode '" + mode + "'. Expected ENFORCE or SHADOW.");
-            return false;
+    private void installPasswordLogFilter() {
+        try {
+            passwordLogFilter = PasswordCommandLogFilter.install(getLogger());
+        } catch (LinkageError | RuntimeException ex) {
+            getLogger().warning("Could not install the password log filter (log4j-core unavailable?): "
+                + ex.getMessage());
         }
-        String lookupFailure = getConfig().getString("on-lookup-failure", "DENY");
-        if (!validLookupFailurePolicy(lookupFailure)) {
-            getLogger().severe("Invalid on-lookup-failure value '" + lookupFailure + "'. Expected ALLOW or DENY.");
-            return false;
-        }
-        if ("ALLOW".equalsIgnoreCase(lookupFailure)) {
-            // Tolerated for compatibility only: UNKNOWN lookups are always denied.
-            getLogger().warning("on-lookup-failure: ALLOW is deprecated and ignored; UNKNOWN lookups are denied.");
-        }
-        String policy = getConfig().getString("existing-account-policy", "REQUIRE_PASSWORD_ONCE");
-        if (!validExistingAccountPolicy(policy)) {
-            getLogger().severe("Invalid existing-account-policy value '" + policy + "'.");
-            return false;
-        }
-        cookieEnabled = getConfig().getBoolean("cookie-enabled", true);
-        boolean configuredMigration = getConfig().getBoolean("migration-enabled", true);
-        // Q7: eviction without a cookie means an evicted cracked account can never be reclaimed.
-        migrationEnabled = configuredMigration && cookieEnabled;
-        if (configuredMigration && !cookieEnabled) {
-            getLogger().warning("migration-enabled requires cookie-enabled: premium-rename migration is disabled.");
-        }
-        for (String key : new String[]{"mojang.lookup-url", "mojang.lookup-fallback-url", "mojang.session-url"}) {
-            String url = getConfig().getString(key);
-            if (url == null || url.isBlank()) {
-                getLogger().severe("Missing required configuration value: " + key);
-                return false;
+    }
+
+    private void uninstallPasswordLogFilter() {
+        if (passwordLogFilter != null) {
+            try {
+                PasswordCommandLogFilter.uninstall(passwordLogFilter);
+            } catch (LinkageError | RuntimeException ex) {
+                getLogger().log(Level.WARNING, "Could not remove the password log filter", ex);
             }
+            passwordLogFilter = null;
         }
+    }
+
+    private boolean validConfiguration() {
+        Settings candidate;
+        try {
+            candidate = Settings.from(getConfig(), getDataFolder().toPath(), getLogger());
+        } catch (IllegalArgumentException ex) {
+            getLogger().severe(ex.getMessage());
+            return false;
+        }
+        settings = candidate;
+        bcryptThreads = candidate.bcryptThreads();
+        cookieEnabled = candidate.cookieEnabled();
+        migrationEnabled = candidate.migrationEnabled();
+        bedrockSettings = candidate.bedrock();
+        sessionSettings = candidate.session();
         if (getCommand("logincore") == null) {
             getLogger().severe("The /logincore command is missing from plugin.yml.");
             return false;
@@ -402,11 +537,34 @@ public final class LoginCore extends JavaPlugin {
         return true;
     }
 
-    static boolean validLookupFailurePolicy(String value) {
+    /** A lookup template is usable only with exactly one {@code %s} and no stray {@code %} characters. */
+    public static boolean validLookupTemplate(String url) {
+        if (url == null) {
+            return false;
+        }
+        int placeholders = 0;
+        int percents = 0;
+        for (int i = 0; i < url.length(); i++) {
+            if (url.charAt(i) == '%') {
+                percents++;
+                if (i + 1 < url.length() && url.charAt(i + 1) == 's') {
+                    placeholders++;
+                    i++;
+                }
+            }
+        }
+        return placeholders == 1 && percents == 1;
+    }
+
+    public static boolean validSessionUrl(String url) {
+        return url != null && url.startsWith("https://");
+    }
+
+    public static boolean validLookupFailurePolicy(String value) {
         return "ALLOW".equalsIgnoreCase(value) || "DENY".equalsIgnoreCase(value);
     }
 
-    static boolean validExistingAccountPolicy(String policy) {
+    public static boolean validExistingAccountPolicy(String policy) {
         return "REQUIRE_PASSWORD_ONCE".equalsIgnoreCase(policy) || "DENY".equalsIgnoreCase(policy);
     }
 
