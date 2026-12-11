@@ -1224,6 +1224,7 @@ public final class Storage implements AutoCloseable, Db {
                                                             String canonicalName, String source) {
         String normalizedName = classificationKey(name);
         return submit(() -> inTransaction(() -> {
+            deleteAccountlessOfflineClassification(normalizedName);
             if (insertClassification(normalizedName, "PREMIUM") == 0
                 && !"PREMIUM".equals(storedClassification(normalizedName))) {
                 connection.rollback();
@@ -1311,6 +1312,10 @@ public final class Storage implements AutoCloseable, Db {
                     statement.executeUpdate();
                 }
             }
+
+            // #14: an account-less OFFLINE squat (no account to archive above) must not block
+            // the verified premium identity forever; accounted rows stay write-once.
+            deleteAccountlessOfflineClassification(newKey);
 
             // Write the premium identity. The old link is already gone, so the UUID is free.
             if (insertClassification(newKey, "PREMIUM") == 0
@@ -1578,6 +1583,21 @@ public final class Storage implements AutoCloseable, Db {
     }
 
     private enum TokenState { MANAGED, REJECTED }
+
+    /**
+     * Deletes an OFFLINE classification only when no account row backs it (#14): a cracked
+     * pass-through writes classification-only rows that must not permanently block the verified
+     * premium owner. Accounted classifications stay write-once (immutability trigger untouched).
+     */
+    private void deleteAccountlessOfflineClassification(String normalizedName) throws SQLException {
+        if ("OFFLINE".equals(storedClassification(normalizedName)) && !hasAccount(normalizedName)) {
+            try (PreparedStatement statement = connection.prepareStatement(
+                "DELETE FROM account_classification WHERE name_lower = ?")) {
+                statement.setString(1, normalizedName);
+                statement.executeUpdate();
+            }
+        }
+    }
 
     private boolean hasAccount(String normalizedName) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(

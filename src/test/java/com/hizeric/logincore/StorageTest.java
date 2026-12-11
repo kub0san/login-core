@@ -141,9 +141,14 @@ class StorageTest {
 
     @Test
     void offlineClassificationIsWriteOnce() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("offline-lock.db"))) {
+        Path database = temporaryDirectory.resolve("offline-lock.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
             assertEquals(Storage.ClassificationResult.SET,
                 storage.setClassification("OfflineGuy", "OFFLINE").get());
+            // Accounted OFFLINE stays write-once: a real account row behind the classification
+            // means the premium commit must still conflict. (Classification-only squats are the
+            // #14 case and are replaced instead; see commitPremiumIdentityReplacesClassificationOnlySquat.)
+            insertAccount(connection, "OfflineGuy", "offline-hash", 42L, "OfflineGuy", "offline-token");
             assertEquals(Storage.ClassificationResult.ALREADY_DIFFERENT,
                 storage.setClassification("OFFLINEGUY", "PREMIUM").get());
             assertFalse(storage.commitPremiumIdentity("OfflineGuy", UUID, "OfflineGuy", "AUTO").get());
@@ -151,6 +156,49 @@ class StorageTest {
             assertEquals("OFFLINE", storage.classification("offlineguy").get().orElseThrow());
             assertTrue(storage.link("OfflineGuy").get().isEmpty(),
                 "a later PREMIUM attempt must not add a link to an OFFLINE account");
+            assertEquals("offline-hash", accountString(connection, "offlineguy", "password"),
+                "the accounted row is untouched");
+        }
+    }
+
+    @Test
+    void commitPremiumIdentityReplacesClassificationOnlySquat() throws Exception {
+        Path database = temporaryDirectory.resolve("classification-only-commit.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            // Cracked pass-through wrote OFFLINE with no account (OfflineClassification).
+            storage.setClassification("SquatName", "OFFLINE").get();
+            assertFalse(storage.isRegistered("SquatName").get());
+
+            assertTrue(storage.commitPremiumIdentity("SquatName", UUID, "SquatName", "AUTO").get(),
+                "a verified premium owner replaces an account-less OFFLINE squat");
+
+            assertEquals("PREMIUM", storage.classification("squatname").get().orElseThrow());
+            assertEquals(UUID, storage.link("SquatName").get().orElseThrow().mojangUuid());
+            assertEquals(1, countClassifications(connection, "squatname"),
+                "exactly one classification row survives");
+        }
+    }
+
+    @Test
+    void migratePremiumRenameReplacesClassificationOnlySquat() throws Exception {
+        Path database = temporaryDirectory.resolve("classification-only-rename.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            storage.putLink("OldName", UUID, "OldName", "AUTO").get();
+            storage.setClassification("OldName", "PREMIUM").get();
+            insertAccount(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
+            // Classification-only squat at the new name: OFFLINE row, no account, nothing to archive.
+            storage.setClassification("NewName", "OFFLINE").get();
+
+            assertEquals(Storage.RenameMigrationResult.COMMITTED,
+                storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get(),
+                "archived==0 must not leave the squat blocking the PREMIUM insert forever");
+
+            assertEquals("PREMIUM", storage.classification("NewName").get().orElseThrow());
+            assertEquals(1, countClassifications(connection, "newname"));
+            assertEquals(UUID, storage.link("NewName").get().orElseThrow().mojangUuid());
+            assertTrue(storage.isRegistered("NewName").get());
+            assertEquals(0, countEvicted(connection), "no account existed, so nothing is archived");
+            assertTrue(storage.link("OldName").get().isEmpty(), "the old premium link is released");
         }
     }
 
@@ -1199,6 +1247,16 @@ class StorageTest {
             statement.setString(1, name);
             try (ResultSet result = statement.executeQuery()) {
                 return result.next() ? result.getLong(1) : -1L;
+            }
+        }
+    }
+
+    private static int countClassifications(Connection connection, String nameLower) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT COUNT(*) FROM account_classification WHERE name_lower = ?")) {
+            statement.setString(1, nameLower);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? result.getInt(1) : 0;
             }
         }
     }

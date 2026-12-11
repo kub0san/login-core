@@ -71,7 +71,9 @@ class CommitBeforeGrantTest {
     @Test
     void classificationConflictRejectsAndDoesNotGrant() throws Exception {
         try (Storage storage = new Storage(temporaryDirectory.resolve("conflict.db"))) {
-            storage.setClassification("Notch", "OFFLINE").get();
+            // Accounted OFFLINE (account row + classification): write-once conflict stays (#14
+            // replaces only classification-only squats, which have no account behind them).
+            assertTrue(storage.registerOffline("Notch", "secret12").get());
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(session());
             List<String> grants = new ArrayList<>();
@@ -407,7 +409,9 @@ class CommitBeforeGrantTest {
     @Test
     void requirePasswordOnceClassificationConflictDoesNotRelease() throws Exception {
         try (Storage storage = new Storage(temporaryDirectory.resolve("password-once-conflict.db"))) {
-            storage.setClassification("Notch", "OFFLINE").get();
+            // Accounted OFFLINE (account row + classification): write-once conflict stays (#14
+            // replaces only classification-only squats, which have no account behind them).
+            assertTrue(storage.registerOffline("Notch", "secret12").get());
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(passwordOnceSession());
             List<String> released = new ArrayList<>();
@@ -827,7 +831,9 @@ class CommitBeforeGrantTest {
     @Test
     void commitConflictPreLoginClearsStaleGrant() throws Exception {
         try (Storage storage = new Storage(temporaryDirectory.resolve("stale-grant-conflict.db"))) {
-            storage.setClassification("Notch", "OFFLINE").get();
+            // Accounted OFFLINE (account row + classification): write-once conflict stays (#14
+            // replaces only classification-only squats, which have no account behind them).
+            assertTrue(storage.registerOffline("Notch", "secret12").get());
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(session());
             AuthState authState = new AuthState();
