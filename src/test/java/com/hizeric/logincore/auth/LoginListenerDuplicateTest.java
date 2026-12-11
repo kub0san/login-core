@@ -20,6 +20,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Duplicate-name refusal at pre-login (no verified session: the cracked pending-empty path). */
 class LoginListenerDuplicateTest {
@@ -51,6 +52,27 @@ class LoginListenerDuplicateTest {
             listener.onAsyncPreLogin(event);
 
             assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult());
+        }
+    }
+
+    @Test
+    void neverCompletingMainHopFailsOpenWithinBound() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("hop-timeout.db"))) {
+            // onMain seam that never runs the task: the lookup hop must time out (fixed 1s
+            // bound in LoginListener) and fail open rather than hang the login.
+            LoginListener listener = new LoginListener(TestPlugin.create(), new AuthState(), storage,
+                new VerifiedSessions(), ignored -> { }, name -> { }, name -> true,
+                (name, password) -> true, (name, address) -> false, task -> { });
+            listener.onlinePlayerLookup = name -> onlinePlayer("Notch");
+            AsyncPlayerPreLoginEvent event = event("Notch");
+
+            long started = System.nanoTime();
+            listener.onAsyncPreLogin(event);
+            long elapsedMillis = (System.nanoTime() - started) / 1_000_000;
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult(),
+                "a stuck main hop must fail open");
+            assertTrue(elapsedMillis < 5_000, "bounded wait took " + elapsedMillis + "ms");
         }
     }
 

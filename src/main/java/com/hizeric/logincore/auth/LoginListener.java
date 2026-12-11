@@ -34,8 +34,12 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -501,24 +505,59 @@ public final class LoginListener implements Listener {
 
     /**
      * True when a player with this login name (case-insensitive) is already online. Bedrock
-     * logins are exempt (Floodgate owns that identity path). A lookup failure fails open:
-     * availability of a normal login beats a duplicate guess check, and the squatter-eviction
-     * path already tolerates the same failure.
+     * logins are exempt (Floodgate owns that identity path). The lookup itself is main-thread
+     * state (Phase A H-4, as in {@link #evictOnlineSquatter}): off-main callers hop via
+     * {@code onMain} and wait bounded — timeout/interrupt/failure fails OPEN, so a slow or
+     * stuck main thread never hangs logins. Already on the main thread, lookup runs inline.
      */
     private boolean isDuplicateOnline(AsyncPlayerPreLoginEvent event) {
         if (bedrockEnabled && bedrock.isBedrock(event.getUniqueId())) {
             return false;
         }
-        Player online;
+        if (isPrimaryThread()) {
+            try {
+                return lookupDuplicate(event.getName());
+            } catch (RuntimeException ex) {
+                plugin.getLogger().fine("Could not check for an online duplicate of " + event.getName()
+                    + ": " + ex.getMessage());
+                return false;
+            }
+        }
+        CompletableFuture<Boolean> result = new CompletableFuture<>();
         try {
-            online = onlinePlayerLookup.apply(event.getName());
-        } catch (RuntimeException ex) {
+            onMain.accept(() -> {
+                try {
+                    result.complete(lookupDuplicate(event.getName()));
+                } catch (RuntimeException ex) {
+                    result.completeExceptionally(ex);
+                }
+            });
+            return result.get(1, TimeUnit.SECONDS);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            plugin.getLogger().fine("Duplicate check interrupted for " + event.getName()
+                + "; failing open");
+            return false;
+        } catch (ExecutionException | TimeoutException | RuntimeException ex) {
             plugin.getLogger().fine("Could not check for an online duplicate of " + event.getName()
                 + ": " + ex.getMessage());
             return false;
         }
+    }
+
+    /** Main-thread only: resolves the online player and compares names case-insensitively. */
+    private boolean lookupDuplicate(String name) {
+        Player online = onlinePlayerLookup.apply(name);
         return online != null && online.getName() != null
-            && online.getName().equalsIgnoreCase(event.getName());
+            && online.getName().equalsIgnoreCase(name);
+    }
+
+    private static boolean isPrimaryThread() {
+        try {
+            return Bukkit.isPrimaryThread();
+        } catch (RuntimeException | LinkageError ex) {
+            return false;
+        }
     }
 
     /** Mirrors commitIdentity's migration precondition, for the pre-commit registration guard. */
