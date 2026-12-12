@@ -683,6 +683,12 @@ public final class Storage implements AutoCloseable, Db {
         if (name == null || name.isBlank() || password == null) {
             return CompletableFuture.completedFuture(false);
         }
+        return storedPasswordHash(name).thenApplyAsync(
+            hash -> com.hizeric.logincore.auth.PasswordHasher.verify(password, hash), workers);
+    }
+
+    /** The stored hash for a name (null when no account row); fetched on the SQLite thread. */
+    private CompletableFuture<String> storedPasswordHash(String name) {
         return submit(() -> {
             try (PreparedStatement statement = connection.prepareStatement(
                     "SELECT password FROM accounts WHERE username = ? COLLATE NOCASE")) {
@@ -691,8 +697,7 @@ public final class Storage implements AutoCloseable, Db {
                     return result.next() ? result.getString(1) : null;
                 }
             }
-        }).thenApplyAsync(
-            hash -> com.hizeric.logincore.auth.PasswordHasher.verify(password, hash), workers);
+        });
     }
 
     /** Marks an account as logged in. */
@@ -721,28 +726,44 @@ public final class Storage implements AutoCloseable, Db {
     }
 
     /**
-     * Changes password after verifying the old one. Returns false if old password is wrong or
-     * account missing. The password update, account-token clear and live restore-token
-     * consumption commit together or not at all.
+     * Changes password after verifying the old one. Returns false if the old password is wrong,
+     * the account is missing, the stored hash changed after verification (#19), or the account
+     * became PREMIUM-classified before the write. The password update, account-token clear and
+     * live restore-token consumption commit together or not at all.
      */
     public CompletableFuture<Boolean> changePassword(String name, String oldPassword, String newPassword) {
         if (name == null || name.isBlank() || oldPassword == null || newPassword == null
                 || newPassword.isBlank()) {
             return CompletableFuture.completedFuture(false);
         }
-        return chain(verifyPassword(name, oldPassword), ok -> {
-            if (!ok) {
+        // Bind the verified hash into the write (#19): the UPDATE only lands while the row
+        // still carries the exact hash the old password was proofed against, so a concurrent
+        // change that landed first makes this attempt affect 0 rows and refuse (false, the
+        // same outcome as a wrong old password). The PREMIUM classification is likewise
+        // re-read inside the transaction, not just by the command-layer pre-check.
+        String key = classificationKey(name);
+        CompletableFuture<String> verifiedHash = storedPasswordHash(name).thenApplyAsync(
+            hash -> hash != null
+                && com.hizeric.logincore.auth.PasswordHasher.verify(oldPassword, hash) ? hash : null,
+            workers);
+        return chain(verifiedHash, hash -> {
+            if (hash == null) {
                 return CompletableFuture.completedFuture(false);
             }
             return chain(CompletableFuture.supplyAsync(() -> hashPassword(newPassword), workers),
                 hashed -> submit(() -> inTransaction(() -> {
+                    if ("PREMIUM".equals(storedClassification(key))) {
+                        connection.rollback();
+                        return false;
+                    }
                     long now = Instant.now().toEpochMilli();
                     int updated;
                     try (PreparedStatement statement = connection.prepareStatement(
                             "UPDATE accounts SET password = ?, account_token = NULL "
-                                + "WHERE username = ? COLLATE NOCASE")) {
+                                + "WHERE username = ? COLLATE NOCASE AND password = ?")) {
                         statement.setString(1, hashed);
                         statement.setString(2, normalize(name));
+                        statement.setString(3, hash);
                         updated = statement.executeUpdate();
                     }
                     if (updated == 0) {
@@ -886,13 +907,18 @@ public final class Storage implements AutoCloseable, Db {
 
     /**
      * Transfers an offline account + its stable identity to a new name in one transaction.
-     * Callers must verify the old account password before invoking this. A temporary identity
+     * Callers must verify the old account password before invoking this and pass the stored
+     * hash that verification ran against as {@code expectedPasswordHash} (#19): the row is
+     * re-read inside the transaction and a mismatch (the hash changed after verification)
+     * refuses with {@code CONFLICT} before anything is written. A temporary identity
      * created for the new name during this session's pre-login (unbound to any account) is
      * deleted; a new name owned by any account/identity is a conflict. On commit the caller
      * must disconnect the player so Paper reconstructs them with the stable UUID.
      */
-    public CompletableFuture<OfflineTransferResult> transferOfflineIdentity(String oldName, String newName) {
-        if (oldName == null || oldName.isBlank() || newName == null || newName.isBlank()) {
+    public CompletableFuture<OfflineTransferResult> transferOfflineIdentity(String oldName, String newName,
+                                                                            String expectedPasswordHash) {
+        if (oldName == null || oldName.isBlank() || newName == null || newName.isBlank()
+                || expectedPasswordHash == null || expectedPasswordHash.isBlank()) {
             return CompletableFuture.completedFuture(OfflineTransferResult.CONFLICT);
         }
         String oldKey = classificationKey(oldName);
@@ -907,6 +933,20 @@ public final class Storage implements AutoCloseable, Db {
             if (accountId == null) {
                 connection.rollback();
                 return OfflineTransferResult.NOT_FOUND;
+            }
+            // #19: the password proof was verified against expectedPasswordHash outside this
+            // transaction; refuse if the row no longer carries that exact hash.
+            String storedHash;
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT password FROM accounts WHERE id = ?")) {
+                statement.setLong(1, accountId);
+                try (ResultSet result = statement.executeQuery()) {
+                    storedHash = result.next() ? result.getString(1) : null;
+                }
+            }
+            if (!expectedPasswordHash.equals(storedHash)) {
+                connection.rollback();
+                return OfflineTransferResult.CONFLICT;
             }
             Optional<OfflineIdentity> found = findIdentityByName(oldKey);
             // Accounts created outside pre-login (legacy rows the v6 backfill missed, restored

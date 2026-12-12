@@ -1,5 +1,6 @@
 package com.hizeric.logincore;
 
+import com.hizeric.logincore.auth.BCrypt;
 import com.hizeric.logincore.session.AccountCookie;
 import com.hizeric.logincore.storage.Storage;
 import org.junit.jupiter.api.Test;
@@ -31,11 +32,14 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -1187,6 +1191,179 @@ class StorageTest {
             assertFalse(tokenConsumed(connection, tokenHash),
                 "the rolled-back change must not consume the restore token");
             assertTrue(real.getAutoCommit(), "the wrapper must restore the prior auto-commit state");
+        }
+    }
+
+    /** Freezes each workers task in submission order so tests can interleave a concurrent write deterministically. */
+    private static final class GatedWorkers implements Executor, AutoCloseable {
+        private static final int MAX_TASKS = 16;
+        private final ExecutorService backing = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "gated-workers");
+            thread.setDaemon(true);
+            return thread;
+        });
+        private final AtomicInteger submitted = new AtomicInteger();
+        private volatile boolean armed;
+        private CountDownLatch[] started = new CountDownLatch[MAX_TASKS];
+        private CountDownLatch[] release = new CountDownLatch[MAX_TASKS];
+        private CountDownLatch[] submission = new CountDownLatch[MAX_TASKS];
+
+        void arm() {
+            for (int i = 0; i < MAX_TASKS; i++) {
+                started[i] = new CountDownLatch(1);
+                release[i] = new CountDownLatch(1);
+                submission[i] = new CountDownLatch(1);
+            }
+            submitted.set(0);
+            armed = true;
+        }
+
+        void releaseTask(int index) {
+            release[index].countDown();
+        }
+
+        void releaseAll() {
+            armed = false;
+            for (CountDownLatch latch : release) {
+                if (latch != null) {
+                    latch.countDown();
+                }
+            }
+        }
+
+        boolean awaitStarted(int index) throws InterruptedException {
+            return started[index].await(10, TimeUnit.SECONDS);
+        }
+
+        boolean awaitSubmitted(int count) throws InterruptedException {
+            return submission[count - 1].await(10, TimeUnit.SECONDS);
+        }
+
+        @Override
+        public void execute(Runnable task) {
+            if (!armed) {
+                backing.execute(task);
+                return;
+            }
+            int index = submitted.getAndIncrement();
+            submission[index].countDown();
+            backing.execute(() -> {
+                started[index].countDown();
+                try {
+                    release[index].await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+                task.run();
+            });
+        }
+
+        @Override
+        public void close() {
+            releaseAll();
+            backing.shutdownNow();
+        }
+    }
+
+    @Test
+    void changePasswordRefusesWhenHashChangedAfterVerification() throws Exception {
+        Path database = temporaryDirectory.resolve("change-password-stale-hash.db");
+        try (GatedWorkers workers = new GatedWorkers();
+             Storage storage = new Storage(database, Duration.ofDays(7), workers);
+             Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("Changer", "secret12").get());
+            workers.arm();
+
+            CompletableFuture<Boolean> attempt = storage.changePassword("Changer", "secret12", "newsecret");
+            assertTrue(workers.awaitStarted(0), "old-password verification must be running");
+            workers.releaseTask(0);
+            assertTrue(workers.awaitStarted(1), "new-password hashing must be running before the write");
+
+            // A concurrent changepassword lands a new hash after verification but before the write.
+            String winnerHash = BCrypt.hashpw("winnerpass", BCrypt.gensalt(4));
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE accounts SET password = ? WHERE username = 'changer' COLLATE NOCASE")) {
+                update.setString(1, winnerHash);
+                assertEquals(1, update.executeUpdate());
+            }
+            workers.releaseTask(1);
+
+            assertFalse(attempt.get(10, TimeUnit.SECONDS),
+                "a write bound to a superseded hash must be refused");
+            workers.releaseAll();
+            assertTrue(storage.verifyPassword("Changer", "winnerpass").get(),
+                "the newer password remains the valid one");
+            assertFalse(storage.verifyPassword("Changer", "newsecret").get());
+            assertFalse(storage.verifyPassword("Changer", "secret12").get());
+        }
+    }
+
+    @Test
+    void concurrentChangePasswordsWithSameOldPasswordExactlyOneSucceeds() throws Exception {
+        Path database = temporaryDirectory.resolve("change-password-concurrent.db");
+        try (GatedWorkers workers = new GatedWorkers();
+             Storage storage = new Storage(database, Duration.ofDays(7), workers)) {
+            assertTrue(storage.registerPlayer("Racer", "secret12").get());
+            workers.arm();
+
+            CompletableFuture<Boolean> first = storage.changePassword("Racer", "secret12", "newpass-a");
+            CompletableFuture<Boolean> second = storage.changePassword("Racer", "secret12", "newpass-b");
+
+            assertTrue(workers.awaitStarted(0), "first verification must be running");
+            assertTrue(workers.awaitSubmitted(2), "second verification must queue while the first is frozen");
+            workers.releaseTask(0);
+            assertTrue(workers.awaitStarted(1), "second verification must run next");
+            assertTrue(workers.awaitSubmitted(3), "first new-password hash must queue behind the second verification");
+            workers.releaseTask(1);
+            assertTrue(workers.awaitStarted(2), "first hash must run next");
+            assertTrue(workers.awaitSubmitted(4), "second hash must queue behind the first");
+            workers.releaseTask(2);
+            assertTrue(first.get(10, TimeUnit.SECONDS), "the first verified write wins");
+            workers.releaseTask(3);
+            assertFalse(second.get(10, TimeUnit.SECONDS),
+                "the second write, verified against the superseded hash, must be refused");
+            workers.releaseAll();
+
+            assertTrue(storage.verifyPassword("Racer", "newpass-a").get());
+            assertFalse(storage.verifyPassword("Racer", "newpass-b").get());
+            assertFalse(storage.verifyPassword("Racer", "secret12").get());
+        }
+    }
+
+    @Test
+    void changePasswordRefusesWhenClassificationBecamePremiumBeforeWrite() throws Exception {
+        Path database = temporaryDirectory.resolve("change-password-premium-race.db");
+        try (GatedWorkers workers = new GatedWorkers();
+             Storage storage = new Storage(database, Duration.ofDays(7), workers);
+             Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("Changer", "secret12").get());
+            workers.arm();
+
+            CompletableFuture<Boolean> attempt = storage.changePassword("Changer", "secret12", "newsecret");
+            assertTrue(workers.awaitStarted(0), "old-password verification must be running");
+            workers.releaseTask(0);
+            assertTrue(workers.awaitStarted(1), "new-password hashing must be running before the write");
+
+            // The account becomes PREMIUM after the command-layer pre-check, before the write tx.
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE account_classification SET classification = 'PREMIUM' WHERE name_lower = 'changer'")) {
+                if (update.executeUpdate() == 0) {
+                    try (PreparedStatement insert = connection.prepareStatement("""
+                        INSERT INTO account_classification (name_lower, classification, set_at)
+                        VALUES ('changer', 'PREMIUM', 0)
+                        """)) {
+                        assertEquals(1, insert.executeUpdate());
+                    }
+                }
+            }
+            workers.releaseTask(1);
+
+            assertFalse(attempt.get(10, TimeUnit.SECONDS),
+                "the in-transaction classification re-check must refuse a now-PREMIUM account");
+            workers.releaseAll();
+            assertTrue(storage.verifyPassword("Changer", "secret12").get(),
+                "the refused change keeps the old password");
+            assertFalse(storage.verifyPassword("Changer", "newsecret").get());
         }
     }
 

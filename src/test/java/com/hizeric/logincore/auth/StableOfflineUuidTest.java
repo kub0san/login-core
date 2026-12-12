@@ -52,7 +52,8 @@ class StableOfflineUuidTest {
             storage.resolveOfflineIdentity("OldName", OLD_UUID).get();
             storage.registerOffline("OldName", "password123").get();
             assertEquals(Storage.OfflineTransferResult.COMMITTED,
-                storage.transferOfflineIdentity("OldName", "NewName").get());
+                storage.transferOfflineIdentity("OldName", "NewName",
+                    storage.authmePassword("OldName").get().orElseThrow()).get());
 
             AtomicReference<UUID> applied = new AtomicReference<>();
             LoginListener listener = listener(storage, applied);
