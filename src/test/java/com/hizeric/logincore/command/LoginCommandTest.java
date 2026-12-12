@@ -24,6 +24,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -241,16 +242,57 @@ class LoginCommandTest {
     }
 
     @Test
-    void successfulLoginAfterKickStillWorks() {
-        Recorder player = PasswordCommandTestSupport.player("OfflineGuy");
+    void correctPasswordOnSixthAttemptAfterKickIsRefused() {
+        Recorder player = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
         for (int attempt = 0; attempt < 5; attempt++) {
             command.onCommand(player.player(), null, "login", new String[]{"wrongpass"});
         }
         assertEquals(1, player.kicks().size());
 
-        assertTrue(command.onCommand(player.player(), null, "login", new String[]{"secret12"}));
+        // Fresh reconnect/IP: the lockout is keyed by normalized name, so even the
+        // correct password is refused until the failure window lapses (#13).
+        Recorder reconnected = PasswordCommandTestSupport.player("OfflineGuy", "198.51.100.7");
+        assertTrue(command.onCommand(reconnected.player(), null, "login", new String[]{"secret12"}));
 
-        assertTrue(state.isAuthenticated(TestUuids.of("offlineguy")));
+        assertFalse(state.isAuthenticated(TestUuids.of("offlineguy")));
+        assertEquals(1, reconnected.kicks().size(), reconnected.transcript());
+        assertEquals("Too many failed login attempts. Reconnect and try again.", reconnected.kicks().get(0));
+        assertTrue(reconnected.messages().isEmpty(), reconnected.transcript());
+    }
+
+    @Test
+    void lockedOutSixthAttemptNeverReachesPasswordVerification() throws Exception {
+        // Storage runs BCrypt verification on its workers executor (one task per
+        // verifyPassword call), so counting submitted tasks proves whether the
+        // locked-out sixth attempt ever reaches verification (#13).
+        AtomicInteger bcryptTasks = new AtomicInteger();
+        java.util.concurrent.Executor countingWorkers = task -> {
+            bcryptTasks.incrementAndGet();
+            task.run();
+        };
+        try (Storage countingStorage = new Storage(
+                temporaryDirectory.resolve("counting.db"), Duration.ofDays(7), countingWorkers)) {
+            countingStorage.registerPlayer("OfflineGuy", "secret12").get();
+            bcryptTasks.set(0); // registration hashing runs on the same workers
+            AuthState countingState = new AuthState();
+            LoginCommand countingCommand = new LoginCommand(TestPlugin.create(), Runnable::run,
+                countingStorage, countingState, candidate -> true,
+                PasswordCommandTestSupport.permissiveBudget());
+            Recorder player = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
+            for (int attempt = 0; attempt < 5; attempt++) {
+                countingCommand.onCommand(player.player(), null, "login", new String[]{"wrongpass"});
+            }
+            assertEquals(5, bcryptTasks.get(), "each failed attempt runs one BCrypt verification");
+
+            Recorder reconnected = PasswordCommandTestSupport.player("OfflineGuy", "198.51.100.7");
+            assertTrue(countingCommand.onCommand(reconnected.player(), null, "login", new String[]{"secret12"}));
+
+            assertEquals(5, bcryptTasks.get(),
+                "the locked-out sixth attempt must not reach BCrypt verification");
+            assertFalse(countingState.isAuthenticated(TestUuids.of("offlineguy")));
+            assertEquals(1, reconnected.kicks().size(), reconnected.transcript());
+            assertEquals("Too many failed login attempts. Reconnect and try again.", reconnected.kicks().get(0));
+        }
     }
 
     @Test

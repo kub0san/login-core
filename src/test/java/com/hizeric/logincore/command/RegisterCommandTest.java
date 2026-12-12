@@ -225,19 +225,47 @@ class RegisterCommandTest {
         assertEquals("OFFLINE", storage.classification("OfflineGuy").get().orElseThrow());
     }
 
+    // Issue #15 ruling (supersedes the old "SHADOW mode must not look up names" pin):
+    // SHADOW /register DOES look up the name, but never blocks on uncertainty — it refuses
+    // only a confirmed PREMIUM name. UNKNOWN (outage/timeout) and NOT_PREMIUM both register,
+    // still without committing a classification row (trial-mode behaviour is unchanged).
+
     @Test
-    void shadowModeAllowsUnclassifiedRegistration() throws Exception {
+    void shadowModeLooksUpButAllowsUnclassifiedRegistrationWhenLookupIsUnknown() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
         command = new RegisterCommand(TestPlugin.create(), Runnable::run, storage, state, "SHADOW",
             (name, ip) -> {
-                throw new AssertionError("SHADOW mode must not look up names");
+                calls.incrementAndGet();
+                return LookupResult.unknown("timeout");
             }, PasswordCommandTestSupport.permissiveBudget());
         Recorder player = PasswordCommandTestSupport.player("ShadowGuy");
 
         assertTrue(command.onCommand(player.player(), null, "register", new String[]{"secret12", "secret12"}));
 
+        assertEquals(1, calls.get(), "SHADOW registration must look the name up (#15)");
         assertTrue(storage.verifyPassword("ShadowGuy", "secret12").get());
         assertTrue(storage.classification("ShadowGuy").get().isEmpty());
         assertTrue(state.isAuthenticated(TestUuids.of("shadowguy")));
+    }
+
+    @Test
+    void shadowPremiumLookupRefusesUnclassifiedRegistration() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        command = new RegisterCommand(TestPlugin.create(), Runnable::run, storage, state, "SHADOW",
+            (name, ip) -> {
+                calls.incrementAndGet();
+                return LookupResult.premium(UUID.randomUUID(), "Real");
+            }, PasswordCommandTestSupport.permissiveBudget());
+        Recorder player = PasswordCommandTestSupport.player("ShadowVictim");
+
+        assertTrue(command.onCommand(player.player(), null, "register", new String[]{"secret12", "secret12"}));
+
+        assertEquals(1, calls.get(), "SHADOW registration must look the name up (#15)");
+        assertFalse(storage.verifyPassword("ShadowVictim", "secret12").get(),
+            "no registration row may be created for a confirmed premium name");
+        assertTrue(storage.classification("ShadowVictim").get().isEmpty());
+        assertFalse(state.isAuthenticated(TestUuids.of("shadowvictim")));
+        assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
     }
 
     @Test

@@ -461,7 +461,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             CipherInstaller.install(attempt.channel, key);
             attempt.phase = LoginFlowState.SESSION_CHECK_PENDING;
             String serverHash = ServerHash.compute("", sharedSecret, encryptionKeys.keyPair().getPublic().getEncoded());
-            attempt.storageFuture = mojang.hasJoinedAsync(attempt.name, serverHash, workers)
+            attempt.storageFuture = mojang.hasJoinedAsync(attempt.name, serverHash, attempt.remoteIp, workers)
                 .toCompletableFuture()
                 .whenComplete((result, error) -> handleSessionCompletion(attempt, result, error));
         } catch (Exception ex) {

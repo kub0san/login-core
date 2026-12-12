@@ -293,13 +293,21 @@ public final class LoginCore extends JavaPlugin {
                 Duration.ofMinutes(10),
                 getConfig().getInt("throttle.per-ip-new-names-per-minute", 5),
                 Duration.ofMinutes(1));
+            // Separate session-check bucket (same limits): fake-handshake floods cannot
+            // starve legitimate lookups, and vice versa.
+            RateBudget sessionBudget = new RateBudget(
+                getConfig().getInt("mojang.global-lookups-per-10min", 400),
+                Duration.ofMinutes(10),
+                getConfig().getInt("throttle.per-ip-new-names-per-minute", 5),
+                Duration.ofMinutes(1));
             MojangClient mojang = new MojangClient(
                 HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build(),
                 getConfig().getString("mojang.lookup-url"),
                 getConfig().getString("mojang.lookup-fallback-url"),
                 getConfig().getString("mojang.session-url"),
                 new LookupCache(),
-                mojangBudget
+                mojangBudget,
+                sessionBudget
             );
             LoginMetrics loginMetrics = new LoginMetrics();
             bedrock = BedrockSupport.load(this);
@@ -331,6 +339,7 @@ public final class LoginCore extends JavaPlugin {
             long cleanupSeconds = Math.max(30, getConfig().getLong("rate-limit.cleanup-interval-seconds", 300));
             rateCleanupTask = Bukkit.getScheduler().runTaskTimerAsynchronously(this, () -> {
                 mojangBudget.evictIdle();
+                sessionBudget.evictIdle();
                 authBudget.evictIdle();
                 verifiedSessions.evictExpired();
                 authListener.sweepStalePendingRegistrations();
@@ -363,7 +372,8 @@ public final class LoginCore extends JavaPlugin {
             getCommand("register").setTabCompleter(registerCommand);
             getCommand("changepassword").setExecutor(changepasswordCommand);
             getCommand("changepassword").setTabCompleter(changepasswordCommand);
-            ClaimCommand claimCommand = new ClaimCommand(this, workers, storage, authState, authBudget, onMain, failureTracker);
+            ClaimCommand claimCommand = new ClaimCommand(this, workers, storage, authState, authBudget, onMain,
+                failureTracker, getConfig().getString("mode", "ENFORCE"), (name, ip) -> mojang.lookupName(name, ip));
             getCommand("claim").setExecutor(claimCommand);
             getCommand("claim").setTabCompleter(claimCommand);
             PreAuthRestrictionListener preAuth = new PreAuthRestrictionListener(this, authState, storage, workers, onMain,

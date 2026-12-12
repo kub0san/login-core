@@ -16,6 +16,8 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -126,7 +128,7 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
                                 String oldPassword, String newPassword) {
         String name = player.getName();
         try {
-            if ("PREMIUM".equalsIgnoreCase(storage.classification(name).get(5, TimeUnit.SECONDS).orElse(null))) {
+            if ("PREMIUM".equalsIgnoreCase(await(storage.classification(name)).orElse(null))) {
                 onMain.accept(() -> message(sender, "<red>Premium accounts do not use passwords."));
                 return;
             }
@@ -141,7 +143,7 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
                     "<red>Too many failed password-change attempts. Reconnect and try again.")));
                 return;
             }
-            if (storage.changePassword(name, oldPassword, newPassword).get(5, TimeUnit.SECONDS)) {
+            if (await(storage.changePassword(name, oldPassword, newPassword))) {
                 failures.reset(normalize(name));
                 // Deliberately keep ipFailures: one success must not reset counts shared by
                 // every user behind the same NAT/proxy IP.
@@ -162,6 +164,24 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
                 plugin.getLogger().log(Level.WARNING, "Password change failed for " + name, ex);
             }
             onMain.accept(() -> message(sender, "<red>Password change failed. Please try again."));
+        }
+    }
+
+    /**
+     * Bounded wait on a storage future. On timeout/interrupt the future is cancelled so a
+     * still-queued write is skipped by Storage instead of landing after the user was already
+     * told this attempt failed (#12).
+     */
+    private <T> T await(CompletableFuture<T> future)
+            throws ExecutionException, InterruptedException, TimeoutException {
+        try {
+            return future.get(5, TimeUnit.SECONDS);
+        } catch (TimeoutException | InterruptedException ex) {
+            future.cancel(true);
+            if (ex instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            throw ex;
         }
     }
 

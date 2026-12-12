@@ -29,9 +29,11 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
@@ -139,9 +141,14 @@ class StorageTest {
 
     @Test
     void offlineClassificationIsWriteOnce() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("offline-lock.db"))) {
+        Path database = temporaryDirectory.resolve("offline-lock.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
             assertEquals(Storage.ClassificationResult.SET,
                 storage.setClassification("OfflineGuy", "OFFLINE").get());
+            // Accounted OFFLINE stays write-once: a real account row behind the classification
+            // means the premium commit must still conflict. (Classification-only squats are the
+            // #14 case and are replaced instead; see commitPremiumIdentityReplacesClassificationOnlySquat.)
+            insertAccount(connection, "OfflineGuy", "offline-hash", 42L, "OfflineGuy", "offline-token");
             assertEquals(Storage.ClassificationResult.ALREADY_DIFFERENT,
                 storage.setClassification("OFFLINEGUY", "PREMIUM").get());
             assertFalse(storage.commitPremiumIdentity("OfflineGuy", UUID, "OfflineGuy", "AUTO").get());
@@ -149,6 +156,49 @@ class StorageTest {
             assertEquals("OFFLINE", storage.classification("offlineguy").get().orElseThrow());
             assertTrue(storage.link("OfflineGuy").get().isEmpty(),
                 "a later PREMIUM attempt must not add a link to an OFFLINE account");
+            assertEquals("offline-hash", accountString(connection, "offlineguy", "password"),
+                "the accounted row is untouched");
+        }
+    }
+
+    @Test
+    void commitPremiumIdentityReplacesClassificationOnlySquat() throws Exception {
+        Path database = temporaryDirectory.resolve("classification-only-commit.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            // Cracked pass-through wrote OFFLINE with no account (OfflineClassification).
+            storage.setClassification("SquatName", "OFFLINE").get();
+            assertFalse(storage.isRegistered("SquatName").get());
+
+            assertTrue(storage.commitPremiumIdentity("SquatName", UUID, "SquatName", "AUTO").get(),
+                "a verified premium owner replaces an account-less OFFLINE squat");
+
+            assertEquals("PREMIUM", storage.classification("squatname").get().orElseThrow());
+            assertEquals(UUID, storage.link("SquatName").get().orElseThrow().mojangUuid());
+            assertEquals(1, countClassifications(connection, "squatname"),
+                "exactly one classification row survives");
+        }
+    }
+
+    @Test
+    void migratePremiumRenameReplacesClassificationOnlySquat() throws Exception {
+        Path database = temporaryDirectory.resolve("classification-only-rename.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            storage.putLink("OldName", UUID, "OldName", "AUTO").get();
+            storage.setClassification("OldName", "PREMIUM").get();
+            insertAccount(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
+            // Classification-only squat at the new name: OFFLINE row, no account, nothing to archive.
+            storage.setClassification("NewName", "OFFLINE").get();
+
+            assertEquals(Storage.RenameMigrationResult.COMMITTED,
+                storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get(),
+                "archived==0 must not leave the squat blocking the PREMIUM insert forever");
+
+            assertEquals("PREMIUM", storage.classification("NewName").get().orElseThrow());
+            assertEquals(1, countClassifications(connection, "newname"));
+            assertEquals(UUID, storage.link("NewName").get().orElseThrow().mojangUuid());
+            assertTrue(storage.isRegistered("NewName").get());
+            assertEquals(0, countEvicted(connection), "no account existed, so nothing is archived");
+            assertTrue(storage.link("OldName").get().isEmpty(), "the old premium link is released");
         }
     }
 
@@ -403,7 +453,8 @@ class StorageTest {
             storage.putLink("OldName", UUID, "OldName", "AUTO").get();
             storage.setClassification("OldName", "PREMIUM").get();
             insertAccount(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
-            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "squatter-token");
+            // Legacy register-path token shape (UUID): matchable via the legacy restore path (#16).
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "123e4567-e89b-12d3-a456-426614174000");
             storage.setClassification("NewName", "OFFLINE").get();
 
             assertEquals(Storage.RenameMigrationResult.COMMITTED,
@@ -423,7 +474,7 @@ class StorageTest {
                  ResultSet evicted = statement.executeQuery(
                      "SELECT token, old_username, password, regdate, realname FROM evicted_accounts")) {
                 assertTrue(evicted.next(), "the squatter account must be archived");
-                assertEquals("squatter-token", evicted.getString("token"));
+                assertEquals("123e4567-e89b-12d3-a456-426614174000", evicted.getString("token"));
                 assertEquals("newname", evicted.getString("old_username"));
                 assertEquals("squatter-hash", evicted.getString("password"));
                 assertEquals(77L, evicted.getLong("regdate"));
@@ -441,12 +492,12 @@ class StorageTest {
             storage.putLink("OldName", UUID, "OldName", "AUTO").get();
             storage.setClassification("OldName", "PREMIUM").get();
             insertAccount(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
-            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "squatter-token");
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "123e4567-e89b-12d3-a456-426614174000");
             storage.setClassification("NewName", "OFFLINE").get();
             // The token is already archived elsewhere, so the eviction INSERT hits the PK.
             statement.executeUpdate("INSERT INTO evicted_accounts "
                 + "(token, old_username, password, regdate, realname, evicted_at, reason) "
-                + "VALUES ('squatter-token', 'Elsewhere', 'x', 1, 'Elsewhere', 0, 'premium-rename')");
+                + "VALUES ('123e4567-e89b-12d3-a456-426614174000', 'Elsewhere', 'x', 1, 'Elsewhere', 0, 'premium-rename')");
 
             assertThrows(Exception.class,
                 () -> storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get());
@@ -455,7 +506,7 @@ class StorageTest {
             assertEquals("PREMIUM", storage.classification("OldName").get().orElseThrow());
             assertTrue(storage.isRegistered("OldName").get());
             assertEquals("squatter-hash", accountString(connection, "newname", "password"));
-            assertEquals("squatter-token", accountString(connection, "newname", "account_token"));
+            assertEquals("123e4567-e89b-12d3-a456-426614174000", accountString(connection, "newname", "account_token"));
             assertEquals("OFFLINE", storage.classification("NewName").get().orElseThrow());
             assertTrue(storage.link("NewName").get().isEmpty());
             assertEquals(1, countEvicted(connection),
@@ -480,7 +531,7 @@ class StorageTest {
             storage.putLink("OldName", UUID, "OldName", "AUTO").get();
             storage.setClassification("OldName", "PREMIUM").get();
             insertAccount(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
-            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "squatter-token");
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "123e4567-e89b-12d3-a456-426614174000");
             storage.setClassification("NewName", "OFFLINE").get();
 
             Connection real = storageConnection(storage);
@@ -542,7 +593,7 @@ class StorageTest {
     void restoreEvictedFailsClosedOnCollisionAndUnknownToken() throws Exception {
         Path database = temporaryDirectory.resolve("restore-collision.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {
-            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "squatter-token");
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "123e4567-e89b-12d3-a456-426614174000");
             insertAccount(connection, "Taken", "taken-hash", 12L, "Taken", "taken-token");
             storage.setClassification("NewName", "OFFLINE").get();
             storage.setClassification("PremiumName", "PREMIUM").get();
@@ -582,6 +633,76 @@ class StorageTest {
             assertEquals("OFFLINE", storage.classification("Returning").get().orElseThrow());
             assertTrue(storage.findEvicted(raw, "Returning", ADDRESS).get().isPresent(),
                 "the archive must survive");
+        }
+    }
+
+    @Test
+    void renameEvictionAlignsNullAccountTokenToLiveRestoreTokenAndRestores() throws Exception {
+        Path database = temporaryDirectory.resolve("rename-null-token.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "placeholder-token");
+            storage.setClassification("NewName", "OFFLINE").get();
+            String raw = storage.issueRestoreToken("NewName", ADDRESS).get().orElseThrow();
+            // Post-changepassword divergence (#16): account_token cleared while a live
+            // restore_tokens record for the name still exists.
+            try (Statement statement = connection.createStatement()) {
+                statement.executeUpdate("UPDATE accounts SET account_token = NULL WHERE username = 'newname'");
+            }
+            assertNull(accountString(connection, "newname", "account_token"));
+
+            assertEquals(Storage.RenameMigrationResult.COMMITTED,
+                storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get());
+
+            assertEquals(AccountCookie.hash(raw), evictedToken(connection),
+                "the archive key must be the live restore-token hash, not NULL");
+            assertEquals(Storage.RestoreResult.RESTORED,
+                storage.restoreEvicted(raw, "Returning", "Returning", ADDRESS).get());
+            assertEquals("squatter-hash", accountString(connection, "returning", "password"),
+                "the evicted account survives intact");
+            assertEquals(77L, accountRegdate(connection, "returning"));
+        }
+    }
+
+    @Test
+    void renameEvictionRefusesWhenNoMatchableTokenExists() throws Exception {
+        Path database = temporaryDirectory.resolve("rename-dead-token.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            storage.putLink("OldName", UUID, "OldName", "AUTO").get();
+            storage.setClassification("OldName", "PREMIUM").get();
+            insertAccount(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
+            // Squatter after /changepassword: account_token NULL and no live restore token.
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", null);
+            storage.setClassification("NewName", "OFFLINE").get();
+
+            Logger logger = Logger.getLogger(Storage.class.getName());
+            List<String> warnings = new ArrayList<>();
+            java.util.logging.Handler capture = new java.util.logging.Handler() {
+                @Override public void publish(java.util.logging.LogRecord record) {
+                    warnings.add(record.getMessage());
+                }
+                @Override public void flush() { }
+                @Override public void close() { }
+            };
+            logger.addHandler(capture);
+            Storage.RenameMigrationResult result;
+            try {
+                result = storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get();
+            } finally {
+                logger.removeHandler(capture);
+            }
+
+            assertEquals(Storage.RenameMigrationResult.CONFLICT, result,
+                "eviction refuses loudly instead of archiving an unrestorable NULL key");
+            assertTrue(warnings.stream().anyMatch(m -> m.contains("newname")),
+                "the refusal is logged, got: " + warnings);
+            assertEquals(0, countEvicted(connection), "no dead archive row is written");
+            // Nothing was destroyed: both accounts and the old premium identity are intact.
+            assertEquals("squatter-hash", accountString(connection, "newname", "password"));
+            assertEquals("premium-hash", accountString(connection, "oldname", "password"));
+            assertEquals(UUID, storage.link("OldName").get().orElseThrow().mojangUuid());
+            assertEquals("PREMIUM", storage.classification("OldName").get().orElseThrow());
+            assertEquals("OFFLINE", storage.classification("NewName").get().orElseThrow());
+            assertTrue(storage.link("NewName").get().isEmpty());
         }
     }
 
@@ -892,6 +1013,121 @@ class StorageTest {
     }
 
     @Test
+    void sqlQueueSaturationRejectsOverflowExceptionallyWhileThreadBlocked() throws Exception {
+        Path database = temporaryDirectory.resolve("sql-saturation.db");
+        Storage storage = new Storage(database);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            CompletableFuture<Object> blocker = storage.run(connection -> {
+                started.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new SQLException("blocked SQL work interrupted", ex);
+                }
+                return null;
+            });
+            assertTrue(started.await(5, TimeUnit.SECONDS), "blocking SQL work should be running");
+
+            List<CompletableFuture<Boolean>> futures = new ArrayList<>();
+            for (int i = 0; i < 600; i++) {
+                futures.add(storage.isRegistered("OverflowGuy"));
+            }
+            CompletableFuture<Boolean> rejected = futures.stream()
+                .filter(CompletableFuture::isCompletedExceptionally)
+                .findFirst()
+                .orElseThrow(() -> new AssertionError(
+                    "overflow must complete exceptionally while the SQL thread is blocked, not queue unbounded"));
+            ExecutionException ex = assertThrows(ExecutionException.class,
+                () -> rejected.get(1, TimeUnit.SECONDS));
+            assertTrue(ex.getCause() instanceof RejectedExecutionException,
+                "overflow cause must be RejectedExecutionException, was " + ex.getCause());
+            assertFalse(blocker.isDone(), "blocker is still holding the SQL thread");
+        } finally {
+            release.countDown();
+            storage.close();
+        }
+    }
+
+    @Test
+    void cancelledRegistrationAttemptWritesNoRow() throws Exception {
+        // registerOffline chains BCrypt (workers) into the SQL insert via a derived future:
+        // cancelling the returned future must stop the queued SQL write, not just discard it.
+        Path database = temporaryDirectory.resolve("cancelled-write.db");
+        CountDownLatch hashRelease = new CountDownLatch(1);
+        CountDownLatch hashDone = new CountDownLatch(1);
+        java.util.concurrent.ExecutorService backing = java.util.concurrent.Executors.newSingleThreadExecutor();
+        Executor blockingWorkers = task -> backing.execute(() -> {
+            try {
+                hashRelease.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            try {
+                task.run();
+            } finally {
+                hashDone.countDown();
+            }
+        });
+        Storage storage = new Storage(database, Duration.ofDays(7), blockingWorkers);
+        CountDownLatch sqlStarted = new CountDownLatch(1);
+        CountDownLatch sqlRelease = new CountDownLatch(1);
+        try {
+            // Occupy the single SQL thread so the registration insert stays queued behind it.
+            storage.run(connection -> {
+                sqlStarted.countDown();
+                try {
+                    sqlRelease.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new SQLException("blocked SQL work interrupted", ex);
+                }
+                return null;
+            });
+            assertTrue(sqlStarted.await(5, TimeUnit.SECONDS), "blocking SQL work should be running");
+
+            CompletableFuture<Boolean> attempt = storage.registerOffline("GhostReg", "secret12");
+            hashRelease.countDown();
+            assertTrue(hashDone.await(10, TimeUnit.SECONDS), "BCrypt task should have run");
+            // The insert is now queued on the blocked SQL thread; cancelling the attempt must
+            // stop that queued write when it is eventually dequeued.
+            assertTrue(attempt.cancel(true), "attempt should cancel while its insert is queued");
+            sqlRelease.countDown();
+            // Barrier: any SQL work enqueued by the (pre-fix) chain is ahead of this in the
+            // single-threaded FIFO queue, so completing it means the write had its chance.
+            storage.summary().get(10, TimeUnit.SECONDS);
+
+            assertTrue(attempt.isCancelled());
+            assertFalse(storage.isRegistered("GhostReg").get(), "cancelled attempt must write no account row");
+            try (Connection connection = open(database)) {
+                assertEquals(0, countAccounts(connection), "cancelled attempt must write no account row");
+                assertNull(classification(connection, "ghostreg"),
+                    "cancelled attempt must write no classification row");
+            }
+        } finally {
+            hashRelease.countDown();
+            sqlRelease.countDown();
+            backing.shutdownNow();
+            storage.close();
+        }
+    }
+
+    @Test
+    void submitAfterCloseFailsExceptionally() throws Exception {
+        Storage storage = new Storage(temporaryDirectory.resolve("submit-after-close.db"));
+        storage.close();
+
+        CompletableFuture<Boolean> future = storage.isRegistered("LateGuy");
+        assertTrue(future.isCompletedExceptionally(), "submit after close must fail exceptionally, not enqueue");
+        ExecutionException ex = assertThrows(ExecutionException.class,
+            () -> future.get(1, TimeUnit.SECONDS));
+        assertTrue(ex.getCause() instanceof RejectedExecutionException,
+            "closed-storage cause must be RejectedExecutionException, was " + ex.getCause());
+    }
+
+    @Test
     void changePasswordClearsAccountTokenAndConsumesLiveTokens() throws Exception {
         Path database = temporaryDirectory.resolve("change-password-atomic.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {
@@ -1083,6 +1319,23 @@ class StorageTest {
             try (ResultSet result = statement.executeQuery()) {
                 return result.next() ? result.getLong(1) : -1L;
             }
+        }
+    }
+
+    private static int countClassifications(Connection connection, String nameLower) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT COUNT(*) FROM account_classification WHERE name_lower = ?")) {
+            statement.setString(1, nameLower);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? result.getInt(1) : 0;
+            }
+        }
+    }
+
+    private static String evictedToken(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement();
+             ResultSet result = statement.executeQuery("SELECT token FROM evicted_accounts")) {
+            return result.next() ? result.getString(1) : null;
         }
     }
 

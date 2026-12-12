@@ -399,6 +399,123 @@ public class MojangClientTest {
         assertEquals(1, client.metrics().rateLimitedResponses());
     }
 
+    @Test
+    void repeatedHasJoinedFromOneIpIsThrottledBeforeAnyHttpCall() throws Exception {
+        AtomicInteger sessionRequests = new AtomicInteger();
+        HttpServer server = countingServer(sessionRequests, new AtomicInteger());
+        MojangClient client = clientWithBudgets(server,
+            new RateBudget(100, Duration.ofMinutes(10), 100, Duration.ofMinutes(1)),
+            new RateBudget(100, Duration.ofMinutes(10), 2, Duration.ofMinutes(1)));
+
+        // (c) a normal single handshake still verifies exactly as before.
+        assertEquals(MojangClient.SessionStatus.VERIFIED,
+            client.hasJoined("Notch", "hash", "10.0.0.1").status());
+        assertEquals(MojangClient.SessionStatus.VERIFIED,
+            client.hasJoined("Notch", "hash", "10.0.0.1").status());
+
+        MojangClient.SessionResult throttled = client.hasJoined("Notch", "hash", "10.0.0.1");
+        assertEquals(MojangClient.SessionStatus.UNKNOWN, throttled.status());
+        assertEquals("budget-exhausted", throttled.reason());
+        assertEquals(2, sessionRequests.get(), "throttled attempt must never reach HTTP");
+        assertEquals(2, client.metrics().httpRequests());
+    }
+
+    @Test
+    void sessionCheckExhaustionDoesNotDepleteLookupBudget() throws Exception {
+        HttpServer server = countingServer(new AtomicInteger(), new AtomicInteger());
+        MojangClient client = clientWithBudgets(server,
+            new RateBudget(100, Duration.ofMinutes(10), 100, Duration.ofMinutes(1)),
+            new RateBudget(1, Duration.ofMinutes(10), 100, Duration.ofMinutes(1)));
+
+        assertEquals(MojangClient.SessionStatus.VERIFIED,
+            client.hasJoined("Notch", "hash", "10.0.0.1").status());
+        assertEquals(MojangClient.SessionStatus.UNKNOWN,
+            client.hasJoined("Notch", "hash", "10.0.0.1").status(),
+            "session global bucket is now exhausted");
+
+        assertEquals(LookupResult.Type.PREMIUM, client.lookupName("LookupGuy", "10.0.0.1").type(),
+            "exhausted session bucket must not starve legitimate Mojang lookups");
+    }
+
+    @Test
+    void lookupExhaustionDoesNotDepleteSessionBudget() throws Exception {
+        HttpServer server = countingServer(new AtomicInteger(), new AtomicInteger());
+        MojangClient client = clientWithBudgets(server,
+            new RateBudget(1, Duration.ofMinutes(10), 100, Duration.ofMinutes(1)),
+            new RateBudget(100, Duration.ofMinutes(10), 100, Duration.ofMinutes(1)));
+
+        assertEquals(LookupResult.Type.PREMIUM, client.lookupName("LookupGuy", "10.0.0.1").type());
+        assertEquals(LookupResult.Type.UNKNOWN, client.lookupName("OtherGuy", "10.0.0.1").type(),
+            "lookup global bucket is now exhausted");
+
+        assertEquals(MojangClient.SessionStatus.VERIFIED,
+            client.hasJoined("Notch", "hash", "10.0.0.1").status(),
+            "exhausted lookup bucket must not starve legitimate session checks");
+    }
+
+    @Test
+    void perIpSessionAllowancesAreIndependentAndNullIpSharesUnknownBucket() throws Exception {
+        AtomicInteger sessionRequests = new AtomicInteger();
+        HttpServer server = countingServer(sessionRequests, new AtomicInteger());
+        MojangClient client = clientWithBudgets(server,
+            new RateBudget(100, Duration.ofMinutes(10), 100, Duration.ofMinutes(1)),
+            new RateBudget(100, Duration.ofMinutes(10), 1, Duration.ofMinutes(1)));
+
+        assertEquals(MojangClient.SessionStatus.VERIFIED,
+            client.hasJoined("Notch", "hash", "10.0.0.1").status());
+        assertEquals(MojangClient.SessionStatus.UNKNOWN,
+            client.hasJoined("Notch", "hash", "10.0.0.1").status());
+        assertEquals(MojangClient.SessionStatus.VERIFIED,
+            client.hasJoined("Notch", "hash", "10.0.0.2").status(),
+            "a different IP keeps its own allowance");
+
+        assertEquals(MojangClient.SessionStatus.VERIFIED,
+            client.hasJoined("Notch", "hash", null).status());
+        assertEquals(MojangClient.SessionStatus.UNKNOWN,
+            client.hasJoined("Notch", "hash", "  ").status(),
+            "null/blank IPs share the unknown bucket instead of bypassing throttling");
+        assertEquals(3, sessionRequests.get());
+    }
+
+    private HttpServer countingServer(AtomicInteger sessionRequests, AtomicInteger lookupRequests)
+        throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.createContext("/session", exchange -> {
+            sessionRequests.incrementAndGet();
+            byte[] payload = "{\"name\":\"Notch\",\"id\":\"069a79f444e94726a5befca90e38a0e1\"}"
+                .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream body = exchange.getResponseBody()) {
+                body.write(payload);
+            }
+        });
+        server.createContext("/lookup", exchange -> {
+            lookupRequests.incrementAndGet();
+            byte[] payload = "{\"name\":\"LookupGuy\",\"id\":\"069a79f444e94726a5befca90e38a0e1\"}"
+                .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream body = exchange.getResponseBody()) {
+                body.write(payload);
+            }
+        });
+        server.start();
+        servers.add(server);
+        return server;
+    }
+
+    private MojangClient clientWithBudgets(HttpServer server, RateBudget lookupBudget, RateBudget sessionBudget) {
+        String base = "http://localhost:" + server.getAddress().getPort();
+        return new MojangClient(
+            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build(),
+            base + "/lookup/%s",
+            null,
+            base + "/session",
+            new LookupCache(),
+            lookupBudget,
+            sessionBudget
+        );
+    }
+
     private HttpServer createRateLimitedServer(AtomicInteger requestCount) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
         server.createContext("/", exchange -> {
