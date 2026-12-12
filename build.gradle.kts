@@ -16,6 +16,17 @@ val junitVersion = project.property("junitVersion").toString()
 val mockbukkitVersion = project.property("mockbukkitVersion").toString()
 val sqliteVersion = project.property("sqliteVersion").toString()
 
+// Full HEAD SHA for the jar manifest; "unknown" when this is not a git
+// checkout (e.g. a source tarball) or rev-parse yields nothing.
+val gitSha = if (file(".git").exists()) {
+    providers.exec {
+        commandLine("git", "rev-parse", "HEAD")
+        setIgnoreExitValue(true)
+    }.standardOutput.asText.map { it.trim().ifEmpty { "unknown" } }
+} else {
+    providers.provider { "unknown" }
+}
+
 dependencyLocking {
     // LENIENT (not STRICT): Gradle normalizes the pinned timestamped paper-api
     // snapshot to its base 1.21.11-R0.1-SNAPSHOT in the lockfile, and a STRICT
@@ -65,6 +76,7 @@ java {
 tasks {
     withType<JavaCompile> {
         options.encoding = "UTF-8"
+        options.compilerArgs.addAll(listOf("-Xlint:deprecation", "-Xlint:unchecked"))
     }
 
     // No shadowJar: nothing is shaded (sqlite arrives via plugin.yml libraries:,
@@ -105,10 +117,26 @@ tasks {
 
     named("check") { dependsOn("checkSourceEncoding") }
 
+    named<org.gradle.api.tasks.bundling.Jar>("jar") {
+        dependsOn("checkSourceEncoding")
+        inputs.property("gitSha", gitSha)
+        manifest {
+            attributes(mapOf<String, Any>("Git-Sha" to gitSha))
+        }
+    }
+
     test {
         useJUnitPlatform()
     }
 
+    // Server baselines (exact, as pinned here): compile floor is the timestamped
+    // paperApiVersion in gradle.properties (1.21.11-R0.1-20260511.115010-91);
+    // the test lane compiles/runs against paperTestApiVersion
+    // (26.3.build.200-stable). The runServer/runServer264 lanes below FLOAT:
+    // minecraftVersion("26.3"/"26.4") resolves the latest patch build of that
+    // Minecraft version at download time, so the exact server jar depends on
+    // when it was fetched -- "which build is deployed" is answered by the jar
+    // manifest Git-Sha (code) plus this note (lanes), not by a server pin.
     runServer {
         minecraftVersion("26.3")
         jvmArgs("-Xms2G", "-Xmx2G")
