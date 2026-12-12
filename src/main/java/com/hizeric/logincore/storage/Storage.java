@@ -399,6 +399,25 @@ public final class Storage implements AutoCloseable, Db {
         return submit(() -> new AccountState(findLink(normalize(name))));
     }
 
+    /**
+     * One queued read of link + registration + classification for a name (#40). Doing the
+     * three reads in a single SQL-thread operation means a concurrent rename/write can never
+     * land between them, so consumers never see a torn mix of generations. Deliberately no
+     * password hash: admin/premium status readers do not need one.
+     */
+    public CompletableFuture<NameSnapshot> snapshot(String name) {
+        if (name == null || name.isBlank()) {
+            return CompletableFuture.completedFuture(
+                new NameSnapshot(Optional.empty(), false, Optional.empty()));
+        }
+        String normalized = normalize(name);
+        String classKey = classificationKey(name);
+        return submit(() -> new NameSnapshot(
+            findLink(normalized),
+            hasAccount(normalized),
+            Optional.ofNullable(storedClassification(classKey))));
+    }
+
     public CompletableFuture<Optional<Link>> link(String name) {
         return submit(() -> findLink(normalize(name)));
     }
@@ -2229,6 +2248,15 @@ public final class Storage implements AutoCloseable, Db {
     }
 
     public record AccountState(Optional<Link> link) {
+    }
+
+    /**
+     * Consistent single-read view of a name: {@code link} is the premium identity link,
+     * {@code registered} whether an account row exists, {@code classification} the stored
+     * PREMIUM/OFFLINE value. Exactly the fields the premium-login and admin-status readers
+     * need; never a password hash (#40).
+     */
+    public record NameSnapshot(Optional<Link> link, boolean registered, Optional<String> classification) {
     }
 
     public record Summary(int links, int classifications) {

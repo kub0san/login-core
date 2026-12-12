@@ -26,6 +26,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -103,6 +104,89 @@ class StorageTest {
             assertEquals(Storage.ClassificationResult.ALREADY_DIFFERENT,
                 storage.setClassification("notch", "PREMIUM").get());
             assertEquals("OFFLINE", classification(connection, "notch"));
+        }
+    }
+
+    @Test
+    void snapshotMatchesSeparateReadsForLinkedPremiumAccount() throws Exception {
+        Path database = temporaryDirectory.resolve("snapshot-linked.db");
+        try (Storage storage = new Storage(database)) {
+            storage.putLink("Notch", UUID, "Notch", "AUTO").get();
+            storage.setClassification("Notch", "PREMIUM").get();
+            assertTrue(storage.registerPlayer("Notch", "secret12").get());
+
+            Storage.NameSnapshot snapshot = storage.snapshot("NOTCH").get();
+
+            assertTrue(snapshot.registered());
+            assertEquals(Optional.of("PREMIUM"), snapshot.classification());
+            assertEquals(UUID.toString(), snapshot.link().orElseThrow().mojangUuid());
+            assertEquals(storage.account("notch").get().link(), snapshot.link());
+            assertEquals(storage.classification("notch").get(), snapshot.classification());
+            assertEquals(storage.isRegistered("notch").get(), snapshot.registered());
+        }
+    }
+
+    @Test
+    void snapshotForUnknownAndBlankNamesIsEmpty() throws Exception {
+        Path database = temporaryDirectory.resolve("snapshot-unknown.db");
+        try (Storage storage = new Storage(database)) {
+            Storage.NameSnapshot unknown = storage.snapshot("Nobody").get();
+            assertFalse(unknown.registered());
+            assertTrue(unknown.link().isEmpty());
+            assertTrue(unknown.classification().isEmpty());
+
+            Storage.NameSnapshot blank = storage.snapshot("  ").get();
+            assertFalse(blank.registered());
+            assertTrue(blank.link().isEmpty());
+            assertTrue(blank.classification().isEmpty());
+        }
+    }
+
+    @Test
+    void snapshotCarriesNoPasswordHashField() {
+        List<String> components = new ArrayList<>();
+        for (var component : Storage.NameSnapshot.class.getRecordComponents()) {
+            components.add(component.getName());
+        }
+        assertEquals(List.of("link", "registered", "classification"), components,
+            "the snapshot must never expose a password hash to admin/premium readers (#40)");
+    }
+
+    @Test
+    void snapshotIsOneQueuedOperationNotThreeReads() throws Exception {
+        Path database = temporaryDirectory.resolve("snapshot-single-submit.db");
+        try (Storage storage = new Storage(database)) {
+            storage.putLink("Queued", UUID, "Queued", "AUTO").get();
+            CountDownLatch blockerStarted = new CountDownLatch(1);
+            CountDownLatch releaseBlocker = new CountDownLatch(1);
+            CompletableFuture<Object> blocker = storage.run(connection -> {
+                blockerStarted.countDown();
+                try {
+                    if (!releaseBlocker.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("test blocker was never released");
+                    }
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(ex);
+                }
+                return null;
+            });
+            try {
+                assertTrue(blockerStarted.await(10, TimeUnit.SECONDS),
+                    "the SQL thread must be held by the blocker");
+                CompletableFuture<Storage.NameSnapshot> snapshot = storage.snapshot("queued");
+                Field executorField = Storage.class.getDeclaredField("executor");
+                executorField.setAccessible(true);
+                ThreadPoolExecutor executor = (ThreadPoolExecutor) executorField.get(storage);
+                assertEquals(1, executor.getQueue().size(),
+                    "snapshot() must queue exactly one operation on the SQL thread (#40)");
+                releaseBlocker.countDown();
+                Storage.NameSnapshot result = snapshot.get(10, TimeUnit.SECONDS);
+                assertTrue(result.link().isPresent());
+                blocker.get(10, TimeUnit.SECONDS);
+            } finally {
+                releaseBlocker.countDown();
+            }
         }
     }
 

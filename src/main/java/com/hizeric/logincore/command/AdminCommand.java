@@ -221,11 +221,11 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
             sender.sendMessage(SERVER_BUSY);
             return;
         }
-        CompletableFuture<Boolean> registered = storage.isRegistered(name);
-        CompletableFuture<Optional<String>> classification = storage.classification(name);
-        CompletableFuture<Storage.AccountState> account = storage.account(name);
         try {
             Executor executor = workers;
+            // One queued snapshot for link/registered/classification (#40): separate futures
+            // could disagree with each other if a rename landed between them.
+            CompletableFuture<Storage.NameSnapshot> snapshot = storage.snapshot(name);
             // A renamed premium name has no link of its own; resolve its UUID to surface the stale link.
             // shortcut: without a Mojang client (tests/offline builds) skip the UUID lookup instead of NPE.
             CompletableFuture<Optional<Storage.Link>> uuidLink = mojang == null
@@ -234,9 +234,8 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
                     .thenCompose(uuid -> uuid == null
                         ? CompletableFuture.completedFuture(Optional.empty())
                         : storage.linkByUuid(uuid.toString()));
-            CompletableFuture.allOf(account, registered, classification, uuidLink)
-                .thenApplyAsync(ignored -> statusLine(account.join(), registered.join(), classification.join(),
-                    uuidLink.join()), executor)
+            CompletableFuture.allOf(snapshot, uuidLink)
+                .thenApplyAsync(ignored -> statusLine(snapshot.join(), uuidLink.join()), executor)
                 .whenComplete((result, error) -> onMain(sender, () -> {
                     if (error != null) {
                         reportError(sender, error);
@@ -351,11 +350,16 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
     /** Read-only status text; a UUID linked under another name is shown, never rewritten. */
     static String statusLine(Storage.AccountState account, boolean registered, Optional<String> classification,
                              Optional<Storage.Link> uuidLink) {
-        String link = account.link().map(value -> value.mojangUuid() + " (" + value.source() + ")").orElse("none");
-        String conflict = uuidLink.filter(value -> account.link().isEmpty())
+        return statusLine(new Storage.NameSnapshot(account.link(), registered, classification), uuidLink);
+    }
+
+    /** Read-only status text from one snapshot; a UUID linked under another name is shown, never rewritten. */
+    static String statusLine(Storage.NameSnapshot snapshot, Optional<Storage.Link> uuidLink) {
+        String link = snapshot.link().map(value -> value.mojangUuid() + " (" + value.source() + ")").orElse("none");
+        String conflict = uuidLink.filter(value -> snapshot.link().isEmpty())
             .map(value -> ", linked-name: " + value.name()).orElse("");
-        return "Registered: " + registered + ", link: " + link + conflict
-            + ", classification: " + classification.orElse("UNCLASSIFIED");
+        return "Registered: " + snapshot.registered() + ", link: " + link + conflict
+            + ", classification: " + snapshot.classification().orElse("UNCLASSIFIED");
     }
 
     private void onMain(CommandSender sender, Runnable action) {
