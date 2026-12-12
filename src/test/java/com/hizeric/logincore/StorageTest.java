@@ -1128,6 +1128,105 @@ class StorageTest {
     }
 
     @Test
+    void nocaseAccountLookupUsesUsernameIndex() throws Exception {
+        Path database = temporaryDirectory.resolve("nocase-index.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            try (PreparedStatement insert = connection.prepareStatement(
+                "INSERT INTO accounts (username, password, regdate) VALUES (?, 'hash', 1)")) {
+                for (int i = 0; i < 200; i++) {
+                    insert.setString(1, "user" + i);
+                    insert.executeUpdate();
+                }
+            }
+            String plan = planText(connection,
+                "SELECT password FROM accounts WHERE username = ? COLLATE NOCASE", "USER42");
+            assertTrue(plan.contains("SEARCH accounts USING INDEX idx_accounts_username_nocase"),
+                "dominant NOCASE lookup must SEARCH via the nocase index, plan was: " + plan);
+            assertFalse(plan.contains("SCAN accounts"), "NOCASE lookup must not scan, plan was: " + plan);
+
+            String tokenPlan = planText(connection, """
+                SELECT token_hash FROM restore_tokens
+                WHERE name_lower = ? AND consumed_at IS NULL AND replaced_by IS NULL AND expires_at > ?
+                ORDER BY created_at DESC LIMIT 1
+                """, "alice", System.currentTimeMillis());
+            assertTrue(tokenPlan.contains("SEARCH restore_tokens USING INDEX idx_restore_tokens_name_lower"),
+                "restore-token lookup by name must SEARCH via its index, plan was: " + tokenPlan);
+        }
+    }
+
+    @Test
+    void indexesAreCreatedOnExistingVersion7Database() throws Exception {
+        Path database = temporaryDirectory.resolve("v7-indexes.db");
+        try (Storage storage = new Storage(database)) {
+            assertTrue(storage.registerPlayer("Alice", "hunter2").get());
+        }
+        // Simulate production: a v7-stamped database written before these indexes existed.
+        try (Connection connection = open(database); Statement statement = connection.createStatement()) {
+            statement.executeUpdate("DROP INDEX IF EXISTS idx_accounts_username_nocase");
+            statement.executeUpdate("DROP INDEX IF EXISTS idx_restore_tokens_name_lower");
+        }
+        assertEquals(7, userVersion(database));
+        assertFalse(hasIndex(database, "idx_accounts_username_nocase"));
+
+        try (Storage storage = new Storage(database)) {
+            assertTrue(hasIndex(database, "idx_accounts_username_nocase"),
+                "the nocase index must be created unconditionally at startup");
+            assertTrue(hasIndex(database, "idx_restore_tokens_name_lower"),
+                "the restore-token index must be created unconditionally at startup");
+            assertEquals(7, userVersion(database), "index creation must not bump the schema version");
+            assertTrue(storage.isRegistered("ALICE").get(), "existing accounts survive");
+        }
+    }
+
+    @Test
+    void issueRestoreTokenPurgesDeadTokensForThatNameOnly() throws Exception {
+        Path database = temporaryDirectory.resolve("issue-purge.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            insertAccount(connection, "Alice", "alice-hash", 1L, "Alice", "alice-token");
+            insertAccount(connection, "Bob", "bob-hash", 1L, "Bob", "bob-token");
+            long now = System.currentTimeMillis();
+            insertRestoreToken(connection, "alice-live", "alice", now - 1000, now + 86_400_000L, null, null);
+            insertRestoreToken(connection, "alice-expired", "alice", now - 2000, now - 1000, null, null);
+            insertRestoreToken(connection, "alice-consumed", "alice", now - 2000, now + 86_400_000L, now - 500, null);
+            insertRestoreToken(connection, "alice-replaced", "alice", now - 3000, now + 86_400_000L, null, "alice-live");
+            insertRestoreToken(connection, "bob-expired", "bob", now - 2000, now - 1000, null, null);
+            insertRestoreToken(connection, "bob-live", "bob", now - 1000, now + 86_400_000L, null, null);
+
+            String raw = storage.issueRestoreToken("Alice", ADDRESS).get().orElseThrow();
+
+            assertFalse(restoreTokenExists(connection, "alice-expired"), "expired token purged on issue");
+            assertFalse(restoreTokenExists(connection, "alice-consumed"), "consumed token purged on issue");
+            assertFalse(restoreTokenExists(connection, "alice-replaced"),
+                "previously replaced token purged on issue");
+            assertTrue(restoreTokenExists(connection, "alice-live"),
+                "the token superseded by this issue keeps its row (marked replaced)");
+            assertTrue(restoreTokenExists(connection, AccountCookie.hash(raw)), "the new token is recorded");
+            assertTrue(restoreTokenExists(connection, "bob-expired"),
+                "issuance purge is per-name; Bob's expired token waits for the periodic purge");
+            assertTrue(restoreTokenExists(connection, "bob-live"), "Bob's live token is untouched");
+        }
+    }
+
+    @Test
+    void purgeRestoreTokensDeletesDeadTokensAcrossNames() throws Exception {
+        Path database = temporaryDirectory.resolve("periodic-purge.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            long now = System.currentTimeMillis();
+            insertRestoreToken(connection, "alice-live", "alice", now - 1000, now + 86_400_000L, null, null);
+            insertRestoreToken(connection, "alice-expired", "alice", now - 2000, now - 1000, null, null);
+            insertRestoreToken(connection, "alice-consumed", "alice", now - 2000, now + 86_400_000L, now - 500, null);
+            insertRestoreToken(connection, "alice-replaced", "alice", now - 3000, now + 86_400_000L, null, "alice-live");
+            insertRestoreToken(connection, "bob-expired", "bob", now - 2000, now - 1000, null, null);
+            insertRestoreToken(connection, "bob-live", "bob", now - 1000, now + 86_400_000L, null, null);
+
+            assertEquals(4, storage.purgeRestoreTokens(now).get(), "all dead tokens across names are deleted");
+            assertTrue(restoreTokenExists(connection, "alice-live"), "live tokens survive the purge");
+            assertTrue(restoreTokenExists(connection, "bob-live"), "live tokens survive the purge");
+            assertEquals(0, storage.purgeRestoreTokens(now).get(), "a second purge finds nothing");
+        }
+    }
+
+    @Test
     void verifyPasswordRunsBcryptOffTheSqliteThread() throws Exception {
         List<String> threads = Collections.synchronizedList(new ArrayList<>());
         Executor recording = runnable -> ForkJoinPool.commonPool().execute(() -> {
@@ -1954,6 +2053,67 @@ class StorageTest {
              PreparedStatement statement = connection.prepareStatement(
                  "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")) {
             statement.setString(1, table);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        }
+    }
+
+    private static boolean hasIndex(Path database, String index) throws Exception {
+        try (Connection connection = open(database);
+             PreparedStatement statement = connection.prepareStatement(
+                 "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?")) {
+            statement.setString(1, index);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        }
+    }
+
+    private static String planText(Connection connection, String sql, Object... params) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("EXPLAIN QUERY PLAN " + sql)) {
+            for (int i = 0; i < params.length; i++) {
+                if (params[i] instanceof Number number) {
+                    statement.setLong(i + 1, number.longValue());
+                } else {
+                    statement.setString(i + 1, String.valueOf(params[i]));
+                }
+            }
+            StringBuilder plan = new StringBuilder();
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    plan.append(result.getString("detail")).append("; ");
+                }
+            }
+            return plan.toString();
+        }
+    }
+
+    private static void insertRestoreToken(Connection connection, String hash, String nameLower,
+                                           long createdAt, long expiresAt, Long consumedAt,
+                                           String replacedBy) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+            INSERT INTO restore_tokens (token_hash, name_lower, remote_ip, created_at, expires_at, consumed_at, replaced_by)
+            VALUES (?, ?, '127.0.0.1', ?, ?, ?, ?)
+            """)) {
+            statement.setString(1, hash);
+            statement.setString(2, nameLower);
+            statement.setLong(3, createdAt);
+            statement.setLong(4, expiresAt);
+            if (consumedAt == null) {
+                statement.setNull(5, java.sql.Types.INTEGER);
+            } else {
+                statement.setLong(5, consumedAt);
+            }
+            statement.setString(6, replacedBy);
+            statement.executeUpdate();
+        }
+    }
+
+    private static boolean restoreTokenExists(Connection connection, String hash) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT 1 FROM restore_tokens WHERE token_hash = ?")) {
+            statement.setString(1, hash);
             try (ResultSet result = statement.executeQuery()) {
                 return result.next();
             }

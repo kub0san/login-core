@@ -365,6 +365,17 @@ public final class Storage implements AutoCloseable, Db {
                         connection.setAutoCommit(autoCommit);
                     }
                 }
+                // Additive indexes are created unconditionally, outside the migration block:
+                // a database already at v7 never re-runs it, and existing production
+                // databases are exactly the ones needing them (#29). No version bump.
+                statement.executeUpdate("""
+                    CREATE INDEX IF NOT EXISTS idx_accounts_username_nocase
+                    ON accounts (username COLLATE NOCASE)
+                    """);
+                statement.executeUpdate("""
+                    CREATE INDEX IF NOT EXISTS idx_restore_tokens_name_lower
+                    ON restore_tokens (name_lower)
+                    """);
             }
         } catch (Throwable ex) {
             // Any init failure (checked or runtime) must not leak the open connection/WAL lock.
@@ -456,6 +467,17 @@ public final class Storage implements AutoCloseable, Db {
                     }
                 }
             }
+            // Purge this name's dead tokens first (#29): expired, consumed and previously
+            // replaced rows are all rejected by tokenState, so deleting them loses nothing.
+            // The live token survives here and is marked replaced below.
+            try (PreparedStatement statement = connection.prepareStatement("""
+                DELETE FROM restore_tokens
+                WHERE name_lower = ? AND (expires_at <= ? OR consumed_at IS NOT NULL OR replaced_by IS NOT NULL)
+                """)) {
+                statement.setString(1, normalized);
+                statement.setLong(2, now);
+                statement.executeUpdate();
+            }
             try (PreparedStatement statement = connection.prepareStatement("""
                 UPDATE restore_tokens SET replaced_by = ?
                 WHERE name_lower = ? AND consumed_at IS NULL AND replaced_by IS NULL
@@ -485,6 +507,23 @@ public final class Storage implements AutoCloseable, Db {
             connection.commit();
             return Optional.of(rawToken);
         }));
+    }
+
+    /**
+     * Deletes every dead restore token (expired, consumed or replaced, matching the
+     * {@code tokenState} rejection cases); live tokens survive. Run from the periodic
+     * cleanup task so names that never log in again still shed their rows (#29).
+     */
+    public CompletableFuture<Integer> purgeRestoreTokens(long nowMillis) {
+        return submit(() -> {
+            try (PreparedStatement statement = connection.prepareStatement("""
+                DELETE FROM restore_tokens
+                WHERE expires_at <= ? OR consumed_at IS NOT NULL OR replaced_by IS NOT NULL
+                """)) {
+                statement.setLong(1, nowMillis);
+                return statement.executeUpdate();
+            }
+        });
     }
 
     private static String remoteIp(InetSocketAddress address) {

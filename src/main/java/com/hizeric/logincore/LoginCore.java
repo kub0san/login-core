@@ -369,6 +369,11 @@ public final class LoginCore extends JavaPlugin {
                         }
                     });
                 }
+                storage.purgeRestoreTokens(System.currentTimeMillis()).whenComplete((purged, error) -> {
+                    if (error != null) {
+                        getLogger().warning("Restore token purge failed: " + error.getMessage());
+                    }
+                });
             }, cleanupSeconds * 20L, cleanupSeconds * 20L);
             Consumer<Runnable> onMain = mainThread(this);
             // One per-name failure budget shared by the password commands.
