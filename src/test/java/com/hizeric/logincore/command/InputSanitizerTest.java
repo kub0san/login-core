@@ -32,5 +32,9 @@ class InputSanitizerTest {
         assertFalse(InputSanitizer.validName("bad name"));
         assertFalse(InputSanitizer.validName("tag<x>"));
         assertFalse(InputSanitizer.validName(null));
+        // Floodgate Bedrock prefix (#10): the prefixed form is the stored account name.
+        assertTrue(InputSanitizer.validName(".Steve"));
+        assertFalse(InputSanitizer.validName("."));
+        assertFalse(InputSanitizer.validName("..Steve"));
     }
 }

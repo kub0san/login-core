@@ -5,7 +5,9 @@ import java.util.regex.Pattern;
 /** Dependency-free guards shared by the password commands and the admin status command. */
 public final class InputSanitizer {
 
-    private static final Pattern NAME = Pattern.compile("^[A-Za-z0-9_]{1,16}$");
+    // Optional leading "." is the Floodgate Bedrock prefix: those accounts are stored under
+    // the prefixed name (".Steve"), so admin/claim lookups must be able to address them (#10).
+    private static final Pattern NAME = Pattern.compile("^\\.?[A-Za-z0-9_]{1,16}$");
 
     private InputSanitizer() {
     }

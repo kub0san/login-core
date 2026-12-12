@@ -21,6 +21,7 @@ import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletionException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -377,6 +378,79 @@ class AdminCommandTest {
             assertFalse(storage.isRegistered("alice").get());
         } finally {
             MockBukkit.unmock();
+        }
+    }
+
+    // #10 dialog path: PreAuthRestrictionListener's dialog callback and /register both funnel
+    // into AuthService.submitRegister; the status read must see that account under any case.
+    @Test
+    void dialogRegisterThenStatusReportsRegistered() throws Exception {
+        Path database = temporaryDirectory.resolve("dialog-register-status.db");
+        try (Storage storage = new Storage(database)) {
+            AuthState state = new AuthState();
+            com.hizeric.logincore.auth.AuthService service = new com.hizeric.logincore.auth.AuthService(
+                TestPlugin.create(), Runnable::run, storage, state, candidate -> true,
+                PasswordCommandTestSupport.permissiveBudget(), Runnable::run, new FailureTracker(),
+                "ENFORCE", (name, ip) -> com.hizeric.logincore.mojang.LookupResult.notPremium(),
+                true, uuid -> false);
+            var recorder = PasswordCommandTestSupport.player("AgentView");
+
+            service.submitRegister(recorder.player(), "secret12", "secret12");
+
+            assertTrue(recorder.said("registered"), recorder.transcript());
+            String line = AdminCommand.statusLine(storage.snapshot("AGENTVIEW").get(), Optional.empty());
+            assertTrue(line.contains("Registered: true"), line);
+            assertTrue(line.contains("classification: OFFLINE"), line);
+        }
+    }
+
+    // #10 Bedrock path: Floodgate names carry the "." prefix (tab completion offers the prefixed
+    // player name), so status must accept it and find the account the form registered.
+    @Test
+    void bedrockRegisterThenStatusReportsRegistered() throws Exception {
+        MockBukkit.mock();
+        java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (Storage storage = new Storage(temporaryDirectory.resolve("bedrock-status.db"))) {
+            AuthState state = new AuthState();
+            com.hizeric.logincore.auth.AuthService service = new com.hizeric.logincore.auth.AuthService(
+                TestPlugin.create(), Runnable::run, storage, state, candidate -> true,
+                PasswordCommandTestSupport.permissiveBudget(), Runnable::run, new FailureTracker(),
+                "ENFORCE", (name, ip) -> com.hizeric.logincore.mojang.LookupResult.notPremium(),
+                true, uuid -> true);
+            var recorder = PasswordCommandTestSupport.player(".Steve");
+
+            service.submitRegister(recorder.player(), "secret12", "secret12");
+
+            assertTrue(recorder.said("registered"), recorder.transcript());
+            AdminCommand command = new AdminCommand(mockBukkitPlugin(), storage, null, workers, null);
+            List<String> messages = new ArrayList<>();
+            assertTrue(command.onCommand(permittedSender(messages), null, "logincore",
+                new String[]{"status", ".Steve"}));
+            awaitMessage(messages, "Registered");
+            performTicks(5);
+
+            assertTrue(messages.stream().anyMatch(m -> m.contains("Registered: true")
+                && m.contains("classification: OFFLINE")), messages.toString());
+        } finally {
+            workers.shutdownNow();
+            MockBukkit.unmock();
+        }
+    }
+
+    // #10 premium path: commitPremiumIdentity writes classification+link only (no password
+    // account row), so Registered:false with classification PREMIUM is correct by design and
+    // never matches the reported OFFLINE symptom.
+    @Test
+    void premiumIdentityWithoutAccountRowReportsPremium() throws Exception {
+        Path database = temporaryDirectory.resolve("premium-status.db");
+        try (Storage storage = new Storage(database)) {
+            assertTrue(storage.commitPremiumIdentity("Notch", UUID_TEXT, "Notch", "AUTO").get());
+
+            String line = AdminCommand.statusLine(storage.snapshot("notch").get(), Optional.empty());
+
+            assertTrue(line.contains("Registered: false"), line);
+            assertTrue(line.contains("classification: PREMIUM"), line);
+            assertTrue(line.contains(UUID_TEXT), line);
         }
     }
 
