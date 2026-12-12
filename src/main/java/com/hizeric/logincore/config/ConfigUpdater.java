@@ -23,6 +23,9 @@ public final class ConfigUpdater {
 
     private static final List<String> OBSOLETE_PREFIXES = List.of("DataSource.", "settings.", "Security.");
 
+    // Dead key: ALLOW was accepted but always denied; prune it (DENY semantics unchanged).
+    private static final List<String> OBSOLETE_KEYS = List.of("on-lookup-failure");
+
     private ConfigUpdater() {
     }
 
@@ -55,6 +58,10 @@ public final class ConfigUpdater {
         int removed = 0;
         for (String key : new ArrayList<>(current.getKeys(true))) {
             if (!current.isConfigurationSection(key) && isObsolete(key)) {
+                if (OBSOLETE_KEYS.contains(key) && logger != null) {
+                    logger.warning("Removing obsolete " + key + " key from " + configFile.getFileName()
+                        + "; UNKNOWN lookups are always denied (there is no allow option).");
+                }
                 current.set(key, null);
                 removed++;
             }
@@ -97,6 +104,9 @@ public final class ConfigUpdater {
     }
 
     static boolean isObsolete(String key) {
+        if (OBSOLETE_KEYS.contains(key)) {
+            return true;
+        }
         for (String prefix : OBSOLETE_PREFIXES) {
             if (key.startsWith(prefix)) {
                 return true;
