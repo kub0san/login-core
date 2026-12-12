@@ -33,9 +33,6 @@ class PlatformBaselineTest {
     void ciWorkflowBuildsWithJava25() throws IOException {
         var workflow = Path.of(".github/workflows/ci.yml");
         assertTrue(Files.exists(workflow), "CI workflow must exist at .github/workflows/ci.yml");
-        if (!Files.exists(workflow)) {
-            return;
-        }
         var content = Files.readString(workflow, StandardCharsets.UTF_8);
         assertTrue(content.contains("./gradlew build"),
                 "CI workflow must run ./gradlew build");
