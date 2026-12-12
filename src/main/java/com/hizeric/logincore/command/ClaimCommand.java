@@ -1,5 +1,6 @@
 package com.hizeric.logincore.command;
 
+import com.hizeric.logincore.auth.AuthService;
 import com.hizeric.logincore.mojang.LookupResult;
 import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
@@ -12,8 +13,6 @@ import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -86,7 +85,7 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
             return true;
         }
         if (authState.isAuthenticated(player.getUniqueId())) {
-            message(sender, "<red>You are already logged in. Run /claim before logging in under your new name.");
+            message(sender, "<red>You are already logged in. Run /logout first, then /claim under your new name.");
             return true;
         }
         UUID playerId = player.getUniqueId();
@@ -99,12 +98,21 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
             message(sender, "<yellow>Usage: /claim <old-username> <password>");
             return true;
         }
+        // #37: validName gate on the claim target, placed after the usage check and
+        // before the control-char/rate-budget steps so an invalid target (control
+        // chars, overlong, empty) gets the generic CLAIM_FAILED reply and burns
+        // neither rate budget, BCrypt verify, nor Mojang lookup.
+        if (!InputSanitizer.validName(args[0])) {
+            if (playerId != null) inFlight.remove(playerId);
+            message(sender, "<red>" + CLAIM_FAILED);
+            return true;
+        }
         if (InputSanitizer.hasControlChars(args[0]) || InputSanitizer.hasControlChars(args[1])) {
             if (playerId != null) inFlight.remove(playerId);
             message(sender, "<red>Invalid input.");
             return true;
         }
-        String ip = remoteIp(player);
+        String ip = AuthService.remoteIp(player);
         if (!rateBudget.tryAcquireBoth(ip)) {
             if (playerId != null) inFlight.remove(playerId);
             message(sender, "<red>Too many attempts. Please wait a moment.");
@@ -222,14 +230,5 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
 
     private void message(CommandSender sender, String text) {
         sender.sendMessage(miniMessage.deserialize(text));
-    }
-
-    private static String remoteIp(Player player) {
-        InetSocketAddress address = player.getAddress();
-        if (address == null) {
-            return RateBudget.GLOBAL_IP_BUCKET;
-        }
-        InetAddress inet = address.getAddress();
-        return RateBudget.normalizeIp(inet == null ? address.getHostString() : inet.getHostAddress());
     }
 }

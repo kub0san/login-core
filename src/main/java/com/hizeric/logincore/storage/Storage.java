@@ -2207,6 +2207,14 @@ public final class Storage implements AutoCloseable, Db {
         return name.toLowerCase(Locale.ROOT);
     }
 
+    /**
+     * Classification/session/restore-token key space: trimmed + lowercased. Deliberately
+     * NOT merged with {@link #normalize} (#37): the accounts/links tables key on the exact
+     * lowercased name while classification and token rows key on the trimmed form, and
+     * existing rows were written under these separate derivations. Real player names never
+     * carry surrounding whitespace, so the derivations agree on production data; unifying
+     * them needs a data migration, not just a code change.
+     */
     private static String classificationKey(String name) {
         return normalize(name).trim();
     }

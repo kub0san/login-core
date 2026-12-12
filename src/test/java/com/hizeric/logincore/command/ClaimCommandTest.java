@@ -1,6 +1,7 @@
 package com.hizeric.logincore.command;
 
 import com.hizeric.logincore.TestPlugin;
+import com.hizeric.logincore.TestUuids;
 import com.hizeric.logincore.command.PasswordCommandTestSupport.Recorder;
 import com.hizeric.logincore.mojang.LookupResult;
 import com.hizeric.logincore.session.AuthState;
@@ -249,6 +250,63 @@ class ClaimCommandTest {
         assertTrue(gated.onCommand(freshIp.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
         assertEquals(0, lookups.get(), "a locked-out claim must not reach the name lookup");
         assertClaimRefused(freshIp);
+    }
+
+    @Test
+    void invalidClaimTargetNamesAreRefusedGenericallyBeforeAnyVerifyOrLookup() throws Exception {
+        // #37: InputSanitizer.validName gates the claim target (same helper as admin
+        // commands); invalid targets get the generic CLAIM_FAILED reply and must burn
+        // neither a BCrypt verify nor a Mojang lookup.
+        AtomicInteger bcryptTasks = new AtomicInteger();
+        java.util.concurrent.Executor countingWorkers = task -> {
+            bcryptTasks.incrementAndGet();
+            task.run();
+        };
+        AtomicInteger lookups = new AtomicInteger();
+        try (Storage countingStorage = new Storage(
+                temporaryDirectory.resolve("claim-validname.db"),
+                java.time.Duration.ofDays(7), countingWorkers)) {
+            countingStorage.registerPlayer("OldGuy", "secret12").get();
+            bcryptTasks.set(0);
+            ClaimCommand gated = new ClaimCommand(TestPlugin.create(), Runnable::run, countingStorage,
+                new AuthState(), PasswordCommandTestSupport.permissiveBudget(), Runnable::run,
+                new FailureTracker(), "ENFORCE", (name, ip) -> {
+                    lookups.incrementAndGet();
+                    return LookupResult.notPremium();
+                });
+            String[] invalidTargets = {"bad\nname", "x".repeat(17), "", "bad-name", "bad name"};
+            for (String target : invalidTargets) {
+                Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+                assertTrue(gated.onCommand(player.player(), null, "claim",
+                    new String[]{target, "secret12"}));
+                assertEquals(1, player.messages().size(),
+                    "target [" + target.replace("\n", "\\n") + "] transcript: " + player.transcript());
+                assertEquals("Claim failed. Check the old name and password.", player.messages().get(0),
+                    "target [" + target.replace("\n", "\\n") + "] must get the generic claim refusal");
+                assertTrue(player.kicks().isEmpty(), player.kicks().toString());
+            }
+            assertEquals(0, lookups.get(), "invalid targets must not reach the Mojang lookup");
+            assertEquals(0, bcryptTasks.get(), "invalid targets must not reach BCrypt verification");
+            assertTrue(countingStorage.isRegistered("OldGuy").get());
+            assertFalse(countingStorage.isRegistered("NewGuy").get());
+        }
+    }
+
+    @Test
+    void alreadyLoggedInRefusalTellsPlayerToLogoutFirst() {
+        // #37: the old copy ("Run /claim before logging in…") instructed an already
+        // logged-in player to do something impossible; guidance must be logout-first.
+        AuthState authenticated = new AuthState();
+        authenticated.authenticate(TestUuids.of("NewGuy"));
+        ClaimCommand gated = new ClaimCommand(TestPlugin.create(), Runnable::run, storage, authenticated,
+            PasswordCommandTestSupport.permissiveBudget(), Runnable::run);
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+
+        assertTrue(gated.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+
+        assertEquals(1, player.messages().size(), player.transcript());
+        assertTrue(player.messages().get(0).contains("/logout"), player.transcript());
+        assertFalse(player.transcript().contains("before logging in"), player.transcript());
     }
 
     @Test

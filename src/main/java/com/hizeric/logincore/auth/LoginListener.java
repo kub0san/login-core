@@ -779,33 +779,10 @@ public final class LoginListener implements Listener {
 
     /** Best-effort: a missing token or cookie failure must never fail authentication. */
     private void storeAccountCookie(Player player) {
-        if (!cookieEnabled) {
-            return;
-        }
-        try {
-            storage.issueRestoreToken(player.getName(), player.getAddress()).whenComplete((found, error) -> {
-                if (error != null) {
-                    plugin.getLogger().warning("Could not look up account token: " + error.getMessage());
-                    return;
-                }
-                if (found == null || found.isEmpty()) {
-                    return;
-                }
-                String token = found.get();
-                if (token == null || token.isBlank()) {
-                    return;
-                }
-                onMain.accept(() -> {
-                    try {
-                        accountCookie.store(player, token);
-                    } catch (RuntimeException ex) {
-                        plugin.getLogger().warning("Could not store account cookie: " + ex.getMessage());
-                    }
-                });
-            });
-        } catch (RuntimeException ex) {
-            plugin.getLogger().warning("Could not look up account token: " + ex.getMessage());
-        }
+        // Single shared implementation with AuthService (#37); name/address are read
+        // here, on this caller's thread, never inside the async token callback.
+        AuthService.storeAccountCookie(plugin, storage, accountCookie, cookieEnabled, onMain,
+            player, player.getName(), player.getAddress());
     }
 
     /** Same bound AuthService uses for storage futures; a stuck SQL queue must not hang logins (#12). */
