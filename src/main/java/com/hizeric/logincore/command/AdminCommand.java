@@ -5,8 +5,10 @@ import com.hizeric.logincore.config.Settings;
 import com.hizeric.logincore.handshake.LoginMetrics;
 import com.hizeric.logincore.handshake.PremiumSupport;
 import com.hizeric.logincore.mojang.MojangClient;
+import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.session.SessionStore;
 import com.hizeric.logincore.storage.Storage;
+import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.command.Command;
@@ -29,7 +31,7 @@ import java.util.concurrent.RejectedExecutionException;
 
 public final class AdminCommand implements CommandExecutor, TabCompleter {
 
-    private static final List<String> ROOT_ARGUMENTS = List.of("status", "sessions", "reload");
+    private static final List<String> ROOT_ARGUMENTS = List.of("status", "sessions", "reload", "reset");
     private static final String SERVER_BUSY = ChatColor.RED + "Server is busy. Please try again.";
 
     private final JavaPlugin plugin;
@@ -39,6 +41,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
     private final LoginMetrics loginMetrics;
     private final SessionStore sessions;
     private final PremiumSupport premiumSupport;
+    private final AuthState authState;
 
     public AdminCommand(JavaPlugin plugin, Storage storage, MojangClient mojang,
                         ExecutorService workers, LoginMetrics loginMetrics) {
@@ -53,6 +56,12 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
     public AdminCommand(JavaPlugin plugin, Storage storage, MojangClient mojang,
                         ExecutorService workers, LoginMetrics loginMetrics, SessionStore sessions,
                         PremiumSupport premiumSupport) {
+        this(plugin, storage, mojang, workers, loginMetrics, sessions, premiumSupport, null);
+    }
+
+    public AdminCommand(JavaPlugin plugin, Storage storage, MojangClient mojang,
+                        ExecutorService workers, LoginMetrics loginMetrics, SessionStore sessions,
+                        PremiumSupport premiumSupport, AuthState authState) {
         this.plugin = plugin;
         this.storage = storage;
         this.mojang = mojang;
@@ -60,6 +69,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
         this.loginMetrics = loginMetrics;
         this.sessions = sessions;
         this.premiumSupport = premiumSupport;
+        this.authState = authState;
     }
 
     private boolean packetEventsAvailable() {
@@ -92,6 +102,18 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
         }
         if (args.length == 1 && "reload".equalsIgnoreCase(args[0])) {
             reload(sender);
+            return true;
+        }
+        if (args.length >= 1 && "reset".equalsIgnoreCase(args[0])) {
+            if (args.length == 2) {
+                if (!InputSanitizer.validName(args[1])) {
+                    sender.sendMessage(ChatColor.RED + "Invalid player name.");
+                    return true;
+                }
+                resetAccount(sender, args[1]);
+            } else {
+                usage(sender);
+            }
             return true;
         }
         if (args.length == 0 || "status".equalsIgnoreCase(args[0])) {
@@ -134,6 +156,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
                     candidates.add("revoke");
                     yield matching(candidates, args[1]);
                 }
+                case "reset" -> matching(knownPlayerNames(), args[1]);
                 default -> List.of();
             };
         }
@@ -270,6 +293,54 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
                 sender.sendMessage(ChatColor.GREEN + "Revoked " + revoked
                     + " session(s) for " + name + ".");
             }));
+    }
+
+    /**
+     * Transactional account recovery (#23): storage deletes every row for the name in
+     * one transaction; on success the target's sessions are revoked and an online
+     * target (squatter or locked owner alike) is logged out and kicked, so nobody
+     * stays authenticated against a deleted account.
+     */
+    private void resetAccount(CommandSender sender, String name) {
+        if (storage == null) {
+            sender.sendMessage(ChatColor.RED + "Storage is unavailable.");
+            return;
+        }
+        CompletableFuture<Storage.ResetResult> reset;
+        try {
+            reset = storage.resetAccount(name);
+        } catch (RejectedExecutionException ex) {
+            sender.sendMessage(SERVER_BUSY);
+            return;
+        }
+        reset.whenComplete((result, error) -> onMain(sender, () -> {
+            if (error != null) {
+                reportError(sender, error);
+                return;
+            }
+            if (result == Storage.ResetResult.NOT_FOUND) {
+                audit(sender, "reset", name, "not-found");
+                sender.sendMessage(ChatColor.RED + "No account found for " + name + ".");
+                return;
+            }
+            audit(sender, "reset", name, "success");
+            String nameLower = name.toLowerCase(Locale.ROOT);
+            if (sessions != null) {
+                // Idempotent: the storage transaction already revoked live sessions.
+                sessions.revokeAll(nameLower, "ADMIN_RESET", System.currentTimeMillis());
+            }
+            sender.sendMessage(ChatColor.GREEN + "Account reset for " + name
+                + ". They can register again.");
+            for (Player online : Bukkit.getOnlinePlayers()) {
+                if (online.getName().equalsIgnoreCase(name)) {
+                    if (authState != null) {
+                        authState.logout(online.getUniqueId());
+                    }
+                    online.kick(Component.text(
+                        "Your account was reset by an administrator. Please reconnect and register again."));
+                }
+            }
+        }));
     }
 
     /** Read-only status text; classification is reported, never written here. */
@@ -422,5 +493,6 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
         sender.sendMessage(ChatColor.YELLOW + "/logincore sessions <name>");
         sender.sendMessage(ChatColor.YELLOW + "/logincore sessions revoke <name>");
         sender.sendMessage(ChatColor.YELLOW + "/logincore reload");
+        sender.sendMessage(ChatColor.YELLOW + "/logincore reset <name>");
     }
 }

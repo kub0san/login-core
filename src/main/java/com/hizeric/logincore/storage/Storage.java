@@ -1783,6 +1783,77 @@ public final class Storage implements AutoCloseable, Db {
         });
     }
 
+    /**
+     * Admin account recovery (#23): in one transaction, deletes every row bound to the
+     * normalized name — account, link, classification, offline identity (by current name
+     * and by bound account id), restore tokens, and evicted archives whose OLD username
+     * is the target (an archive of another name that merely references one of the
+     * target's restore tokens is that other account's recovery path, not the target's,
+     * and stays). Live login sessions are revoked in the same transaction. A name with
+     * no row in any of those tables is {@link ResetResult#NOT_FOUND} and nothing is
+     * deleted; any failure mid-delete rolls the whole reset back.
+     */
+    public CompletableFuture<ResetResult> resetAccount(String name) {
+        String key = classificationKey(name);
+        return submit(() -> inTransaction(() -> {
+            Long accountId = accountIdByName(key);
+            boolean found = accountId != null
+                || rowExists("SELECT 1 FROM links WHERE name_lower = ?", key)
+                || rowExists("SELECT 1 FROM account_classification WHERE name_lower = ?", key)
+                || findIdentityByName(key).isPresent()
+                || rowExists("SELECT 1 FROM restore_tokens WHERE name_lower = ?", key)
+                || rowExists("SELECT 1 FROM evicted_accounts WHERE old_username = ? COLLATE NOCASE", key);
+            if (!found) {
+                connection.rollback();
+                return ResetResult.NOT_FOUND;
+            }
+            long now = Instant.now().toEpochMilli();
+            deleteByNameOrId(key, accountId);
+            deleteRow("DELETE FROM restore_tokens WHERE name_lower = ?", key);
+            revokeLiveSessions(key, "ADMIN_RESET", now);
+            deleteRow("DELETE FROM evicted_accounts WHERE old_username = ? COLLATE NOCASE", key);
+            deleteRow("DELETE FROM links WHERE name_lower = ?", key);
+            deleteRow("DELETE FROM account_classification WHERE name_lower = ?", key);
+            deleteRow("DELETE FROM accounts WHERE username = ? COLLATE NOCASE", key);
+            connection.commit();
+            return ResetResult.RESET;
+        }));
+    }
+
+    /** Deletes the offline identity bound to the reset name and/or its account row (identity first: it references accounts). */
+    private void deleteByNameOrId(String key, Long accountId) throws SQLException {
+        // current_name_lower is the target key by construction of the caller-visible name;
+        // the account_id arm also catches an identity whose current name drifted.
+        try (PreparedStatement statement = connection.prepareStatement(
+            "DELETE FROM offline_player_identities WHERE current_name_lower = ?")) {
+            statement.setString(1, key);
+            statement.executeUpdate();
+        }
+        if (accountId != null) {
+            try (PreparedStatement statement = connection.prepareStatement(
+                "DELETE FROM offline_player_identities WHERE account_id = ?")) {
+            statement.setLong(1, accountId);
+            statement.executeUpdate();
+            }
+        }
+    }
+
+    private boolean rowExists(String sql, String key) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, key);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        }
+    }
+
+    private void deleteRow(String sql, String key) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, key);
+            statement.executeUpdate();
+        }
+    }
+
     public CompletableFuture<Summary> summary() {
         return submit(() -> new Summary(countRows("links"), countRows("account_classification")));
     }
@@ -2140,6 +2211,8 @@ public final class Storage implements AutoCloseable, Db {
     }
 
     public enum OfflineTransferResult { COMMITTED, CONFLICT, NOT_FOUND }
+
+    public enum ResetResult { RESET, NOT_FOUND }
 
     /** Archived cracked account data, keyed by the stable account token. */
     public record EvictedAccount(String token, String oldUsername, String password,

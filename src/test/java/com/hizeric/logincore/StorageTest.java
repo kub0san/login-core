@@ -761,6 +761,167 @@ class StorageTest {
     }
 
     @Test
+    void resetAccountDeletesAllRowsForTargetAndLeavesOthers() throws Exception {
+        Path database = temporaryDirectory.resolve("reset-account.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            // Alice: account + link + classification + identity + restore token + live
+            // session + an evicted archive under her old name.
+            insertAccount(connection, "Alice", "alice-hash", 42L, "Alice",
+                "123e4567-e89b-12d3-a456-426614174001");
+            storage.putLink("Alice", UUID, "Alice", "AUTO").get();
+            storage.setClassification("Alice", "PREMIUM").get();
+            assertEquals(Storage.OfflineResolveStatus.CREATED,
+                storage.resolveOfflineIdentity("Alice",
+                    java.util.UUID.fromString("123e4567-e89b-12d3-a456-426614174002")).get().status());
+            String aliceRawToken = storage.issueRestoreToken("Alice", ADDRESS).get().orElseThrow();
+            insertLiveSession(connection, "alice-session-hash", "alice");
+            insertEvicted(connection, "alice-evicted-token", "Alice");
+            // Bob's archive merely references Alice's restore token as its key; it is NOT
+            // Alice's archive (old_username is Bob) and must survive.
+            insertEvicted(connection, AccountCookie.hash(aliceRawToken), "Bob");
+            // Bob: everything Alice has, untouched.
+            insertAccount(connection, "Bob", "bob-hash", 43L, "Bob",
+                "123e4567-e89b-12d3-a456-426614174003");
+            storage.setClassification("Bob", "OFFLINE").get();
+            assertEquals(Storage.OfflineResolveStatus.CREATED,
+                storage.resolveOfflineIdentity("Bob",
+                    java.util.UUID.fromString("123e4567-e89b-12d3-a456-426614174004")).get().status());
+            storage.issueRestoreToken("Bob", ADDRESS).get();
+            insertLiveSession(connection, "bob-session-hash", "bob");
+
+            assertEquals(Storage.ResetResult.RESET, storage.resetAccount("ALICE").get());
+
+            assertFalse(storage.isRegistered("alice").get());
+            assertTrue(storage.classification("alice").get().isEmpty());
+            assertTrue(storage.link("alice").get().isEmpty());
+            assertEquals(0, countMatching(connection,
+                "SELECT COUNT(*) FROM accounts WHERE username = 'alice' COLLATE NOCASE"));
+            assertEquals(0, countMatching(connection,
+                "SELECT COUNT(*) FROM offline_player_identities WHERE current_name_lower = 'alice'"));
+            assertEquals(0, countMatching(connection,
+                "SELECT COUNT(*) FROM restore_tokens WHERE name_lower = 'alice'"));
+            assertEquals(0, countMatching(connection,
+                "SELECT COUNT(*) FROM login_sessions WHERE account_name_lower = 'alice' AND revoked_at IS NULL"),
+                "no live session may survive a reset");
+            assertEquals(0, countMatching(connection,
+                "SELECT COUNT(*) FROM evicted_accounts WHERE old_username = 'Alice' COLLATE NOCASE"),
+                "archives whose OLD name is the target are deleted");
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM evicted_accounts WHERE old_username = 'Bob'"),
+                "another name's archive survives even though its token referenced Alice's token");
+            // Bob untouched.
+            assertTrue(storage.isRegistered("bob").get());
+            assertEquals("OFFLINE", storage.classification("bob").get().orElseThrow());
+            assertEquals("bob-hash", accountString(connection, "bob", "password"));
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM offline_player_identities WHERE current_name_lower = 'bob'"));
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM restore_tokens WHERE name_lower = 'bob'"));
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM login_sessions WHERE account_name_lower = 'bob' AND revoked_at IS NULL"));
+        }
+    }
+
+    @Test
+    void resetAccountNotFoundDeletesNothing() throws Exception {
+        Path database = temporaryDirectory.resolve("reset-not-found.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            insertAccount(connection, "Alice", "alice-hash", 42L, "Alice", null);
+            storage.setClassification("Alice", "OFFLINE").get();
+
+            assertEquals(Storage.ResetResult.NOT_FOUND, storage.resetAccount("Nobody").get());
+
+            assertTrue(storage.isRegistered("alice").get(), "a miss must delete nothing");
+            assertEquals("OFFLINE", storage.classification("alice").get().orElseThrow());
+        }
+    }
+
+    @Test
+    void resetAccountClearsClassificationOnlySquat() throws Exception {
+        Path database = temporaryDirectory.resolve("reset-classification-only.db");
+        try (Storage storage = new Storage(database)) {
+            storage.setClassification("Ghost", "OFFLINE").get();
+
+            assertEquals(Storage.ResetResult.RESET, storage.resetAccount("ghost").get());
+            assertTrue(storage.classification("ghost").get().isEmpty(),
+                "a classification-only squat is a found account to reset");
+        }
+    }
+
+    @Test
+    void resetAccountRollsBackWhenDeleteFailsMidway() throws Exception {
+        Path database = temporaryDirectory.resolve("reset-rollback.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            insertAccount(connection, "Alice", "alice-hash", 42L, "Alice", null);
+            storage.setClassification("Alice", "OFFLINE").get();
+            storage.issueRestoreToken("Alice", ADDRESS).get();
+            assertEquals(Storage.OfflineResolveStatus.CREATED,
+                storage.resolveOfflineIdentity("Alice",
+                    java.util.UUID.fromString("123e4567-e89b-12d3-a456-426614174002")).get().status());
+            // Force the accounts delete (the last step) to abort: every earlier delete in
+            // the transaction must roll back with it.
+            try (Statement statement = connection.createStatement()) {
+                statement.executeUpdate("""
+                    CREATE TRIGGER fail_reset_delete BEFORE DELETE ON accounts
+                    BEGIN SELECT RAISE(ABORT, 'forced reset failure'); END
+                    """);
+            }
+            try {
+                storage.resetAccount("alice").get();
+                org.junit.jupiter.api.Assertions.fail("expected the forced failure to surface");
+            } catch (ExecutionException expected) {
+                // surfaced, not swallowed
+            }
+            assertTrue(storage.isRegistered("alice").get(), "rollback: account intact");
+            assertEquals("OFFLINE", storage.classification("alice").get().orElseThrow());
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM restore_tokens WHERE name_lower = 'alice'"),
+                "rollback: restore token intact");
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM offline_player_identities WHERE current_name_lower = 'alice'"),
+                "rollback: identity intact");
+
+            try (Statement statement = connection.createStatement()) {
+                statement.executeUpdate("DROP TRIGGER fail_reset_delete");
+            }
+            assertEquals(Storage.ResetResult.RESET, storage.resetAccount("alice").get(),
+                "storage is not poisoned after the rollback");
+        }
+    }
+
+    // #16 residue pin: the refusal in renameEvictionRefusesWhenNoMatchableTokenExists
+    // blocks the premium owner until an admin resets the squatter; /logincore reset is
+    // that recovery path.
+    @Test
+    void resetAccountUnblocksBlockedPremiumRename() throws Exception {
+        Path database = temporaryDirectory.resolve("reset-unblocks-rename.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            storage.putLink("OldName", UUID, "OldName", "AUTO").get();
+            storage.setClassification("OldName", "PREMIUM").get();
+            insertAccount(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
+            // Squatter after /changepassword: account_token NULL and no live restore token.
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", null);
+            storage.setClassification("NewName", "OFFLINE").get();
+
+            assertEquals(Storage.RenameMigrationResult.CONFLICT,
+                storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get(),
+                "B1 semantics: eviction refuses while the squatter has no matchable token");
+            assertEquals("squatter-hash", accountString(connection, "newname", "password"));
+
+            assertEquals(Storage.ResetResult.RESET, storage.resetAccount("newname").get());
+
+            assertEquals(Storage.RenameMigrationResult.COMMITTED,
+                storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get(),
+                "after the reset the premium rename must succeed (squatter row gone)");
+            assertEquals("PREMIUM", storage.classification("NewName").get().orElseThrow());
+            assertEquals(UUID, storage.link("NewName").get().orElseThrow().mojangUuid());
+            assertEquals(0, countEvicted(connection), "no squatter archive was written");
+            String password = accountString(connection, "newname", "password");
+            assertNotEquals("squatter-hash", password, "the premium account replaces the squatter");
+        }
+    }
+
+    @Test
     void registerPlayerAssignsAnAccountToken() throws Exception {
         Path database = temporaryDirectory.resolve("register-token.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {
@@ -1674,6 +1835,39 @@ class StorageTest {
         try (Statement statement = connection.createStatement();
              ResultSet result = statement.executeQuery("SELECT token FROM evicted_accounts")) {
             return result.next() ? result.getString(1) : null;
+        }
+    }
+
+    private static void insertLiveSession(Connection connection, String tokenHash, String nameLower)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+            INSERT INTO login_sessions
+                (token_hash, account_name_lower, ip_key, ip_match, created_at, last_seen_at, expires_at)
+            VALUES (?, ?, '127.0.0.1', 'EXACT', 0, 0, 9999999999999)
+            """)) {
+            statement.setString(1, tokenHash);
+            statement.setString(2, nameLower);
+            statement.executeUpdate();
+        }
+    }
+
+    private static void insertEvicted(Connection connection, String token, String oldUsername)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+            INSERT INTO evicted_accounts (token, old_username, password, regdate, realname, evicted_at, reason)
+            VALUES (?, ?, 'archived-hash', 5, ?, 10, 'premium-rename')
+            """)) {
+            statement.setString(1, token);
+            statement.setString(2, oldUsername);
+            statement.setString(3, oldUsername);
+            statement.executeUpdate();
+        }
+    }
+
+    private static int countMatching(Connection connection, String countSql) throws SQLException {
+        try (Statement statement = connection.createStatement();
+             ResultSet result = statement.executeQuery(countSql)) {
+            return result.next() ? result.getInt(1) : 0;
         }
     }
 

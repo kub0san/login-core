@@ -342,7 +342,7 @@ public final class LoginCore extends JavaPlugin {
             getServer().getPluginManager().registerEvents(authListener, this);
 
             AdminCommand adminCommand =
-                new AdminCommand(this, storage, mojang, workers, loginMetrics, sessionStore, premiumSupport);
+                new AdminCommand(this, storage, mojang, workers, loginMetrics, sessionStore, premiumSupport, authState);
             getCommand("logincore").setExecutor(adminCommand);
             getCommand("logincore").setTabCompleter(adminCommand);
 
