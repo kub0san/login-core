@@ -228,14 +228,6 @@ public final class MojangClient {
         }
     }
 
-    public CompletionStage<LookupResult> lookupNameAsync(String name, String remoteIp, Executor executor) {
-        return CompletableFuture.supplyAsync(() -> lookupName(name, remoteIp), executor);
-    }
-
-    public CompletionStage<SessionResult> hasJoinedAsync(String name, String serverHash, Executor executor) {
-        return hasJoinedAsync(name, serverHash, null, executor);
-    }
-
     public CompletionStage<SessionResult> hasJoinedAsync(String name, String serverHash, String remoteIp, Executor executor) {
         return CompletableFuture.supplyAsync(() -> hasJoined(name, serverHash, remoteIp), executor);
     }

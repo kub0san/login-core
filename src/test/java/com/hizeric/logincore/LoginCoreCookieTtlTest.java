@@ -1,9 +1,11 @@
 package com.hizeric.logincore;
 
 import com.hizeric.logincore.session.AccountCookie;
+import com.hizeric.logincore.session.SessionSettings;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -24,10 +26,14 @@ class LoginCoreCookieTtlTest {
 
     @Test
     void cookieTtlParsing() {
-        assertEquals(Duration.ofDays(7), LoginCore.parseCookieTtl("7d"));
-        assertEquals(Duration.ofHours(168), LoginCore.parseCookieTtl("168h"));
-        assertEquals(Duration.ofMinutes(30), LoginCore.parseCookieTtl("30m"));
-        assertEquals(Duration.ofDays(7), LoginCore.parseCookieTtl("garbage"));
-        assertEquals(Duration.ofDays(7), LoginCore.parseCookieTtl(null));
+        // Production parses security.cookie-ttl via SessionSettings.parseDuration (Settings.from);
+        // the former LoginCore.parseCookieTtl duplicate was deleted in #36.
+        var fallback = Duration.ofDays(7);
+        var logger = Logger.getLogger("LoginCoreCookieTtlTest");
+        assertEquals(Duration.ofDays(7), SessionSettings.parseDuration("7d", fallback, logger));
+        assertEquals(Duration.ofHours(168), SessionSettings.parseDuration("168h", fallback, logger));
+        assertEquals(Duration.ofMinutes(30), SessionSettings.parseDuration("30m", fallback, logger));
+        assertEquals(Duration.ofDays(7), SessionSettings.parseDuration("garbage", fallback, logger));
+        assertEquals(Duration.ofDays(7), SessionSettings.parseDuration(null, fallback, logger));
     }
 }

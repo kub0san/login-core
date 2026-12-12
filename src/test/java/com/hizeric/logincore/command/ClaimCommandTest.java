@@ -200,6 +200,16 @@ class ClaimCommandTest {
     }
 
     @Test
+    void committedClaimEscapesMiniMessageTagsInCurrentName() {
+        Recorder player = PasswordCommandTestSupport.player("<red>Evil", "203.0.113.1");
+
+        assertTrue(command.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+
+        assertTrue(player.messages().stream().anyMatch(m -> m.contains("Account moved to <red>Evil.")),
+            player.transcript());
+    }
+
+    @Test
     void shadowClaimOntoConfirmedPremiumCurrentNameIsRefused() throws Exception {
         ClaimCommand gated = claimWithLookup("SHADOW",
             (name, ip) -> LookupResult.premium(UUID.randomUUID(), "NewGuy"));

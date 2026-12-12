@@ -419,6 +419,7 @@ public final class Storage implements AutoCloseable, Db {
             Optional.ofNullable(storedClassification(classKey))));
     }
 
+    /** Test-only: direct link lookup for tests; production reads links via {@link #account}/{@link #nameSnapshot}. Never wire to commands, logs, or player-visible output. */
     public CompletableFuture<Optional<Link>> link(String name) {
         return submit(() -> findLink(normalize(name)));
     }
@@ -428,7 +429,11 @@ public final class Storage implements AutoCloseable, Db {
         return submit(() -> findLinkByUuid(mojangUuid));
     }
 
-    /** Reads the stored account password hash; empty when the name has no account row. */
+    /**
+     * Test-only: reads the stored account password hash; empty when the name has no account row.
+     * Returns BCrypt hashes — never wire to commands, logs, or player-visible output; production
+     * password proof goes through {@link #verifiedPasswordHash} / {@link #verifyPassword}.
+     */
     public CompletableFuture<Optional<String>> authmePassword(String name) {
         if (name == null || name.isBlank()) {
             return CompletableFuture.completedFuture(Optional.empty());
@@ -570,22 +575,7 @@ public final class Storage implements AutoCloseable, Db {
         });
     }
 
-    /** All registered account names, ordered case-insensitively. */
-    public CompletableFuture<List<String>> registeredNames() {
-        return submit(() -> {
-            List<String> names = new ArrayList<>();
-            try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT username FROM accounts ORDER BY username COLLATE NOCASE");
-                 ResultSet result = statement.executeQuery()) {
-                while (result.next()) {
-                    names.add(result.getString(1));
-                }
-            }
-            return List.copyOf(names);
-        });
-    }
-
-    /** Local projection of an account row; empty when the name is not registered. */
+    /** Test-only: local projection of an account row; empty when the name is not registered. Never wire to commands, logs, or player-visible output. */
     public CompletableFuture<Optional<PlayerInfo>> playerInfo(String name) {
         if (name == null || name.isBlank()) {
             return CompletableFuture.completedFuture(Optional.empty());
@@ -1400,9 +1390,10 @@ public final class Storage implements AutoCloseable, Db {
     }
 
     /**
-     * Internal-only (login pipeline); never wire this to a command. Returns true when the
-     * requested UUID is stored for the name; false when a different UUID is already linked
-     * (write-once, reported as a conflict so callers can fail closed).
+     * Test-only seeding helper: writes a premium link directly for tests; production writes go
+     * through {@link #commitPremiumIdentity} (which calls the private write path). Never wire to
+     * commands, logs, or player-visible output. Returns true when the requested UUID is stored
+     * for the name; false when a different UUID is already linked (write-once conflict).
      */
     public CompletableFuture<Boolean> putLink(String name, String mojangUuid, String canonicalName, String source) {
         String normalized = normalize(name);
@@ -1899,7 +1890,8 @@ public final class Storage implements AutoCloseable, Db {
         }
     }
 
-    // Internal-only (login pipeline); never wire this to a command — classification is immutable.
+    // Test-only: deletes a premium link for tests; classification is immutable in production.
+    // Never wire this to a command, log, or player-visible output.
     public CompletableFuture<Boolean> unlink(String name) {
         return submit(() -> {
             try (PreparedStatement statement = connection.prepareStatement("DELETE FROM links WHERE name_lower = ?")) {

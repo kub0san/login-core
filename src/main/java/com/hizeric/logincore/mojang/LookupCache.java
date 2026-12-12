@@ -36,12 +36,6 @@ public final class LookupCache {
         return normalizedName == null || future == null ? null : inFlight.putIfAbsent(normalizedName, future);
     }
 
-    public void removeInFlight(String normalizedName) {
-        if (normalizedName != null) {
-            inFlight.remove(normalizedName);
-        }
-    }
-
     /** Removes only the caller's own flight, so a timed-out leader cannot evict its successor. */
     public void removeInFlight(String normalizedName, CompletableFuture<LookupResult> future) {
         if (normalizedName != null && future != null) {
@@ -67,10 +61,6 @@ public final class LookupCache {
             }
             cache.put(normalizedName, new CacheEntry(result, Instant.now().plus(ttl)));
         }
-    }
-
-    public int size() {
-        return cache.size();
     }
 
     private record CacheEntry(LookupResult value, Instant expiresAt) {

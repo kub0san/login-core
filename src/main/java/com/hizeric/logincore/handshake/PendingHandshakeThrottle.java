@@ -73,6 +73,7 @@ public final class PendingHandshakeThrottle {
         }
     }
 
+    /** Test-only: distinct pending names for the IP, for test assertions. */
     public int count(String ip) {
         synchronized (lock) {
             Map<String, Integer> names = byIp.get(ip);
@@ -80,6 +81,7 @@ public final class PendingHandshakeThrottle {
         }
     }
 
+    /** Test-only: tracked IP count, for test assertions that empty entries are dropped. */
     public int size() {
         synchronized (lock) {
             return byIp.size();

@@ -334,7 +334,6 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             case PASS_THROUGH -> persistOfflineClassification(attempt,
                 LoginDecisionEngine.shouldClassifyOffline(decision, context.lookupResult, link.isPresent()));
             case DISCONNECT_NAME_RESERVED -> disconnect(attempt, "name-reserved");
-            case KICK_ACCOUNT_CONFLICT -> disconnect(attempt, "account-conflict");
             case KICK_VERIFY_FAILED -> disconnect(attempt, "lookup-unavailable");
             case HANDSHAKE_REQUIRED -> beginHandshake(attempt, context, link);
         }
@@ -528,8 +527,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         boolean shouldRegister = action == LoginDecisionEngine.PostVerifyAction.REGISTER_AND_AUTO_LOGIN;
         boolean requirePasswordOnce = action == LoginDecisionEngine.PostVerifyAction.REQUIRE_PASSWORD_ONCE;
         boolean autoLogin = !requirePasswordOnce;
-        String source = shouldRegister || action == LoginDecisionEngine.PostVerifyAction.LINK_AND_AUTO_LOGIN
-            ? "AUTO" : "PASSWORD_ONCE";
+        String source = shouldRegister ? "AUTO" : "PASSWORD_ONCE";
         if (!verifiedSessions.put(new VerifiedSession(attempt.connectionId, attempt.name, attempt.remoteIp, result,
             attempt.link, attempt.registeredBeforeLogin, shouldRegister, requirePasswordOnce, autoLogin, source))) {
             plugin.getLogger().warning("Refused a second verified session for " + logName(attempt.name)

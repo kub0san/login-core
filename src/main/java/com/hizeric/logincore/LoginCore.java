@@ -515,23 +515,6 @@ public final class LoginCore extends JavaPlugin {
         getLogger().info("login-core shut down.");
     }
 
-    /** Parses {@code 7d}/{@code 168h}/{@code 30m}/{@code 45s} (or plain days); falls back to 7d. */
-    static Duration parseCookieTtl(String value) {
-        if (value == null || value.isBlank()) {
-            return Duration.ofDays(7);
-        }
-        String v = value.trim().toLowerCase(java.util.Locale.ROOT);
-        try {
-            if (v.endsWith("d")) return Duration.ofDays(Long.parseLong(v.substring(0, v.length() - 1)));
-            if (v.endsWith("h")) return Duration.ofHours(Long.parseLong(v.substring(0, v.length() - 1)));
-            if (v.endsWith("m")) return Duration.ofMinutes(Long.parseLong(v.substring(0, v.length() - 1)));
-            if (v.endsWith("s")) return Duration.ofSeconds(Long.parseLong(v.substring(0, v.length() - 1)));
-            return Duration.ofDays(Long.parseLong(v));
-        } catch (NumberFormatException ex) {
-            return Duration.ofDays(7);
-        }
-    }
-
     private void installPasswordLogFilter() {
         try {
             passwordLogFilter = PasswordCommandLogFilter.install(getLogger());

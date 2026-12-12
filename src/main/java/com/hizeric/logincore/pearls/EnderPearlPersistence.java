@@ -66,10 +66,6 @@ public final class EnderPearlPersistence {
         }
     }
 
-    public boolean isEnabled() {
-        return enabled;
-    }
-
     /** Capture this player's in-flight pearls. Call from PlayerQuitEvent. */
     public void captureOnQuit(Player player) {
         if (!enabled || player == null) {
@@ -131,12 +127,6 @@ public final class EnderPearlPersistence {
             }
         }
         saveAsync();
-    }
-
-    public void forget(UUID uuid) {
-        if (pending.remove(uuid) != null) {
-            saveAsync();
-        }
     }
 
     public void shutdown() {

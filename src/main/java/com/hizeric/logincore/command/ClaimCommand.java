@@ -188,9 +188,11 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
                         if (!player.isOnline()) {
                             return;
                         }
-                        message(sender, "<green>Account moved to " + currentName + ". Reconnect to load your data.");
+                        message(sender, "<green>Account moved to " + InputSanitizer.escapeMiniMessage(currentName)
+                            + ". Reconnect to load your data.");
                         player.kick(miniMessage.deserialize(
-                            "<green>Identity claimed. Please reconnect under " + currentName + "."));
+                            "<green>Identity claimed. Please reconnect under "
+                                + InputSanitizer.escapeMiniMessage(currentName) + "."));
                     });
                 }
                 case NOT_FOUND -> onMain.accept(() -> message(sender, "<red>" + CLAIM_FAILED));

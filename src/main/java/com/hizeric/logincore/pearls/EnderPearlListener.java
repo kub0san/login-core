@@ -17,10 +17,6 @@ public final class EnderPearlListener implements Listener {
         this.restoreOnJoin = "ON_JOIN".equalsIgnoreCase(restoreTiming);
     }
 
-    public boolean restoreOnJoin() {
-        return restoreOnJoin;
-    }
-
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onQuit(PlayerQuitEvent event) {
         pearls.captureOnQuit(event.getPlayer());
