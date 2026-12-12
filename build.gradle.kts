@@ -2,15 +2,33 @@ import java.nio.charset.StandardCharsets
 
 plugins {
     id("java-library")
-    id("com.gradleup.shadow") version "9.6.1"
     id("xyz.jpenilla.run-paper") version "3.1.0"
+}
+
+// Dependency versions are single-sourced in gradle.properties.
+// Bump paperApiVersion by re-reading maven-metadata.xml for
+// io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT on repo.papermc.io and
+// pinning its newest timestamped <value> (see gradle.properties comment).
+val paperApiVersion = project.property("paperApiVersion").toString()
+val paperTestApiVersion = project.property("paperTestApiVersion").toString()
+val packeteventsVersion = project.property("packeteventsVersion").toString()
+val junitVersion = project.property("junitVersion").toString()
+val mockbukkitVersion = project.property("mockbukkitVersion").toString()
+val sqliteVersion = project.property("sqliteVersion").toString()
+
+dependencyLocking {
+    // LENIENT (not STRICT): Gradle normalizes the pinned timestamped paper-api
+    // snapshot to its base 1.21.11-R0.1-SNAPSHOT in the lockfile, and a STRICT
+    // lock then rejects the timestamped request. LENIENT keeps every other
+    // module locked while letting that one declaration resolve as pinned.
+    lockMode = LockMode.LENIENT
+    lockAllConfigurations()
 }
 
 repositories {
     mavenCentral()
     maven("https://repo.papermc.io/repository/maven-public/")
     maven("https://repo.codemc.io/repository/maven-releases/")
-    maven("https://repo.codemc.org/repository/maven-public/")
 }
 
 base {
@@ -18,26 +36,26 @@ base {
 }
 
 dependencies {
-    compileOnly("io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT")
-    compileOnly("com.github.retrooper:packetevents-spigot:2.15.0")
+    compileOnly("io.papermc.paper:paper-api:$paperApiVersion")
+    compileOnly("com.github.retrooper:packetevents-spigot:$packeteventsVersion")
     // Provided by the Paper server at runtime; compile-only so the log filter can type
     // against log4j-core (paper-api only brings log4j-api). Keep in step with Paper's bundle.
     compileOnly("org.apache.logging.log4j:log4j-core:2.24.1")
 
-    testImplementation(platform("org.junit:junit-bom:6.1.3"))
-    testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
+    testImplementation(platform("org.junit:junit-bom:$junitVersion"))
+    testImplementation("org.junit.jupiter:junit-jupiter:$junitVersion")
     // MockBukkit v26.3 is built against Paper 26.3 and refuses to boot on the 1.21.11
     // registry, so test code compiles and runs on 26.3 while the shipped plugin still
     // compiles against the 1.21.11 floor above.
-    testImplementation("io.papermc.paper:paper-api:26.3.build.200-stable")
-    testImplementation("com.github.retrooper:packetevents-spigot:2.15.0")
-    testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v26.3:4.124.0")
+    testImplementation("io.papermc.paper:paper-api:$paperTestApiVersion")
+    testImplementation("com.github.retrooper:packetevents-spigot:$packeteventsVersion")
+    testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v26.3:$mockbukkitVersion")
     testImplementation("org.apache.logging.log4j:log4j-core:2.24.1")
     testImplementation("io.netty:netty-transport:4.1.142.Final")
     testImplementation("io.netty:netty-codec:4.1.142.Final")
-    testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.1.3")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:$junitVersion")
     testRuntimeOnly("com.google.code.gson:gson:2.15.0")
-    testRuntimeOnly("org.xerial:sqlite-jdbc:3.54.1.0")
+    testRuntimeOnly("org.xerial:sqlite-jdbc:$sqliteVersion")
 }
 
 java {
@@ -49,15 +67,9 @@ tasks {
         options.encoding = "UTF-8"
     }
 
-    // Plain jar writes the same filename and would clobber the shaded jar.
-    named<Jar>("jar") { enabled = false }
-
-    shadowJar {
-        archiveClassifier.set("")
-        // do not relocate org.sqlite -- JNI loads by class name
-    }
-
-    named("build") { dependsOn("shadowJar") }
+    // No shadowJar: nothing is shaded (sqlite arrives via plugin.yml libraries:,
+    // packetevents/log4j are server-provided), so the plain jar is the shipped
+    // artifact at build/libs/login-core-<version>.jar.
 
     // Guard against silent source corruption. Windows PowerShell 5.1 writes files as
     // ASCII by default, which turns characters like the section sign into '?' and
@@ -97,22 +109,22 @@ tasks {
         useJUnitPlatform()
     }
 
-    // run-paper's jar detection targets the 'jar' task, which this project disables,
-    // so point the run lanes at the shaded jar explicitly.
     runServer {
         minecraftVersion("26.3")
         jvmArgs("-Xms2G", "-Xmx2G")
-        pluginJars(named("shadowJar"))
+        pluginJars(named("jar"))
     }
 
     register<xyz.jpenilla.runpaper.task.RunServer>("runServer264") {
         minecraftVersion("26.4")
         jvmArgs("-Xms2G", "-Xmx2G")
-        pluginJars(named("shadowJar"))
+        pluginJars(named("jar"))
     }
 
     processResources {
-        val props = mapOf("version" to version)
+        // plugin.yml is the only expanded file; its only ${} tokens are
+        // ${version} and ${sqliteVersion} (single-sourced from gradle.properties).
+        val props = mapOf("version" to version, "sqliteVersion" to sqliteVersion)
         filesMatching("plugin.yml") {
             expand(props)
         }

@@ -156,7 +156,7 @@ Requires JDK 25 (locally under `C:\Tools\Java`, Zulu 25 on Windows; CI installs 
 .\gradlew.bat runServer264 # local Paper 26.4 test server (not CI)
 ```
 
-On Linux/macOS use `./gradlew build` / `./gradlew test` / `./gradlew check` etc. The plain `jar` task is disabled; the shaded jar is written to `build/libs/login-core-<version>.jar` (`<version>` from `gradle.properties`). `check` depends on `checkSourceEncoding`, which fails the build if any main/test source or resource file is not valid UTF-8 or contains the replacement character. The `runServer` (26.3) and `runServer264` (26.4) tasks start local/dev test servers only — they are not CI and are not Paper 1.21.11 end-to-end proof. The automated suite covers the decision engine, Mojang lookup/session parsing, cache/rate-budget behavior, and SQLite persistence.
+On Linux/macOS use `./gradlew build` / `./gradlew test` / `./gradlew check` etc. The jar is written to `build/libs/login-core-<version>.jar` (`<version>` from `gradle.properties`); nothing is shaded (SQLite arrives via `plugin.yml libraries:`). `check` depends on `checkSourceEncoding`, which fails the build if any main/test source or resource file is not valid UTF-8 or contains the replacement character. The `runServer` (26.3) and `runServer264` (26.4) tasks start local/dev test servers only — they are not CI and are not Paper 1.21.11 end-to-end proof. The automated suite covers the decision engine, Mojang lookup/session parsing, cache/rate-budget behavior, and SQLite persistence.
 
 ## Documentation
 

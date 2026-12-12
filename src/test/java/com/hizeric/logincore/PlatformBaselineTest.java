@@ -21,12 +21,42 @@ class PlatformBaselineTest {
     @Test
     void buildGradleTargetsPaperAndMockBukkitBaseline() throws IOException {
         var build = Files.readString(Path.of("build.gradle.kts"), StandardCharsets.UTF_8);
-        assertTrue(build.contains("paper-api:1.21.11-R0.1-SNAPSHOT"),
-                "build.gradle.kts must compile against paper-api:1.21.11-R0.1-SNAPSHOT");
-        assertTrue(build.contains("packetevents-spigot:2.15.0"),
-                "build.gradle.kts must use packetevents-spigot:2.15.0");
-        assertTrue(build.contains("mockbukkit-v26.3:4.124.0"),
-                "build.gradle.kts must test against mockbukkit-v26.3:4.124.0");
+        var props = Files.readString(Path.of("gradle.properties"), StandardCharsets.UTF_8);
+        // Versions are single-sourced in gradle.properties; build.gradle.kts must
+        // reference the properties, never a literal (mutable SNAPSHOT included).
+        assertTrue(build.contains("paper-api:$paperApiVersion"),
+                "build.gradle.kts must compile against paper-api via $paperApiVersion");
+        assertTrue(build.contains("packetevents-spigot:$packeteventsVersion"),
+                "build.gradle.kts must use packetevents-spigot via $packeteventsVersion");
+        assertTrue(build.contains("mockbukkit-v26.3:$mockbukkitVersion"),
+                "build.gradle.kts must test against mockbukkit via $mockbukkitVersion");
+        assertTrue(props.contains("paperApiVersion=1.21.11-R0.1-20260511.115010-91"),
+                "gradle.properties must pin the timestamped paper-api build");
+        assertTrue(props.contains("packeteventsVersion=2.15.0"),
+                "gradle.properties must carry packeteventsVersion=2.15.0");
+        assertTrue(props.contains("junitVersion=6.1.3"),
+                "gradle.properties must carry junitVersion=6.1.3");
+        assertTrue(props.contains("mockbukkitVersion=4.124.0"),
+                "gradle.properties must carry mockbukkitVersion=4.124.0");
+        assertTrue(props.contains("sqliteVersion=3.54.1.0"),
+                "gradle.properties must carry sqliteVersion=3.54.1.0");
+        assertTrue(props.contains("group=com.hizeric.logincore"),
+                "gradle.properties group must be com.hizeric.logincore");
+        assertTrue(!build.contains("codemc.org"),
+                "build.gradle.kts must not declare the dead codemc.org repository");
+        assertTrue(build.contains("lockAllConfigurations()"),
+                "build.gradle.kts must enforce dependency locking");
+    }
+
+    @Test
+    void lockfileExistsAndPluginYmlSqliteIsSingleSourced() throws IOException {
+        assertTrue(Files.exists(Path.of("gradle.lockfile")),
+                "gradle.lockfile must exist (dependency locking)");
+        var pluginYml = Files.readString(Path.of("src/main/resources/plugin.yml"), StandardCharsets.UTF_8);
+        assertTrue(pluginYml.contains("org.xerial:sqlite-jdbc:${sqliteVersion}"),
+                "plugin.yml sqlite version must expand from gradle.properties sqliteVersion");
+        assertTrue(!pluginYml.contains("sqlite-jdbc:3.54.1.0"),
+                "plugin.yml must not hardcode the sqlite version");
     }
 
     @Test
