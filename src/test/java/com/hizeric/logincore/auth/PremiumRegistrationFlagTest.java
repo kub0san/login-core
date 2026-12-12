@@ -10,8 +10,9 @@ import com.hizeric.logincore.session.VerifiedSessions.VerifiedSession;
 import com.hizeric.logincore.storage.Storage;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
+import net.kyori.adventure.text.Component;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
-import org.bukkit.event.player.PlayerLoginEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -52,13 +53,11 @@ class PremiumRegistrationFlagTest {
             listener.onAsyncPreLogin(preLogin);
             assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, preLogin.getLoginResult());
             assertEquals(1, loggedFlag(database),
-                "the DB login flag must be set during pre-login, not at PlayerLoginEvent");
-            assertTrue(TestPlugin.firedEvents().isEmpty(), "events wait for PlayerLoginEvent");
+                "the DB login flag must be set during pre-login, not at PlayerJoinEvent");
+            assertTrue(TestPlugin.firedEvents().isEmpty(), "events wait for PlayerJoinEvent");
 
             List<String> kicks = new ArrayList<>();
-            PlayerLoginEvent login = new PlayerLoginEvent(player(kicks), "127.0.0.1",
-                InetAddress.getByName("127.0.0.1"));
-            listener.onPlayerLogin(login);
+            listener.onPlayerJoin(new PlayerJoinEvent(player(kicks), Component.text("hi")));
             assertTrue(kicks.isEmpty(), kicks.toString());
 
             List<Event> fired = TestPlugin.firedEvents();
@@ -81,26 +80,33 @@ class PremiumRegistrationFlagTest {
             assertTrue(sessions.put(new VerifiedSession("connection", NAME, "127.0.0.1",
                 MojangClient.SessionResult.verified(MOJANG_UUID, NAME), Optional.empty(),
                 false, false, false, true, "AUTO")));
+            assertTrue(storage.registerPlayer(NAME, "secret12").get());
             AuthState authState = new AuthState();
+            // Runnable::run seam: the production scheduler is unavailable in this harness, and the
+            // cookie store hops through onMain before touching the player.
             LoginListener listener = new LoginListener(
-                plugin(), authState, storage, sessions, ignored -> { });
+                plugin(), authState, storage, sessions, ignored -> { }, ignored -> { },
+                name -> true, (name, password) -> true, (name, address) -> false, Runnable::run);
 
             AsyncPlayerPreLoginEvent preLogin = preLoginEvent();
             listener.onAsyncPreLogin(preLogin);
             assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, preLogin.getLoginResult());
             assertTrue(authState.isAuthenticated(MOJANG_UUID), "auto-login must authenticate in memory");
-            assertTrue(TestPlugin.firedEvents().isEmpty(), "LoginEvent waits for PlayerLoginEvent");
+            assertTrue(TestPlugin.firedEvents().isEmpty(), "LoginEvent waits for PlayerJoinEvent");
 
             List<String> kicks = new ArrayList<>();
-            PlayerLoginEvent login = new PlayerLoginEvent(player(kicks), "127.0.0.1",
-                InetAddress.getByName("127.0.0.1"));
-            listener.onPlayerLogin(login);
+            List<String> cookies = new ArrayList<>();
+            listener.onPlayerJoin(new PlayerJoinEvent(player(kicks, cookies), Component.text("hi")));
             assertTrue(kicks.isEmpty(), kicks.toString());
 
             assertEquals(1, TestPlugin.firedEvents().stream().filter(LoginEvent.class::isInstance)
                 .filter(event -> NAME.equals(((LoginEvent) event).getPlayer().getName())).count());
             assertTrue(TestPlugin.firedEvents().stream().noneMatch(RegisterEvent.class::isInstance),
                 "an already registered premium account must not fire a register event");
+            for (int attempt = 0; attempt < 50 && cookies.isEmpty(); attempt++) {
+                Thread.sleep(20);
+            }
+            assertEquals(1, cookies.size(), "the account cookie must be stored at join");
         }
     }
 
@@ -125,11 +131,21 @@ class PremiumRegistrationFlagTest {
     }
 
     private static Player player(List<String> kicks) {
+        return player(kicks, null);
+    }
+
+    private static Player player(List<String> kicks, List<String> cookies) {
         return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
             (proxy, method, args) -> switch (method.getName()) {
                 case "getName" -> NAME;
                 case "getUniqueId" -> MOJANG_UUID;
                 case "getAddress" -> new InetSocketAddress("127.0.0.1", 25565);
+                case "storeCookie" -> {
+                    if (cookies != null) {
+                        cookies.add(args[1] == null ? null : new String((byte[]) args[1], java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    yield null;
+                }
                 case "kick" -> { kicks.add("kick"); yield null; }
                 case "kickPlayer" -> { kicks.add("kickPlayer"); yield null; }
                 default -> null;

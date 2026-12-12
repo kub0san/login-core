@@ -15,8 +15,12 @@ import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.BanList;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
+import io.papermc.paper.connection.PlayerConfigurationConnection;
+import io.papermc.paper.connection.PlayerConnection;
+import io.papermc.paper.connection.PlayerLoginConnection;
+import io.papermc.paper.event.connection.PlayerConnectionValidateLoginEvent;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
-import org.bukkit.event.player.PlayerLoginEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.junit.jupiter.api.Test;
@@ -382,9 +386,7 @@ class CommitBeforeGrantTest {
             LoginListener listener = listener(storage, sessions, grants);
             pendingRegistrations(listener).put("notch@127.0.0.1", token);
 
-            PlayerLoginEvent rejected = loginEvent();
-            rejected.disallow(PlayerLoginEvent.Result.KICK_BANNED, "banned");
-            listener.onPlayerLogin(rejected);
+            listener.onConnectionValidateLogin(validateEvent("Notch", false, false));
 
             boolean deleted = false;
             for (int attempt = 0; attempt < 50 && !deleted; attempt++) {
@@ -394,6 +396,66 @@ class CommitBeforeGrantTest {
                 }
             }
             assertTrue(deleted, "a rejected join must delete the token-matched orphan account");
+            assertTrue(pendingRegistrations(listener).isEmpty(), "the marker must be consumed");
+
+            // Double-fire (login + configuration phases): marker already gone, so a
+            // re-registered account from a later attempt must not be deleted.
+            assertTrue(storage.registerPlayer("Notch", "secret12").get());
+            listener.onConnectionValidateLogin(validateEvent("Notch", false, false));
+            Thread.sleep(200);
+            assertTrue(storage.isRegistered("Notch").get(), "a second validate fire must be a no-op");
+        }
+    }
+
+    @Test
+    void rejectedConfigurationPhaseValidateDeletesOrphan() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("rejected-config.db"))) {
+            assertTrue(storage.registerPlayer("Notch", "secret12").get());
+            String token = storage.authmeToken("Notch").get().orElseThrow();
+            LoginListener listener = listener(storage, new VerifiedSessions(), new ArrayList<>());
+            pendingRegistrations(listener).put("notch@127.0.0.1", token);
+
+            listener.onConnectionValidateLogin(validateEvent("Notch", false, true));
+
+            boolean deleted = false;
+            for (int attempt = 0; attempt < 50 && !deleted; attempt++) {
+                deleted = !storage.isRegistered("Notch").get();
+                if (!deleted) {
+                    Thread.sleep(20);
+                }
+            }
+            assertTrue(deleted, "the configuration-phase validate must delete the orphan too");
+            assertTrue(pendingRegistrations(listener).isEmpty());
+        }
+    }
+
+    @Test
+    void joinWithMarkerStoresCookieAndFiresRegisterThenLogin() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("join-cookie.db"))) {
+            assertTrue(storage.registerPlayer("Notch", "secret12").get());
+            String token = storage.authmeToken("Notch").get().orElseThrow();
+            LoginListener listener = listener(storage, new VerifiedSessions(), new ArrayList<>());
+            pendingRegistrations(listener).put("notch@127.0.0.1", token);
+            List<String> cookies = new ArrayList<>();
+            Player player = player("Notch", new InetSocketAddress("127.0.0.1", 25565),
+                new ArrayList<>(), TestUuids.of("Notch"), null, cookies);
+
+            // No cookie may be attempted before join (validate-allowed path is a no-op).
+            listener.onConnectionValidateLogin(validateEvent("Notch", true, false));
+            assertTrue(cookies.isEmpty(), "no cookie store before join");
+            assertTrue(pendingRegistrations(listener).containsKey("notch@127.0.0.1"),
+                "validate-allowed must not consume the marker");
+
+            listener.onPlayerJoin(joinEvent(player));
+
+            assertEquals(2, TestPlugin.firedEvents().size());
+            assertTrue(TestPlugin.firedEvents().get(0) instanceof RegisterEvent, "RegisterEvent fires first");
+            assertTrue(TestPlugin.firedEvents().get(1) instanceof LoginEvent, "LoginEvent fires second");
+            assertTrue(pendingRegistrations(listener).isEmpty(), "join must consume the marker");
+            for (int attempt = 0; attempt < 50 && cookies.isEmpty(); attempt++) {
+                Thread.sleep(20);
+            }
+            assertEquals(1, cookies.size(), "the account cookie must be stored at join");
         }
     }
 
@@ -603,11 +665,11 @@ class CommitBeforeGrantTest {
             assertEquals(List.of("Notch"), registrations, "registration runs on the pre-login worker");
             assertTrue(committedAtRegistration.get(), "registration must observe the committed identity");
             assertEquals(List.of("Notch"), grants);
-            assertTrue(TestPlugin.firedEvents().isEmpty(), "events wait for PlayerLoginEvent");
+            assertTrue(TestPlugin.firedEvents().isEmpty(), "events wait for PlayerJoinEvent");
 
-            listener.onPlayerLogin(loginEvent());
+            listener.onPlayerJoin(joinEvent(player()));
 
-            assertEquals(List.of("Notch"), registrations, "PlayerLoginEvent must not register again");
+            assertEquals(List.of("Notch"), registrations, "PlayerJoinEvent must not register again");
             assertEquals(2, TestPlugin.firedEvents().size());
         }
     }
@@ -711,7 +773,7 @@ class CommitBeforeGrantTest {
             assertEquals(List.of("Notch"), registrations, "registration may commit before a later grant throws");
             assertFalse(authState.isAuthenticated(TestUuids.of("notch")));
 
-            listener.onPlayerLogin(loginEvent());
+            listener.onPlayerJoin(joinEvent(player()));
 
             assertTrue(TestPlugin.firedEvents().isEmpty(),
                 "a failed pre-login must leave no marker that fires RegisterEvent/LoginEvent");
@@ -736,16 +798,13 @@ class CommitBeforeGrantTest {
             assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, preLogin.getLoginResult());
             assertEquals(List.of("Notch"), registrations);
 
-            PlayerLoginEvent rejected = loginEvent();
-            rejected.disallow(PlayerLoginEvent.Result.KICK_BANNED, "banned");
-            listener.onPlayerLogin(rejected);
+            listener.onConnectionValidateLogin(validateEvent("Notch", false, false));
             assertTrue(TestPlugin.firedEvents().isEmpty(), "a rejected join must not fire compatibility events");
+            assertTrue(pendingRegistrations(listener).isEmpty(), "validate-rejected must consume the marker");
 
-            PlayerLoginEvent retry = new PlayerLoginEvent(player(new ArrayList<>()), "127.0.0.1",
-                InetAddress.getByName("127.0.0.1"));
-            listener.onPlayerLogin(retry);
+            PlayerJoinEvent retry = joinEvent(player(new ArrayList<>()));
+            listener.onPlayerJoin(retry);
 
-            assertEquals(PlayerLoginEvent.Result.ALLOWED, retry.getResult());
             assertEquals(List.of("Notch"), registrations, "no duplicate registration on retry");
             assertTrue(TestPlugin.firedEvents().isEmpty(), "a rejected join must not leave a stale event marker");
         }
@@ -762,7 +821,7 @@ class CommitBeforeGrantTest {
             listener.onAsyncPreLogin(event);
 
             assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, event.getLoginResult());
-            listener.onPlayerLogin(loginEvent());
+            listener.onPlayerJoin(joinEvent(player()));
             assertTrue(TestPlugin.firedEvents().isEmpty(), "a failed registration must not fire events");
         }
     }
@@ -976,11 +1035,11 @@ class CommitBeforeGrantTest {
             worker.join();
 
             assertEquals(List.of("pre-login-worker"), registrationThreads);
-            assertTrue(TestPlugin.firedEvents().isEmpty(), "events must wait for PlayerLoginEvent");
+            assertTrue(TestPlugin.firedEvents().isEmpty(), "events must wait for PlayerJoinEvent");
 
-            listener.onPlayerLogin(loginEvent());
+            listener.onPlayerJoin(joinEvent(player()));
 
-            assertEquals(List.of("pre-login-worker"), registrationThreads, "onPlayerLogin must not register");
+            assertEquals(List.of("pre-login-worker"), registrationThreads, "onPlayerJoin must not register");
             assertEquals(1, TestPlugin.firedEvents().stream().filter(RegisterEvent.class::isInstance).count());
             assertEquals(1, TestPlugin.firedEvents().stream().filter(LoginEvent.class::isInstance).count());
         }
@@ -1050,8 +1109,43 @@ class CommitBeforeGrantTest {
         assertTrue(TestPlugin.firedEvents().stream().noneMatch(fired -> fired instanceof LoginEvent));
     }
 
-    private static PlayerLoginEvent loginEvent() throws Exception {
-        return new PlayerLoginEvent(player(), "127.0.0.1", InetAddress.getByName("127.0.0.1"));
+    private static PlayerJoinEvent joinEvent(Player player) {
+        return new PlayerJoinEvent(player, Component.text("hi"));
+    }
+
+    /** Validate event via a login- or configuration-phase connection carrying the profile name at 127.0.0.1. */
+    private static PlayerConnectionValidateLoginEvent validateEvent(String name, boolean allowed,
+                                                                      boolean configurationPhase) throws Exception {
+        com.destroystokyo.paper.profile.PlayerProfile profile =
+            (com.destroystokyo.paper.profile.PlayerProfile) Proxy.newProxyInstance(
+                com.destroystokyo.paper.profile.PlayerProfile.class.getClassLoader(),
+                new Class<?>[]{com.destroystokyo.paper.profile.PlayerProfile.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getName" -> name;
+                    case "getId" -> TestUuids.of(name);
+                    default -> null;
+                });
+        java.net.SocketAddress address = new InetSocketAddress("127.0.0.1", 25565);
+        PlayerConnection connection = configurationPhase
+            ? (PlayerConnection) Proxy.newProxyInstance(PlayerConfigurationConnection.class.getClassLoader(),
+                new Class<?>[]{PlayerConfigurationConnection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getProfile" -> profile;
+                    case "getAddress", "getClientAddress" -> address;
+                    case "isConnected" -> true;
+                    default -> null;
+                })
+            : (PlayerLoginConnection) Proxy.newProxyInstance(PlayerLoginConnection.class.getClassLoader(),
+                new Class<?>[]{PlayerLoginConnection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getAuthenticatedProfile" -> profile;
+                    case "getUnsafeProfile" -> profile;
+                    case "getAddress", "getClientAddress" -> address;
+                    case "isConnected" -> true;
+                    case "retrieveCookie" -> java.util.concurrent.CompletableFuture.completedFuture(null);
+                    default -> null;
+                });
+        return new PlayerConnectionValidateLoginEvent(connection, allowed ? null : Component.text("no"));
     }
 
     private static LoginListener listener(Storage storage, VerifiedSessions sessions, List<String> grants) {
@@ -1124,11 +1218,22 @@ class CommitBeforeGrantTest {
 
     private static Player player(String name, InetSocketAddress address, List<String> kicks, UUID uuid,
                                    java.util.function.Supplier<Boolean> authenticatedAtKick) {
+        return player(name, address, kicks, uuid, authenticatedAtKick, null);
+    }
+
+    private static Player player(String name, InetSocketAddress address, List<String> kicks, UUID uuid,
+                                   java.util.function.Supplier<Boolean> authenticatedAtKick, List<String> cookies) {
         return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
             (proxy, method, args) -> switch (method.getName()) {
                 case "getName" -> name;
                 case "getUniqueId" -> uuid;
                 case "getAddress" -> address;
+                case "storeCookie" -> {
+                    if (cookies != null) {
+                        cookies.add(args[1] == null ? null : new String((byte[]) args[1], java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    yield null;
+                }
                 case "kick" -> {
                     String probe = authenticatedAtKick == null ? ""
                         : ":authenticated=" + Boolean.TRUE.equals(authenticatedAtKick.get());

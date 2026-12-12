@@ -14,6 +14,10 @@ import com.hizeric.logincore.session.SessionStore;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.session.VerifiedSessions.VerifiedSession;
 import com.hizeric.logincore.storage.Storage;
+import io.papermc.paper.connection.PlayerConfigurationConnection;
+import io.papermc.paper.connection.PlayerConnection;
+import io.papermc.paper.connection.PlayerLoginConnection;
+import io.papermc.paper.event.connection.PlayerConnectionValidateLoginEvent;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.BanList;
@@ -23,11 +27,12 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
-import org.bukkit.event.player.PlayerLoginEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.plugin.Plugin;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Locale;
@@ -62,7 +67,7 @@ public final class LoginListener implements Listener {
     private final Consumer<Runnable> onMain;
     private static final long PENDING_REGISTRATION_TTL_MILLIS = 60_000L;
 
-    // Registration is committed at pre-login; only an event marker survives to PlayerLoginEvent.
+    // Registration is committed at pre-login; only an event marker survives to join/validate.
     // Key (name@ip) -> account_token minted at row creation ("" when the seam created no row),
     // so a rejected join can delete exactly the row this attempt created.
     private final Map<String, String> pendingRegistrations = new ConcurrentHashMap<>();
@@ -232,9 +237,9 @@ public final class LoginListener implements Listener {
      * <p>
      * LuckPerms loads (and caches) permission data from {@link AsyncPlayerPreLoginEvent} at
      * {@link EventPriority#LOW}, keyed by {@link AsyncPlayerPreLoginEvent#getUniqueId()}, and then
-     * looks the user up again by {@link org.bukkit.entity.Player#getUniqueId()} in
-     * {@link org.bukkit.event.player.PlayerLoginEvent}. Paper's event returns the UUID of the
-     * mutable player profile, so the profile must be replaced before LuckPerms runs, otherwise
+     * looks the user up again by {@link org.bukkit.entity.Player#getUniqueId()} when the player
+     * actually joins. Paper's join returns the UUID of the mutable player profile, so the profile
+     * must be replaced before LuckPerms runs, otherwise
      * permissions are pre-loaded under the offline UUID while the player joins with the Mojang
      * UUID and LuckPerms denies the login ("data was not loaded during the pre-login stage").
      */
@@ -671,7 +676,7 @@ public final class LoginListener implements Listener {
 
     /**
      * Sweeps pending-registration markers older than 60s (a connection that dropped before
-     * PlayerLoginEvent never consumes its marker) and deletes the token-matched orphan rows.
+     * join never consumes its marker) and deletes the token-matched orphan rows.
      * Runs on the async rate-cleanup task; never blocks the caller on storage.
      */
     public void sweepStalePendingRegistrations() {
@@ -700,36 +705,26 @@ public final class LoginListener implements Listener {
 
     /**
      * Registration and its database waits already ran on the async pre-login worker; this handler
-     * only consumes the event marker on the main thread. A rejected join must leave no marker and
-     * no stale in-memory authentication behind.
+     * only consumes the event marker on the main thread. Runs at join — not at the legacy login
+     * event, where Paper's preliminary player has no live connection yet, so
+     * {@code Player.storeCookie} dereferences a null connection and fails (and a token minted
+     * before that failure churns a fresh one every join). At join the connection exists, so the
+     * cookie store works. HIGHEST preserves the old handler's late position: after
+     * {@code PreAuthRestrictionListener}'s LOWEST join handler has recorded the join and scheduled
+     * its (next-tick, unauthenticated-only) restore prompt, and before MONITOR join handlers.
      */
     @EventHandler(priority = EventPriority.HIGHEST)
-    public void onPlayerLogin(PlayerLoginEvent event) {
+    public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
         if (player == null) {
             return;
         }
         String name = player.getName();
-        // Consume the marker before the result check so a rejected join cannot leave a stale event.
-        String key = registrationKey(name, event.getAddress());
+        InetSocketAddress address = player.getAddress();
+        String key = registrationKey(name, address == null ? null : address.getAddress());
         String createdToken = pendingRegistrations.remove(key);
         pendingRegistrationCreatedAt.remove(key);
-        boolean registered = createdToken != null;
-        if (event.getResult() != PlayerLoginEvent.Result.ALLOWED) {
-            authState.logout(player.getUniqueId());
-            if (registered) {
-                // This attempt created the row at pre-login; the join was rejected, so delete
-                // exactly that row (token-matched) instead of orphaning the account.
-                storage.deleteAccountIfToken(name, createdToken).whenComplete((deleted, error) -> {
-                    if (error != null) {
-                        plugin.getLogger().log(Level.WARNING, "Could not delete orphaned account for rejected join "
-                            + logName(name), error);
-                    }
-                });
-            }
-            return;
-        }
-        if (registered) {
+        if (createdToken != null) {
             storeAccountCookie(player);
             plugin.getServer().getPluginManager().callEvent(new RegisterEvent(player));
             plugin.getServer().getPluginManager().callEvent(new LoginEvent(player));
@@ -742,6 +737,71 @@ public final class LoginListener implements Listener {
             storeAccountCookie(player);
             plugin.getServer().getPluginManager().callEvent(new LoginEvent(player));
         }
+    }
+
+    /**
+     * Rejected-branch counterpart of {@link #onPlayerJoin}: when Paper's login validation rejects
+     * a connection (ban/whitelist/full/...), delete exactly the account row this attempt created
+     * at pre-login. MONITOR and read-only: this handler never modifies the event. The event fires
+     * in both the login and configuration phases, and its connection is phase-specific
+     * ({@link PlayerLoginConnection} or {@link PlayerConfigurationConnection} since 1.21.7), which
+     * is where the profile name comes from — the marker key is built from the pre-login name and
+     * address, and the connection supplies the equivalents. If neither phase type (or no name) is
+     * available the marker cannot be derived and is left to
+     * {@link #sweepStalePendingRegistrations()}. A second fire is a no-op: the marker is gone.
+     */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onConnectionValidateLogin(PlayerConnectionValidateLoginEvent event) {
+        if (event.isAllowed()) {
+            return;
+        }
+        PlayerConnection connection = event.getConnection();
+        if (connection == null) {
+            return;
+        }
+        String name = null;
+        UUID uuid = null;
+        if (connection instanceof PlayerLoginConnection loginConnection) {
+            com.destroystokyo.paper.profile.PlayerProfile profile = loginConnection.getAuthenticatedProfile() != null
+                ? loginConnection.getAuthenticatedProfile() : loginConnection.getUnsafeProfile();
+            if (profile != null) {
+                name = profile.getName();
+                uuid = profile.getId();
+            }
+        } else if (connection instanceof PlayerConfigurationConnection configurationConnection) {
+            com.destroystokyo.paper.profile.PlayerProfile profile = configurationConnection.getProfile();
+            if (profile != null) {
+                name = profile.getName();
+                uuid = profile.getId();
+            }
+        }
+        if (uuid != null) {
+            authState.logout(uuid);
+        }
+        if (name == null || name.isBlank()) {
+            return;
+        }
+        SocketAddress socketAddress = connection.getAddress();
+        InetAddress ip = socketAddress instanceof InetSocketAddress inetSocketAddress
+            ? inetSocketAddress.getAddress() : null;
+        if (ip == null && connection.getClientAddress() != null) {
+            ip = connection.getClientAddress().getAddress();
+        }
+        String key = registrationKey(name, ip);
+        String createdToken = pendingRegistrations.remove(key);
+        pendingRegistrationCreatedAt.remove(key);
+        if (createdToken == null || createdToken.isBlank()) {
+            return;
+        }
+        // This attempt created the row at pre-login; the join was rejected, so delete exactly
+        // that row (token-matched) instead of orphaning the account.
+        final String rejectedName = name;
+        storage.deleteAccountIfToken(name, createdToken).whenComplete((deleted, error) -> {
+            if (error != null) {
+                plugin.getLogger().log(Level.WARNING, "Could not delete orphaned account for rejected join "
+                    + logName(rejectedName), error);
+            }
+        });
     }
 
     /**
