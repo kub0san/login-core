@@ -392,7 +392,7 @@ public final class LoginListener implements Listener {
                 return;
             }
             // Single transactional commit, on the async pre-login thread: never on the main thread.
-            CommitResult result = commitIdentity(session);
+            CommitResult result = commitIdentity(session, event.getUniqueId());
             if (result == CommitResult.CONFLICT) {
                 plugin.getLogger().severe("Premium identity for " + session.name()
                     + " could not be persisted; refusing to grant access.");
@@ -577,7 +577,7 @@ public final class LoginListener implements Listener {
     }
 
     /** Write-once PREMIUM classification + link in one transaction; never grants by itself. */
-    private CommitResult commitIdentity(VerifiedSession session) {
+    private CommitResult commitIdentity(VerifiedSession session, UUID callerUuid) {
         MojangClient.SessionResult verification = session.mojangSession();
         if (verification.status() != MojangClient.SessionStatus.VERIFIED
             || verification.uuid() == null
@@ -607,7 +607,7 @@ public final class LoginListener implements Listener {
                         return CommitResult.CONFLICT;
                     }
                     // Free the squatted name only now that the migration committed.
-                    evictOnlineSquatter(session.name());
+                    evictOnlineSquatter(session.name(), callerUuid);
                     plugin.getLogger().info("Migrated premium identity " + oldName + " -> " + session.name());
                     return CommitResult.MIGRATED;
                 }
@@ -624,7 +624,7 @@ public final class LoginListener implements Listener {
      * Best-effort: kick a cracked player still holding the premium's new name and cancel their
      * in-flight auth. A failure to look up or kick them must not block the rename migration.
      */
-    private void evictOnlineSquatter(String name) {
+    private void evictOnlineSquatter(String name, UUID callerUuid) {
         // Bukkit player lookup is main-thread state: the async caller only schedules the
         // eviction; the lookup, pending-marker removal and kick all run inside onMain.
         onMain.accept(() -> {
@@ -639,12 +639,20 @@ public final class LoginListener implements Listener {
             if (squatter == null) {
                 return;
             }
+            // On the password-once path the caller is already online under this name, so the
+            // lookup resolves to the premium owner themselves: never evict the caller. The
+            // comparison is against the caller's connection UUID (event/player), not the
+            // stored Mojang UUID, which differs when use-premium-uuid is false.
+            if (callerUuid != null && callerUuid.equals(squatter.getUniqueId())) {
+                return;
+            }
             try {
                 InetSocketAddress address = squatter.getAddress();
                 String key = registrationKey(name, address == null ? null : address.getAddress());
                 pendingRegistrations.remove(key);
                 pendingRegistrationCreatedAt.remove(key);
                 verifiedSessions.consume(name, address);
+                authState.logout(squatter);
                 squatter.kick(message("account-conflict"));
                 plugin.getLogger().info("Evicted online squatter holding the name " + name);
             } catch (RuntimeException ex) {
@@ -751,7 +759,7 @@ public final class LoginListener implements Listener {
         VerifiedSession session = pending.get();
         CommitResult result;
         try {
-            result = commitIdentity(session);
+            result = commitIdentity(session, player.getUniqueId());
         } catch (RuntimeException ex) {
             result = CommitResult.CONFLICT;
         }
