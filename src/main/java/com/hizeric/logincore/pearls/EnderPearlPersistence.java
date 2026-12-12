@@ -12,6 +12,11 @@ import org.bukkit.util.Vector;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,7 +45,8 @@ public final class EnderPearlPersistence {
     private final boolean persist;
     private final long maxAgeMillis;
     private final Map<UUID, List<PearlState>> pending = new ConcurrentHashMap<>();
-    // Disk writes run here, never on the main thread; snapshots are taken before queueing.
+    // Snapshot + disk writes run here, never on the caller (main) thread. Pending lists are
+    // replaced rather than mutated on capture (see merge below), so an async copy is race-free.
     private final ExecutorService saver = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "login-core-pearls");
         thread.setDaemon(true);
@@ -87,7 +93,12 @@ public final class EnderPearlPersistence {
             }
         }
         if (!states.isEmpty()) {
-            pending.merge(player.getUniqueId(), states, (a, b) -> { a.addAll(b); return a; });
+            pending.merge(player.getUniqueId(), states, (a, b) -> {
+                List<PearlState> merged = new ArrayList<>(a.size() + b.size());
+                merged.addAll(a);
+                merged.addAll(b);
+                return merged;
+            });
             saveAsync();
         }
     }
@@ -175,17 +186,20 @@ public final class EnderPearlPersistence {
         }
     }
 
-    /** Queues a disk write of a snapshot; never blocks the caller on file IO. */
+    /**
+     * Queues a snapshot + disk write; never blocks the caller on map copy or file IO. The single
+     * saver thread is FIFO and every mutation queues its own save, so a task snapshotting later
+     * state can never resurrect an entry a queued-later task already removed.
+     */
     private void saveAsync() {
         if (!persist) {
             return;
         }
-        Map<UUID, List<PearlState>> snapshot = snapshotPending();
         try {
-            saver.execute(() -> writeSnapshot(snapshot));
+            saver.execute(() -> writeSnapshot(snapshotPending()));
         } catch (RejectedExecutionException ex) {
             // Saver stopped (disable race): fall back to a direct write rather than losing state.
-            writeSnapshot(snapshot);
+            writeSnapshot(snapshotPending());
         }
     }
 
@@ -195,9 +209,33 @@ public final class EnderPearlPersistence {
         }
     }
 
+    /**
+     * Copies the live map for serialization, evicting expired entries from the live map as it
+     * goes (same max-age rule as load/restore; a MAX_VALUE sentinel evicts nothing). Replace/
+     * remove are value-conditional: if a concurrent capture merged a new list, the next queued
+     * save evicts instead, and that save's snapshot supersedes this one.
+     */
     private Map<UUID, List<PearlState>> snapshotPending() {
+        long now = System.currentTimeMillis();
         Map<UUID, List<PearlState>> snapshot = new LinkedHashMap<>();
-        pending.forEach((id, list) -> snapshot.put(id, new ArrayList<>(list)));
+        pending.forEach((id, list) -> {
+            List<PearlState> survivors = new ArrayList<>(list.size());
+            for (PearlState s : list) {
+                if (now - s.savedAt() <= maxAgeMillis) {
+                    survivors.add(s);
+                }
+            }
+            if (survivors.size() != list.size()) {
+                if (survivors.isEmpty()) {
+                    pending.remove(id, list);
+                } else {
+                    pending.replace(id, list, survivors);
+                }
+            }
+            if (!survivors.isEmpty()) {
+                snapshot.put(id, new ArrayList<>(survivors));
+            }
+        });
         return snapshot;
     }
 
@@ -217,7 +255,23 @@ public final class EnderPearlPersistence {
             root.set(id.toString(), rows);
         });
         try {
-            cfg.save(file);
+            // Same-directory temp + atomic move (ConfigUpdater.safeWrite pattern): a crash
+            // mid-write leaves the previous pearls.yml intact instead of truncating it.
+            Path target = file.toPath();
+            Path parent = target.toAbsolutePath().getParent();
+            Files.createDirectories(parent);
+            Path temp = Files.createTempFile(parent, ".pearls-", ".tmp");
+            try {
+                Files.writeString(temp, cfg.saveToString(), StandardCharsets.UTF_8);
+                try {
+                    Files.move(temp, target,
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException ex) {
+                    Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(temp);
+            }
         } catch (IOException e) {
             plugin.getLogger().log(Level.SEVERE, "Failed to save pearls.yml", e);
         }
