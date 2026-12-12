@@ -28,7 +28,7 @@ login-core is for a direct Paper server, not a proxy network. An offline-mode se
 - Paper 1.21.11+ (`api-version: '1.21.11'` in `plugin.yml`) and a **Java 25 runtime**. The jar emits Java 25 bytecode, so Java 25 is required even on Paper 1.21.11 (which on its own would allow Java 21). `plugin.yml` has no Java-version field; the requirement is documented here and in the ADRs.
 - PacketEvents is genuinely optional (`softdepend: [packetevents]` in `plugin.yml`; 2.15.0 as pinned in `build.gradle.kts`). Password login/registration works without it; only the premium-client handshake needs it.
 - `online-mode=false` in `server.properties`.
-- SQLite is **not shaded**: `plugin.yml` declares `libraries: [org.xerial:sqlite-jdbc:3.54.1.0]`, so Paper downloads the driver and its natives at runtime. The same version string also appears as `testRuntimeOnly` in `build.gradle.kts` for the test classpath; keep the two in sync manually.
+- SQLite is **not shaded**: `plugin.yml` declares `libraries: [org.xerial:sqlite-jdbc:3.54.1.0]`, so Paper downloads the driver and its natives at runtime. The version is single-sourced as `sqliteVersion` in `gradle.properties` (the `${sqliteVersion}` token in `plugin.yml` is expanded by `processResources` into the jar, and the same property drives the `testRuntimeOnly` dependency).
 
 ## Installation
 
@@ -156,7 +156,7 @@ Requires JDK 25 (locally under `C:\Tools\Java`, Zulu 25 on Windows; CI installs 
 .\gradlew.bat runServer264 # local Paper 26.4 test server (not CI)
 ```
 
-On Linux/macOS use `./gradlew build` / `./gradlew test` / `./gradlew check` etc. The plain `jar` task is disabled; the shaded jar is written to `build/libs/login-core-<version>.jar` (`<version>` from `gradle.properties`). `check` depends on `checkSourceEncoding`, which fails the build if any main/test source or resource file is not valid UTF-8 or contains the replacement character. The `runServer` (26.3) and `runServer264` (26.4) tasks start local/dev test servers only — they are not CI and are not Paper 1.21.11 end-to-end proof. The automated suite covers the decision engine, Mojang lookup/session parsing, cache/rate-budget behavior, and SQLite persistence.
+On Linux/macOS use `./gradlew build` / `./gradlew test` / `./gradlew check` etc. The jar is written to `build/libs/login-core-<version>.jar` (`<version>` from `gradle.properties`); nothing is shaded (SQLite arrives via `plugin.yml libraries:`). `check` depends on `checkSourceEncoding`, which fails the build if any main/test source or resource file is not valid UTF-8 or contains the replacement character. The `runServer` (26.3) and `runServer264` (26.4) tasks start local/dev test servers only — they are not CI and are not Paper 1.21.11 end-to-end proof. The automated suite covers the decision engine, Mojang lookup/session parsing, cache/rate-budget behavior, and SQLite persistence.
 
 ## Documentation
 
@@ -179,7 +179,11 @@ Project layout:
 
 ### Known limitations
 
-Automated verification for the hardening pass is recorded in [docs/reports/2026-11-27-hardening-verification.md](./docs/reports/2026-11-27-hardening-verification.md). The **premium-client handshake was verified live on the Leaf 26.3 dev lane** (see [docs/DEVIATIONS.md](./docs/DEVIATIONS.md)); **live Paper 1.21.11 end-to-end testing remains unverified** (no local 1.21.11 server; the pinned 26.3 `runServer` / 26.4 `runServer264` lanes are local/dev test servers only). PacketEvents **2.15.0 is the tested version; `plugin.yml` enforces no version floor** (`softdepend` has no version mechanism) — pin PacketEvents 2.15.0 yourself. Paper profile propagation and compatibility with UUID-keyed plugins are likewise not covered by automated tests. See [docs/SPIKE_RESULTS.md](./docs/SPIKE_RESULTS.md) and [docs/DEVIATIONS.md](./docs/DEVIATIONS.md).
+Automated verification for the hardening pass is recorded in [docs/reports/2026-11-27-hardening-verification.md](./docs/reports/2026-11-27-hardening-verification.md). The **premium-client handshake was verified live on the Leaf 26.3 dev lane** (see [docs/DEVIATIONS.md](./docs/DEVIATIONS.md)); **live Paper 1.21.11 end-to-end testing remains unverified** (no local 1.21.11 server; the floating 26.3 `runServer` / 26.4 `runServer264` lanes are local/dev test servers only). PacketEvents **2.15.0 is the tested version; `plugin.yml` enforces no version floor** (`softdepend` has no version mechanism) — pin PacketEvents 2.15.0 yourself. Server baselines: compile floor is the timestamped `paperApiVersion=1.21.11-R0.1-20260511.115010-91` and the test lane is `paperTestApiVersion=26.3.build.200-stable` (both in `gradle.properties`), while the local `runServer` (26.3) / `runServer264` (26.4) lanes float to the latest patch build of their Minecraft version at download time and are not pinned; the jar's `MANIFEST.MF` `Git-Sha` attribute stamps the code commit. The fresh-machine JDK 25 toolchain auto-provisions via the foojay resolver plugin in `settings.gradle.kts`. Paper profile propagation and compatibility with UUID-keyed plugins are likewise not covered by automated tests. See [docs/SPIKE_RESULTS.md](./docs/SPIKE_RESULTS.md) and [docs/DEVIATIONS.md](./docs/DEVIATIONS.md).
+
+- **Secure (signed) chat and profile UUIDs:** signed chat is bound to the UUID the client authenticated with. If LoginCore assigns a different profile UUID — premium clients with `use-premium-uuid: false`, or premium-launcher clients when PacketEvents verification is unavailable so the join is treated as cracked — Paper can reject the chat-session update ("Chat disabled due to broken chain"); signing clients then cannot chat, and reconnecting does not help in these deterministic cases.
+- To align the profile UUID with the authenticated UUID, install PacketEvents (so premium joins verify) and use `use-premium-uuid: true` (the default), noting the offline-UUID player-data orphaning trade-off described under [Premium UUID mode](#premium-uuid-mode) when flipping it.
+- `enforce-secure-profile: false` in `server.properties` prevents the related kicks and lets unsigned clients chat, but does not repair a signing client's broken chain.
 
 ## Contributing
 

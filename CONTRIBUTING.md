@@ -11,7 +11,7 @@
 .\gradlew.bat check
 ```
 
-`build` depends on `shadowJar` and `check`; the shaded jar is written to `build/libs/login-core-<version>.jar` (`<version>` from `gradle.properties`, `login-core` from `rootProject.name` in `settings.gradle.kts`). The plain `jar` task is disabled. `check` also runs the `checkSourceEncoding` guard (every main/test source and resource file must be valid UTF-8), so keep sources UTF-8.
+`build` depends on `jar` and `check`; the jar (nothing is shaded — SQLite arrives via `plugin.yml libraries:`) is written to `build/libs/login-core-<version>.jar` (`<version>` from `gradle.properties`, `login-core` from `rootProject.name` in `settings.gradle.kts`). `check` also runs the `checkSourceEncoding` guard (every main/test source and resource file must be valid UTF-8), so keep sources UTF-8.
 
 ## Test lanes
 

@@ -112,7 +112,7 @@ public final class LoginCore extends JavaPlugin {
         try {
             candidate = Settings.from(getConfig(), getDataFolder().toPath(), getLogger());
         } catch (IllegalArgumentException ex) {
-            getLogger().warning("Reload refused, invalid configuration: " + ex.getMessage());
+            getLogger().log(Level.WARNING, "Reload refused, invalid configuration", ex);
             return new ReloadOutcome(false, List.of(), ex.getMessage());
         }
         List<String> restartOnly = Settings.restartOnlyChanges(current, candidate);
@@ -141,11 +141,11 @@ public final class LoginCore extends JavaPlugin {
                         line + "\n", java.nio.charset.StandardCharsets.UTF_8,
                         java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
                 } catch (IOException ex) {
-                    getLogger().warning("Could not write admin audit log: " + ex.getMessage());
+                    getLogger().log(Level.WARNING, "Could not write admin audit log", ex);
                 }
             });
         } catch (RuntimeException ex) {
-            getLogger().warning("Could not queue admin audit write: " + ex.getMessage());
+            getLogger().log(Level.WARNING, "Could not queue admin audit write", ex);
         }
     }
 
@@ -265,7 +265,7 @@ public final class LoginCore extends JavaPlugin {
         try {
             migrateLegacyDataFolder(getDataFolder().toPath(), getLogger());
         } catch (IOException | RuntimeException ex) {
-            getLogger().severe("login-core could not migrate legacy AuthMe data: " + ex.getMessage());
+            getLogger().log(Level.SEVERE, "login-core could not migrate legacy AuthMe data", ex);
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
@@ -273,7 +273,7 @@ public final class LoginCore extends JavaPlugin {
         try {
             prepareConfiguration();
         } catch (IOException | RuntimeException ex) {
-            getLogger().severe("login-core could not prepare configuration: " + ex.getMessage());
+            getLogger().log(Level.SEVERE, "login-core could not prepare configuration", ex);
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
@@ -365,13 +365,13 @@ public final class LoginCore extends JavaPlugin {
                 if (sessionStore != null) {
                     sessionStore.purge(System.currentTimeMillis()).whenComplete((purged, error) -> {
                         if (error != null) {
-                            getLogger().warning("Session purge failed: " + error.getMessage());
+                            getLogger().log(Level.WARNING, "Session purge failed", error);
                         }
                     });
                 }
                 storage.purgeRestoreTokens(System.currentTimeMillis()).whenComplete((purged, error) -> {
                     if (error != null) {
-                        getLogger().warning("Restore token purge failed: " + error.getMessage());
+                        getLogger().log(Level.WARNING, "Restore token purge failed", error);
                     }
                 });
             }, cleanupSeconds * 20L, cleanupSeconds * 20L);
@@ -427,10 +427,10 @@ public final class LoginCore extends JavaPlugin {
             logPremiumAvailability(getLogger(), getSettings().mode(),
                 premiumSupport != null && premiumSupport.available());
         } catch (SQLException | IOException ex) {
-            getLogger().severe("login-core could not initialize required storage or encryption: " + ex.getMessage());
+            getLogger().log(Level.SEVERE, "login-core could not initialize required storage or encryption", ex);
             getServer().getPluginManager().disablePlugin(this);
         } catch (RuntimeException ex) {
-            getLogger().severe("login-core initialization failed: " + ex.getMessage());
+            getLogger().log(Level.SEVERE, "login-core initialization failed", ex);
             getServer().getPluginManager().disablePlugin(this);
         }
     }
@@ -515,29 +515,11 @@ public final class LoginCore extends JavaPlugin {
         getLogger().info("login-core shut down.");
     }
 
-    /** Parses {@code 7d}/{@code 168h}/{@code 30m}/{@code 45s} (or plain days); falls back to 7d. */
-    static Duration parseCookieTtl(String value) {
-        if (value == null || value.isBlank()) {
-            return Duration.ofDays(7);
-        }
-        String v = value.trim().toLowerCase(java.util.Locale.ROOT);
-        try {
-            if (v.endsWith("d")) return Duration.ofDays(Long.parseLong(v.substring(0, v.length() - 1)));
-            if (v.endsWith("h")) return Duration.ofHours(Long.parseLong(v.substring(0, v.length() - 1)));
-            if (v.endsWith("m")) return Duration.ofMinutes(Long.parseLong(v.substring(0, v.length() - 1)));
-            if (v.endsWith("s")) return Duration.ofSeconds(Long.parseLong(v.substring(0, v.length() - 1)));
-            return Duration.ofDays(Long.parseLong(v));
-        } catch (NumberFormatException ex) {
-            return Duration.ofDays(7);
-        }
-    }
-
     private void installPasswordLogFilter() {
         try {
             passwordLogFilter = PasswordCommandLogFilter.install(getLogger());
         } catch (LinkageError | RuntimeException ex) {
-            getLogger().warning("Could not install the password log filter (log4j-core unavailable?): "
-                + ex.getMessage());
+            getLogger().log(Level.WARNING, "Could not install the password log filter (log4j-core unavailable?)", ex);
         }
     }
 
@@ -557,7 +539,7 @@ public final class LoginCore extends JavaPlugin {
         try {
             candidate = Settings.from(getConfig(), getDataFolder().toPath(), getLogger());
         } catch (IllegalArgumentException ex) {
-            getLogger().severe(ex.getMessage());
+            getLogger().log(Level.SEVERE, "login-core configuration is invalid", ex);
             return false;
         }
         settings = candidate;

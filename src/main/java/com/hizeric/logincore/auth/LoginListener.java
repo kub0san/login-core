@@ -1,6 +1,7 @@
 package com.hizeric.logincore.auth;
 
 import com.hizeric.logincore.bedrock.BedrockSupport;
+import com.hizeric.logincore.command.InputSanitizer;
 import com.hizeric.logincore.events.LoginEvent;
 import com.hizeric.logincore.events.RegisterEvent;
 import com.hizeric.logincore.mojang.MojangClient;
@@ -13,6 +14,10 @@ import com.hizeric.logincore.session.SessionStore;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.session.VerifiedSessions.VerifiedSession;
 import com.hizeric.logincore.storage.Storage;
+import io.papermc.paper.connection.PlayerConfigurationConnection;
+import io.papermc.paper.connection.PlayerConnection;
+import io.papermc.paper.connection.PlayerLoginConnection;
+import io.papermc.paper.event.connection.PlayerConnectionValidateLoginEvent;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.BanList;
@@ -22,11 +27,12 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
-import org.bukkit.event.player.PlayerLoginEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.plugin.Plugin;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Locale;
@@ -40,6 +46,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.logging.Level;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -60,7 +67,7 @@ public final class LoginListener implements Listener {
     private final Consumer<Runnable> onMain;
     private static final long PENDING_REGISTRATION_TTL_MILLIS = 60_000L;
 
-    // Registration is committed at pre-login; only an event marker survives to PlayerLoginEvent.
+    // Registration is committed at pre-login; only an event marker survives to join/validate.
     // Key (name@ip) -> account_token minted at row creation ("" when the seam created no row),
     // so a rejected join can delete exactly the row this attempt created.
     private final Map<String, String> pendingRegistrations = new ConcurrentHashMap<>();
@@ -179,13 +186,17 @@ public final class LoginListener implements Listener {
         this.onlinePlayerLookup = bukkitOnlinePlayerLookup(plugin);
     }
 
+    /** Sanitizes an attacker-controlled pre-login name before it reaches a log line. */
+    private static String logName(String name) {
+        return InputSanitizer.sanitizeForLog(name);
+    }
+
     private static Function<String, Player> bukkitOnlinePlayerLookup(Plugin plugin) {
         return name -> {
             try {
                 return Bukkit.getPlayerExact(name);
             } catch (RuntimeException ex) {
-                plugin.getLogger().fine("Could not look up an online squatter for " + name
-                    + ": " + ex.getMessage());
+                plugin.getLogger().log(Level.FINE, "Could not look up an online squatter for " + logName(name), ex);
                 return null;
             }
         };
@@ -226,9 +237,9 @@ public final class LoginListener implements Listener {
      * <p>
      * LuckPerms loads (and caches) permission data from {@link AsyncPlayerPreLoginEvent} at
      * {@link EventPriority#LOW}, keyed by {@link AsyncPlayerPreLoginEvent#getUniqueId()}, and then
-     * looks the user up again by {@link org.bukkit.entity.Player#getUniqueId()} in
-     * {@link org.bukkit.event.player.PlayerLoginEvent}. Paper's event returns the UUID of the
-     * mutable player profile, so the profile must be replaced before LuckPerms runs, otherwise
+     * looks the user up again by {@link org.bukkit.entity.Player#getUniqueId()} when the player
+     * actually joins. Paper's join returns the UUID of the mutable player profile, so the profile
+     * must be replaced before LuckPerms runs, otherwise
      * permissions are pre-loaded under the offline UUID while the player joins with the Mojang
      * UUID and LuckPerms denies the login ("data was not loaded during the pre-login stage").
      */
@@ -239,8 +250,8 @@ public final class LoginListener implements Listener {
         try {
             resolveLoginProfile(event);
         } catch (RuntimeException ex) {
-            plugin.getLogger().severe("Could not resolve the login profile for " + event.getName()
-                + "; refusing login: " + ex.getMessage());
+            plugin.getLogger().log(Level.SEVERE, "Could not resolve the login profile for "
+                + logName(event.getName()) + "; refusing login", ex);
             try {
                 event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("identity-conflict"));
             } catch (RuntimeException ignored) {
@@ -298,13 +309,13 @@ public final class LoginListener implements Listener {
             }
             resolved = await(storage.resolveOfflineIdentity(event.getName(), original));
         } catch (CompletionException | RejectedExecutionException | IllegalStateException ex) {
-            plugin.getLogger().severe("Offline identity resolution failed for " + event.getName()
-                + ": " + ex.getMessage());
+            plugin.getLogger().log(Level.SEVERE, "Offline identity resolution failed for "
+                + logName(event.getName()), ex);
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("identity-conflict"));
             return;
         }
         if (resolved.status() == Storage.OfflineResolveStatus.CONFLICT || resolved.stableUuid().isEmpty()) {
-            plugin.getLogger().warning("Offline identity conflict for " + event.getName() + "; refusing login");
+            plugin.getLogger().warning("Offline identity conflict for " + logName(event.getName()) + "; refusing login");
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("identity-conflict"));
             return;
         }
@@ -394,7 +405,7 @@ public final class LoginListener implements Listener {
             // Single transactional commit, on the async pre-login thread: never on the main thread.
             CommitResult result = commitIdentity(session, event.getUniqueId());
             if (result == CommitResult.CONFLICT) {
-                plugin.getLogger().severe("Premium identity for " + session.name()
+                plugin.getLogger().severe("Premium identity for " + logName(session.name())
                     + " could not be persisted; refusing to grant access.");
                 authState.logout(event.getUniqueId());
                 event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("account-conflict"));
@@ -411,7 +422,7 @@ public final class LoginListener implements Listener {
                     return;
                 }
                 if (!register.test(event.getName(), randomPassword())) {
-                    plugin.getLogger().severe("Could not prepare the account for " + event.getName());
+                    plugin.getLogger().severe("Could not prepare the account for " + logName(event.getName()));
                     authState.logout(event.getUniqueId());
                     event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("account-conflict"));
                     return;
@@ -428,15 +439,15 @@ public final class LoginListener implements Listener {
                 try {
                     token = await(storage.authmeToken(event.getName())).orElse("");
                 } catch (CompletionException | RejectedExecutionException ex) {
-                    plugin.getLogger().warning("Could not read the created account token for "
-                        + event.getName() + ": " + ex.getMessage());
+                    plugin.getLogger().log(Level.WARNING, "Could not read the created account token for "
+                        + logName(event.getName()), ex);
                 }
                 pendingRegistrations.put(key, token);
                 pendingRegistrationCreatedAt.put(key, System.currentTimeMillis());
             }
         } catch (RuntimeException ex) {
-            plugin.getLogger().severe("Login verification rejected the verified login for "
-                + event.getName() + ": " + ex.getMessage());
+            plugin.getLogger().log(Level.SEVERE, "Login verification rejected the verified login for "
+                + logName(event.getName()), ex);
             // A pre-login kick gets no PlayerQuitEvent, so clear any authentication set before the failure.
             authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
@@ -496,8 +507,8 @@ public final class LoginListener implements Listener {
             }
             return false;
         } catch (RuntimeException ex) {
-            plugin.getLogger().warning("IP session restore failed for " + event.getName()
-                + "; refusing session grant: " + ex.getMessage());
+            plugin.getLogger().log(Level.WARNING, "IP session restore failed for "
+                + logName(event.getName()) + "; refusing session grant", ex);
             authState.logout(event.getUniqueId());
             return false;
         }
@@ -518,8 +529,8 @@ public final class LoginListener implements Listener {
             try {
                 return lookupDuplicate(event.getName());
             } catch (RuntimeException ex) {
-                plugin.getLogger().fine("Could not check for an online duplicate of " + event.getName()
-                    + ": " + ex.getMessage());
+                plugin.getLogger().log(Level.FINE, "Could not check for an online duplicate of "
+                    + logName(event.getName()), ex);
                 return false;
             }
         }
@@ -535,12 +546,12 @@ public final class LoginListener implements Listener {
             return result.get(1, TimeUnit.SECONDS);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            plugin.getLogger().fine("Duplicate check interrupted for " + event.getName()
-                + "; failing open");
+            plugin.getLogger().log(Level.FINE, "Duplicate check interrupted for "
+                + logName(event.getName()) + "; failing open", ex);
             return false;
         } catch (ExecutionException | TimeoutException | RuntimeException ex) {
-            plugin.getLogger().fine("Could not check for an online duplicate of " + event.getName()
-                + ": " + ex.getMessage());
+            plugin.getLogger().log(Level.FINE, "Could not check for an online duplicate of "
+                + logName(event.getName()), ex);
             return false;
         }
     }
@@ -582,7 +593,7 @@ public final class LoginListener implements Listener {
         if (verification.status() != MojangClient.SessionStatus.VERIFIED
             || verification.uuid() == null
             || verification.canonicalName() == null || verification.canonicalName().isBlank()) {
-            plugin.getLogger().warning("Refusing identity commit for " + session.name()
+            plugin.getLogger().warning("Refusing identity commit for " + logName(session.name())
                 + ": Mojang session is not verified");
             return CommitResult.CONFLICT;
         }
@@ -595,20 +606,21 @@ public final class LoginListener implements Listener {
                     if (!migrationEnabled) {
                         // Fail closed when eviction (and therefore reclaim) is off: no rename commit.
                         plugin.getLogger().warning("Premium rename migration is disabled; refusing "
-                            + oldName + " -> " + session.name());
+                            + logName(oldName) + " -> " + logName(session.name()));
                         return CommitResult.CONFLICT;
                     }
                     String newToken = UUID.randomUUID().toString();
                     Storage.RenameMigrationResult migrated = await(storage.migratePremiumRename(
                         oldName, session.name(), mojangUuid, newToken));
                     if (migrated != Storage.RenameMigrationResult.COMMITTED) {
-                        plugin.getLogger().severe("Premium rename " + oldName + " -> " + session.name()
+                        plugin.getLogger().severe("Premium rename " + logName(oldName)
+                            + " -> " + logName(session.name())
                             + " could not be persisted; refusing to grant access.");
                         return CommitResult.CONFLICT;
                     }
                     // Free the squatted name only now that the migration committed.
                     evictOnlineSquatter(session.name(), callerUuid);
-                    plugin.getLogger().info("Migrated premium identity " + oldName + " -> " + session.name());
+                    plugin.getLogger().info("Migrated premium identity " + logName(oldName) + " -> " + logName(session.name()));
                     return CommitResult.MIGRATED;
                 }
             }
@@ -632,8 +644,8 @@ public final class LoginListener implements Listener {
             try {
                 squatter = onlinePlayerLookup.apply(name);
             } catch (RuntimeException ex) {
-                plugin.getLogger().warning("Could not look up an online squatter for " + name
-                    + ": " + ex.getMessage());
+                plugin.getLogger().log(Level.WARNING, "Could not look up an online squatter for "
+                    + logName(name), ex);
                 return;
             }
             if (squatter == null) {
@@ -654,17 +666,17 @@ public final class LoginListener implements Listener {
                 verifiedSessions.consume(name, address);
                 authState.logout(squatter);
                 squatter.kick(message("account-conflict"));
-                plugin.getLogger().info("Evicted online squatter holding the name " + name);
+                plugin.getLogger().info("Evicted online squatter holding the name " + logName(name));
             } catch (RuntimeException ex) {
-                plugin.getLogger().warning("Could not cancel in-flight auth for online squatter " + name
-                    + ": " + ex.getMessage());
+                plugin.getLogger().log(Level.WARNING, "Could not cancel in-flight auth for online squatter "
+                    + logName(name), ex);
             }
         });
     }
 
     /**
      * Sweeps pending-registration markers older than 60s (a connection that dropped before
-     * PlayerLoginEvent never consumes its marker) and deletes the token-matched orphan rows.
+     * join never consumes its marker) and deletes the token-matched orphan rows.
      * Runs on the async rate-cleanup task; never blocks the caller on storage.
      */
     public void sweepStalePendingRegistrations() {
@@ -684,8 +696,8 @@ public final class LoginListener implements Listener {
             String name = key.substring(0, key.indexOf('@'));
             storage.deleteAccountIfToken(name, token).whenComplete((deleted, error) -> {
                 if (error != null) {
-                    plugin.getLogger().warning("Could not sweep orphaned pending registration for "
-                        + name + ": " + error.getMessage());
+                    plugin.getLogger().log(Level.WARNING, "Could not sweep orphaned pending registration for "
+                        + logName(name), error);
                 }
             });
         }
@@ -693,36 +705,40 @@ public final class LoginListener implements Listener {
 
     /**
      * Registration and its database waits already ran on the async pre-login worker; this handler
-     * only consumes the event marker on the main thread. A rejected join must leave no marker and
-     * no stale in-memory authentication behind.
+     * only consumes the event marker on the main thread. Runs at join — not at the legacy login
+     * event, where Paper's preliminary player has no live connection yet, so
+     * {@code Player.storeCookie} dereferences a null connection and fails (and a token minted
+     * before that failure churns a fresh one every join). At join the connection exists, so the
+     * cookie store works. HIGHEST preserves the old handler's late position: after
+     * {@code PreAuthRestrictionListener}'s LOWEST join handler has recorded the join and scheduled
+     * its (next-tick, unauthenticated-only) restore prompt, and before MONITOR join handlers.
+     * The marker branch is gated on authentication: a marker whose creating attempt never joined
+     * is stale by the time a different unauthenticated connection arrives, and must be discarded
+     * (and its orphan row deleted), never honoured as a registration.
      */
     @EventHandler(priority = EventPriority.HIGHEST)
-    public void onPlayerLogin(PlayerLoginEvent event) {
+    public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
         if (player == null) {
             return;
         }
         String name = player.getName();
-        // Consume the marker before the result check so a rejected join cannot leave a stale event.
-        String key = registrationKey(name, event.getAddress());
+        InetSocketAddress address = player.getAddress();
+        String key = registrationKey(name, address == null ? null : address.getAddress());
         String createdToken = pendingRegistrations.remove(key);
         pendingRegistrationCreatedAt.remove(key);
-        boolean registered = createdToken != null;
-        if (event.getResult() != PlayerLoginEvent.Result.ALLOWED) {
-            authState.logout(player.getUniqueId());
-            if (registered) {
-                // This attempt created the row at pre-login; the join was rejected, so delete
-                // exactly that row (token-matched) instead of orphaning the account.
-                storage.deleteAccountIfToken(name, createdToken).whenComplete((deleted, error) -> {
-                    if (error != null) {
-                        plugin.getLogger().warning("Could not delete orphaned account for rejected join "
-                            + name + ": " + error.getMessage());
-                    }
-                });
+        if (createdToken != null) {
+            if (!authState.isAuthenticated(player.getUniqueId())) {
+                // Stale marker: the attempt that created it disconnected before join (e.g.
+                // during configuration) and THIS join is a different, unauthenticated
+                // connection. It must not inherit the registration: no cookie (which would
+                // mint a token and replace the victim's live one) and no Register/Login
+                // events (downstream treats LoginEvent as the authenticated signal). The
+                // marker is already removed, so the sweep will never see it — delete the
+                // token-matched orphan row explicitly.
+                deleteTokenMatchedOrphan(name, createdToken);
+                return;
             }
-            return;
-        }
-        if (registered) {
             storeAccountCookie(player);
             plugin.getServer().getPluginManager().callEvent(new RegisterEvent(player));
             plugin.getServer().getPluginManager().callEvent(new LoginEvent(player));
@@ -735,6 +751,91 @@ public final class LoginListener implements Listener {
             storeAccountCookie(player);
             plugin.getServer().getPluginManager().callEvent(new LoginEvent(player));
         }
+    }
+
+    /**
+     * Rejected-branch counterpart of {@link #onPlayerJoin}: when Paper's login validation rejects
+     * a connection (ban/whitelist/full/...), delete exactly the account row this attempt created
+     * at pre-login. MONITOR and read-only: this handler never modifies the event. The event fires
+     * in both the login and configuration phases, and its connection is phase-specific
+     * ({@link PlayerLoginConnection} or {@link PlayerConfigurationConnection} since 1.21.7), which
+     * is where the profile name comes from — the marker key is built from the pre-login name and
+     * address, and the connection supplies the equivalents. If neither phase type (or no name) is
+     * available the marker cannot be derived and is left to
+     * {@link #sweepStalePendingRegistrations()}. When address resolution yields no usable IP
+     * (a non-INET address with a null client address), the computed registration key cannot match
+     * the marker and orphan cleanup likewise falls back to that sweep. A second fire is a no-op:
+     * the marker is gone.
+     */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onConnectionValidateLogin(PlayerConnectionValidateLoginEvent event) {
+        if (event.isAllowed()) {
+            return;
+        }
+        PlayerConnection connection = event.getConnection();
+        if (connection == null) {
+            return;
+        }
+        String name = null;
+        UUID uuid = null;
+        if (connection instanceof PlayerLoginConnection loginConnection) {
+            com.destroystokyo.paper.profile.PlayerProfile authenticated = loginConnection.getAuthenticatedProfile();
+            com.destroystokyo.paper.profile.PlayerProfile unsafe = loginConnection.getUnsafeProfile();
+            com.destroystokyo.paper.profile.PlayerProfile profile = authenticated != null ? authenticated : unsafe;
+            if (profile != null) {
+                name = profile.getName();
+            }
+            // Log out BOTH profile UUIDs this connection presented: under
+            // use-premium-uuid:false the pre-login grant is keyed by the stable UUID of the
+            // replaced profile, which may match either one rather than the authenticated
+            // (Mojang) UUID alone. Both belong to this attempt's connection, so both are safe.
+            if (authenticated != null && authenticated.getId() != null) {
+                authState.logout(authenticated.getId());
+            }
+            if (unsafe != null && unsafe.getId() != null) {
+                authState.logout(unsafe.getId());
+            }
+        } else if (connection instanceof PlayerConfigurationConnection configurationConnection) {
+            com.destroystokyo.paper.profile.PlayerProfile profile = configurationConnection.getProfile();
+            if (profile != null) {
+                name = profile.getName();
+                uuid = profile.getId();
+            }
+        }
+        if (uuid != null) {
+            authState.logout(uuid);
+        }
+        if (name == null || name.isBlank()) {
+            return;
+        }
+        SocketAddress socketAddress = connection.getAddress();
+        InetAddress ip = socketAddress instanceof InetSocketAddress inetSocketAddress
+            ? inetSocketAddress.getAddress() : null;
+        if (ip == null && connection.getClientAddress() != null) {
+            ip = connection.getClientAddress().getAddress();
+        }
+        String key = registrationKey(name, ip);
+        String createdToken = pendingRegistrations.remove(key);
+        pendingRegistrationCreatedAt.remove(key);
+        if (createdToken == null || createdToken.isBlank()) {
+            return;
+        }
+        // This attempt created the row at pre-login; the join was rejected, so delete exactly
+        // that row (token-matched) instead of orphaning the account.
+        deleteTokenMatchedOrphan(name, createdToken);
+    }
+
+    /** Deletes exactly the account row minted with {@code token}; a blank token deletes nothing. */
+    private void deleteTokenMatchedOrphan(String name, String token) {
+        if (token == null || token.isBlank()) {
+            return;
+        }
+        storage.deleteAccountIfToken(name, token).whenComplete((deleted, error) -> {
+            if (error != null) {
+                plugin.getLogger().log(Level.WARNING, "Could not delete orphaned account for "
+                    + logName(name), error);
+            }
+        });
     }
 
     /**
@@ -764,7 +865,7 @@ public final class LoginListener implements Listener {
             result = CommitResult.CONFLICT;
         }
         if (result != CommitResult.COMMITTED && result != CommitResult.MIGRATED) {
-            plugin.getLogger().severe("Premium identity for " + session.name()
+            plugin.getLogger().severe("Premium identity for " + logName(session.name())
                 + " could not be persisted after password login; refusing to release.");
             onMain.accept(() -> player.kick(message("account-conflict")));
             onMain.accept(() -> authState.logout(player.getUniqueId()));

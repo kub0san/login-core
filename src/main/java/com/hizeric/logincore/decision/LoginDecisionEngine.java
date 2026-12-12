@@ -10,14 +10,12 @@ public final class LoginDecisionEngine {
         PASS_THROUGH,
         DISCONNECT_NAME_RESERVED,
         HANDSHAKE_REQUIRED,
-        KICK_VERIFY_FAILED,
-        KICK_ACCOUNT_CONFLICT
+        KICK_VERIFY_FAILED
     }
 
     public enum PostVerifyAction {
         REGISTER_AND_AUTO_LOGIN,
         AUTO_LOGIN,
-        LINK_AND_AUTO_LOGIN,
         REQUIRE_PASSWORD_ONCE,
         DENY,
         VERIFY_FAILED,

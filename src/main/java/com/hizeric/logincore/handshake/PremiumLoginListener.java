@@ -14,6 +14,7 @@ import com.github.retrooper.packetevents.wrapper.login.server.WrapperLoginServer
 import io.netty.channel.Channel;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import com.hizeric.logincore.bedrock.BedrockSettings;
+import com.hizeric.logincore.command.InputSanitizer;
 import com.hizeric.logincore.bedrock.BedrockSupport;
 import com.hizeric.logincore.decision.LoginDecisionEngine;
 import com.hizeric.logincore.mojang.LookupResult;
@@ -47,6 +48,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
 import java.util.regex.Pattern;
 
 public final class PremiumLoginListener extends PacketListenerAbstract implements Listener {
@@ -125,6 +127,11 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         this.bedrockSettings = bedrockSettings != null ? bedrockSettings : BedrockSettings.disabled();
     }
 
+    /** Sanitizes a login name before it reaches a log line (defense in depth behind VALID_NAME). */
+    private static String logName(String name) {
+        return InputSanitizer.sanitizeForLog(name);
+    }
+
     @Override
     public void onPacketReceive(PacketReceiveEvent event) {
         if (event.getConnectionState() != ConnectionState.LOGIN) {
@@ -154,7 +161,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         if (bedrockLoginAccepted(bedrock, bedrockSettings, packet.getPlayerUUID().orElse(null), name,
                 remoteIp(event))) {
             if (debug) {
-                plugin.getLogger().info("Accepted Bedrock login for " + name + " via Floodgate bypass");
+                plugin.getLogger().info("Accepted Bedrock login for " + logName(name) + " via Floodgate bypass");
             }
             return;
         }
@@ -212,7 +219,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
                 }, workers)
                 .whenComplete((context, error) -> handleLookupCompletion(attempt, context, error));
         } catch (RejectedExecutionException ex) {
-            plugin.getLogger().warning("Login worker queue is full; rejecting connection for " + name);
+            plugin.getLogger().log(Level.WARNING, "Login worker queue is full; rejecting connection for " + logName(name), ex);
             disconnect(attempt, "throttled");
         }
     }
@@ -318,7 +325,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         LoginDecisionEngine.Decision decision = LoginDecisionEngine.decide(input);
 
         if (isShadowMode()) {
-            plugin.getLogger().info("SHADOW login decision for " + attempt.name + ": "
+            plugin.getLogger().info("SHADOW login decision for " + logName(attempt.name) + ": "
                 + decision + " (" + context.lookupResult.type() + ")");
             reinjectOriginal(attempt);
             return;
@@ -327,7 +334,6 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             case PASS_THROUGH -> persistOfflineClassification(attempt,
                 LoginDecisionEngine.shouldClassifyOffline(decision, context.lookupResult, link.isPresent()));
             case DISCONNECT_NAME_RESERVED -> disconnect(attempt, "name-reserved");
-            case KICK_ACCOUNT_CONFLICT -> disconnect(attempt, "account-conflict");
             case KICK_VERIFY_FAILED -> disconnect(attempt, "lookup-unavailable");
             case HANDSHAKE_REQUIRED -> beginHandshake(attempt, context, link);
         }
@@ -374,7 +380,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             attempt.user.sendPacket(new WrapperLoginServerEncryptionRequest(
                 "", encryptionKeys.keyPair().getPublic(), attempt.token, true));
         } catch (RuntimeException ex) {
-            plugin.getLogger().warning("Could not send encryption request for " + attempt.name + ": " + ex.getMessage());
+            plugin.getLogger().log(Level.WARNING, "Could not send encryption request for " + logName(attempt.name), ex);
             disconnect(attempt, "verify-failed");
         }
     }
@@ -389,7 +395,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
                 user.sendPacket(new WrapperLoginServerDisconnect(message("invalid-name")));
                 sent = true;
             } catch (RuntimeException ex) {
-                plugin.getLogger().warning("Could not send login disconnect for an invalid name: " + ex.getMessage());
+                plugin.getLogger().log(Level.WARNING, "Could not send login disconnect for an invalid name", ex);
             }
         }
         if (channel != null) {
@@ -400,7 +406,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
                     channel.close();
                 }
             } catch (RuntimeException ex) {
-                plugin.getLogger().warning("Could not close the connection for an invalid name: " + ex.getMessage());
+                plugin.getLogger().log(Level.WARNING, "Could not close the connection for an invalid name", ex);
             }
         }
     }
@@ -429,8 +435,8 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             encryptedSharedSecret = response.getEncryptedSharedSecret();
             encryptedVerifyToken = response.getEncryptedVerifyToken().orElse(null);
         } catch (RuntimeException ex) {
-            plugin.getLogger().warning("Login encryption response could not be read for "
-                + attempt.name + ": " + ex.getMessage());
+            plugin.getLogger().log(Level.WARNING, "Login encryption response could not be read for "
+                + logName(attempt.name), ex);
             disconnect(attempt, "verify-failed");
             return;
         }
@@ -465,7 +471,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
                 .toCompletableFuture()
                 .whenComplete((result, error) -> handleSessionCompletion(attempt, result, error));
         } catch (Exception ex) {
-            plugin.getLogger().warning("Login encryption verification failed for " + attempt.name + ": " + ex.getMessage());
+            plugin.getLogger().log(Level.WARNING, "Login encryption verification failed for " + logName(attempt.name), ex);
             disconnect(attempt, "verify-failed");
         }
     }
@@ -521,12 +527,13 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         boolean shouldRegister = action == LoginDecisionEngine.PostVerifyAction.REGISTER_AND_AUTO_LOGIN;
         boolean requirePasswordOnce = action == LoginDecisionEngine.PostVerifyAction.REQUIRE_PASSWORD_ONCE;
         boolean autoLogin = !requirePasswordOnce;
-        String source = shouldRegister || action == LoginDecisionEngine.PostVerifyAction.LINK_AND_AUTO_LOGIN
-            ? "AUTO" : "PASSWORD_ONCE";
+        String source = shouldRegister ? "AUTO" : "PASSWORD_ONCE";
         if (!verifiedSessions.put(new VerifiedSession(attempt.connectionId, attempt.name, attempt.remoteIp, result,
             attempt.link, attempt.registeredBeforeLogin, shouldRegister, requirePasswordOnce, autoLogin, source))) {
-            plugin.getLogger().warning("Refused a second verified session for " + attempt.name + " from "
-                + attempt.remoteIp + "; a live session already exists.");
+            plugin.getLogger().warning("Refused a second verified session for " + logName(attempt.name)
+                + "; a live session already exists.");
+            plugin.getLogger().fine("Refused a second verified session for " + logName(attempt.name)
+                + " from " + attempt.remoteIp + ".");
             disconnect(attempt, "throttled");
             return;
         }
@@ -544,7 +551,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             attempt.uuidHint
         ));
         if (debug) {
-            plugin.getLogger().info("Verified premium session for " + attempt.name + " (UUID " + result.uuid() + ")");
+            plugin.getLogger().info("Verified premium session for " + logName(attempt.name) + " (UUID " + result.uuid() + ")");
         }
     }
 
@@ -577,7 +584,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
     private void handleLookupFailure(Attempt attempt, Throwable error) {
         Throwable cause = error instanceof CompletionException && error.getCause() != null
             ? error.getCause() : error;
-        plugin.getLogger().warning("Login processing failed for " + attempt.name + ": " + cause.getMessage());
+        plugin.getLogger().log(Level.WARNING, "Login processing failed for " + logName(attempt.name), cause);
         // SHADOW passes Mojang-origin uncertainty through, but a storage failure is not a
         // Mojang verdict: admitting the login would let cracked logins claim premium
         // names during a DB outage, so storage-origin errors fail closed even in SHADOW (#40).
@@ -628,7 +635,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             attempt.user.sendPacket(new WrapperLoginServerDisconnect(message(messageKey)));
             attempt.channel.eventLoop().schedule(() -> attempt.channel.close(), 250, TimeUnit.MILLISECONDS);
         } catch (RuntimeException ex) {
-            plugin.getLogger().warning("Could not send login disconnect for " + attempt.name + ": " + ex.getMessage());
+            plugin.getLogger().log(Level.WARNING, "Could not send login disconnect for " + logName(attempt.name), ex);
             attempt.channel.close();
         }
         verifiedSessions.remove(attempt.connectionId);
@@ -760,18 +767,18 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
                 // close() fires closeFuture, whose listener calls release(connectionId, true)
                 // on the event loop. verifiedSessions is therefore only touched off-thread by
                 // that listener's own thread-safe map, never by this fallback path.
-                plugin.getLogger().warning("Could not schedule connection cleanup for "
-                    + attempt.name + "; closing channel instead: " + ex.getMessage());
+                plugin.getLogger().log(Level.WARNING, "Could not schedule connection cleanup for "
+                    + logName(attempt.name) + "; closing channel instead", ex);
                 try {
                     attempt.channel.close();
                 } catch (RuntimeException closeError) {
-                    plugin.getLogger().warning("Could not close channel for "
-                        + attempt.name + ": " + closeError.getMessage());
+                    plugin.getLogger().log(Level.WARNING, "Could not close channel for "
+                        + logName(attempt.name), closeError);
                 }
             } catch (RuntimeException ex) {
                 // One bad attempt must never abort shutdown of the remaining connections.
-                plugin.getLogger().warning("Connection cleanup failed for "
-                    + attempt.name + ": " + ex.getMessage());
+                plugin.getLogger().log(Level.WARNING, "Connection cleanup failed for "
+                    + logName(attempt.name), ex);
             }
         }
     }
@@ -780,7 +787,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         try {
             return UUID.fromString(value);
         } catch (IllegalArgumentException ex) {
-            plugin.getLogger().warning("Ignoring invalid stored premium UUID for " + attempt.name);
+            plugin.getLogger().log(Level.WARNING, "Ignoring invalid stored premium UUID for " + logName(attempt.name), ex);
             return null;
         }
     }

@@ -171,6 +171,53 @@ class PremiumSessionVerificationTest {
     }
 
     @Test
+    void secondVerifiedSessionLogsIpBelowWarning() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("second-session-ip.db"))) {
+            TestPlugin plugin = TestPlugin.create();
+            VerifiedSessions sessions = new VerifiedSessions();
+            assertTrue(sessions.put(new VerifiedSessions.VerifiedSession("first:1", NAME, IP,
+                MojangClient.SessionResult.verified(PREMIUM_UUID, NAME), java.util.Optional.empty(),
+                false, false, false, true, "AUTO")));
+            PremiumLoginListener listener = new PremiumLoginListener(plugin, storage,
+                sessions, null, null, null, new LoginMetrics());
+            EmbeddedChannel channel = new EmbeddedChannel();
+            Object attempt = newAttempt("second:1", "second-channel", channel, PREMIUM_UUID);
+            setField(attempt, "phase", LoginFlowState.SESSION_CHECK_PENDING);
+            setField(attempt, "expectedUuid", PREMIUM_UUID);
+            attempts(listener).put("second-channel", attempt);
+
+            List<LogRecord> records = new CopyOnWriteArrayList<>();
+            Handler capture = new Handler() {
+                @Override public void publish(LogRecord record) { records.add(record); }
+                @Override public void flush() { }
+                @Override public void close() { }
+            };
+            plugin.getLogger().addHandler(capture);
+            Level previousLevel = plugin.getLogger().getLevel();
+            plugin.getLogger().setLevel(Level.ALL);
+            try {
+                invokeCompleteSessionVerification(listener, attempt,
+                    MojangClient.SessionResult.verified(PREMIUM_UUID, NAME));
+            } finally {
+                plugin.getLogger().setLevel(previousLevel);
+                plugin.getLogger().removeHandler(capture);
+            }
+
+            assertEquals(1, sessions.size(), "the second session must still be refused");
+            assertTrue(records.stream().noneMatch(record ->
+                    record.getLevel().intValue() >= Level.WARNING.intValue()
+                        && record.getMessage() != null && record.getMessage().contains(IP)),
+                "no WARNING+ record may carry the remote IP: " + records.stream()
+                    .map(LogRecord::getMessage).toList());
+            assertTrue(records.stream().anyMatch(record ->
+                    record.getLevel().intValue() < Level.INFO.intValue()
+                        && record.getMessage() != null && record.getMessage().contains(IP)),
+                "the IP belongs only on a below-INFO (fine) record: " + records.stream()
+                    .map(LogRecord::getMessage).toList());
+        }
+    }
+
+    @Test
     void nullCanonicalNameIsRejected() throws Exception {
         assertCanonicalNameMismatch(new MojangClient.SessionResult(
             MojangClient.SessionStatus.VERIFIED, PREMIUM_UUID, null, null));

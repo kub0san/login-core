@@ -25,6 +25,17 @@ class InputSanitizerTest {
     }
 
     @Test
+    void sanitizeForLogStripsControlCharsAndCapsLength() {
+        assertEquals("abcd", InputSanitizer.sanitizeForLog("a\r\nb\u0000c\u007fd"));
+        assertEquals("forgedline", InputSanitizer.sanitizeForLog("forged\nline"));
+        assertEquals("Notch_99", InputSanitizer.sanitizeForLog("Notch_99"));
+        assertEquals("", InputSanitizer.sanitizeForLog(null));
+        String longName = "x".repeat(200);
+        assertEquals(64, InputSanitizer.sanitizeForLog(longName).length());
+        assertFalse(InputSanitizer.hasControlChars(InputSanitizer.sanitizeForLog("a\u0001b\nc")));
+    }
+
+    @Test
     void acceptsOnlyShortMinecraftNames() {
         assertTrue(InputSanitizer.validName("Notch_99"));
         assertFalse(InputSanitizer.validName(""));

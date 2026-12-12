@@ -39,6 +39,9 @@ class AdminCommandTest {
                 case "sendMessage" -> {
                     if (args[0] instanceof String text) {
                         messages.add(text);
+                    } else if (args[0] instanceof net.kyori.adventure.text.Component component) {
+                        messages.add(net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer
+                            .plainText().serialize(component));
                     }
                     yield null;
                 }
@@ -440,6 +443,81 @@ class AdminCommandTest {
     // #10 premium path: commitPremiumIdentity writes classification+link only (no password
     // account row), so Registered:false with classification PREMIUM is correct by design and
     // never matches the reported OFFLINE symptom.
+    @Test
+    void summaryMessagesCarryNoLegacyColorCodes() {
+        AdminCommand command = new AdminCommand(TestPlugin.create(), null, null, null, null);
+        List<String> messages = new ArrayList<>();
+        assertTrue(command.onCommand(permittedSender(messages), null, "logincore", new String[0]));
+        assertTrue(messages.stream().noneMatch(m -> m.contains("§")), messages.toString());
+        assertTrue(messages.stream().anyMatch(m -> m.contains("Storage is unavailable")), messages.toString());
+    }
+
+    @Test
+    void summaryWithNullPluginReportsUnavailableInsteadOfStayingSilent() {
+        AdminCommand command = new AdminCommand(null, null, null, null, null);
+        List<String> messages = new ArrayList<>();
+        assertTrue(command.onCommand(permittedSender(messages), null, "logincore", new String[0]));
+        assertTrue(messages.stream().anyMatch(m -> m.contains("unavailable")), messages.toString());
+    }
+
+    @Test
+    void summaryReportsUnavailableMojangAndMetricsSeams() throws Exception {
+        MockBukkit.mock();
+        try (Storage storage = new Storage(temporaryDirectory.resolve("summary-null-seams.db"))) {
+            AdminCommand command = new AdminCommand(mockBukkitPlugin(), storage, null, null, null);
+            List<String> messages = new ArrayList<>();
+            assertTrue(command.onCommand(permittedSender(messages), null, "logincore", new String[0]));
+            awaitMessage(messages, "unavailable");
+            assertTrue(messages.stream().anyMatch(m -> m.contains("unavailable")), messages.toString());
+        } finally {
+            MockBukkit.unmock();
+        }
+    }
+
+    @Test
+    void statusOnShutdownWorkersDoesNotThrow() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("status-shutdown.db"))) {
+            java.util.concurrent.ExecutorService workers =
+                java.util.concurrent.Executors.newSingleThreadExecutor();
+            workers.shutdown();
+            AdminCommand command = new AdminCommand(TestPlugin.create(), storage,
+                new com.hizeric.logincore.mojang.MojangClient(), workers, null);
+            List<String> messages = new ArrayList<>();
+            assertTrue(command.onCommand(permittedSender(messages), null, "logincore",
+                new String[]{"status", "Notch"}));
+            assertTrue(messages.stream().anyMatch(m -> m.contains("busy")), messages.toString());
+        }
+    }
+
+    @Test
+    void sessionsAndJsonOnClosedStorageDoNotThrow() throws Exception {
+        Storage storage = new Storage(temporaryDirectory.resolve("closed-storage.db"));
+        storage.close();
+        AdminCommand command = new AdminCommand(TestPlugin.create(), storage, null, null, null,
+            new com.hizeric.logincore.session.SessionStore(storage), null, null);
+        List<String> messages = new ArrayList<>();
+        assertTrue(command.onCommand(permittedSender(messages), null, "logincore",
+            new String[]{"sessions", "Notch"}));
+        assertTrue(command.onCommand(permittedSender(messages), null, "logincore",
+            new String[]{"sessions", "revoke", "Notch"}));
+        assertTrue(command.onCommand(permittedSender(messages), null, "logincore",
+            new String[]{"status", "json"}));
+        assertTrue(command.onCommand(permittedSender(messages), null, "logincore", new String[0]));
+    }
+
+    @Test
+    void adminLookupBucketIsDistinctFromSharedUnknownBucket() {
+        assertFalse(com.hizeric.logincore.mojang.RateBudget.ADMIN_IP_BUCKET
+            .equals(com.hizeric.logincore.mojang.RateBudget.GLOBAL_IP_BUCKET));
+        var budget = new com.hizeric.logincore.mojang.RateBudget(400,
+            java.time.Duration.ofMinutes(10), 1, java.time.Duration.ofMinutes(1));
+        assertTrue(budget.tryConsumeForIp(com.hizeric.logincore.mojang.RateBudget.ADMIN_IP_BUCKET));
+        assertFalse(budget.tryConsumeForIp(com.hizeric.logincore.mojang.RateBudget.ADMIN_IP_BUCKET),
+            "admin lookups exhaust only their own per-IP bucket");
+        assertTrue(budget.tryConsumeForIp(null),
+            "admin lookups must not burn the shared __unknown__ per-IP bucket");
+    }
+
     @Test
     void premiumIdentityWithoutAccountRowReportsPremium() throws Exception {
         Path database = temporaryDirectory.resolve("premium-status.db");

@@ -4,6 +4,7 @@ import com.hizeric.logincore.auth.AuthService;
 import com.hizeric.logincore.bedrock.BedrockSettings;
 import com.hizeric.logincore.config.Settings;
 import com.hizeric.logincore.bedrock.BedrockSupport;
+import com.hizeric.logincore.command.InputSanitizer;
 import com.hizeric.logincore.events.LoginEvent;
 import com.hizeric.logincore.storage.Storage;
 import io.papermc.paper.event.player.AsyncChatEvent;
@@ -68,6 +69,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.logging.Level;
 
 /** Restricts players until they are authenticated. */
 public final class PreAuthRestrictionListener implements Listener {
@@ -163,7 +165,7 @@ public final class PreAuthRestrictionListener implements Listener {
             try {
                 event.joinMessage(null);
             } catch (RuntimeException ex) {
-                plugin.getLogger().fine("Could not hide join message: " + ex.getMessage());
+                plugin.getLogger().log(Level.FINE, "Could not hide join message", ex);
             }
         }
     }
@@ -190,7 +192,7 @@ public final class PreAuthRestrictionListener implements Listener {
                 task.run();
             }
         } catch (RuntimeException ex) {
-            plugin.getLogger().warning("Could not schedule account restore for " + name + ": " + ex.getMessage());
+            plugin.getLogger().log(Level.WARNING, "Could not schedule account restore for " + logName(name), ex);
         }
     }
 
@@ -221,10 +223,10 @@ public final class PreAuthRestrictionListener implements Listener {
                         return CompletableFuture.completedFuture(false);
                     }
                     if (result == Storage.RestoreResult.RESTORED) {
-                        plugin.getLogger().info("restored evicted account for " + name);
+                        plugin.getLogger().info("restored evicted account for " + logName(name));
                     } else if (result == Storage.RestoreResult.COLLISION) {
                         // Another account owns the name: keep the evicted row untouched.
-                        plugin.getLogger().warning("Account restore for " + name
+                        plugin.getLogger().warning("Account restore for " + logName(name)
                             + " collided; the archived account was kept.");
                     }
                     return storage.isRegistered(name);
@@ -234,11 +236,11 @@ public final class PreAuthRestrictionListener implements Listener {
                 .exceptionally(ex -> {
                     Throwable cause = ex instanceof CompletionException && ex.getCause() != null
                         ? ex.getCause() : ex;
-                    plugin.getLogger().warning("Could not restore account for " + name + ": " + cause.getMessage());
+                    plugin.getLogger().log(Level.WARNING, "Could not restore account for " + logName(name), cause);
                     return null;
                 });
         } catch (RuntimeException ex) {
-            plugin.getLogger().warning("Could not read account cookie for " + name + ": " + ex.getMessage());
+            plugin.getLogger().log(Level.WARNING, "Could not read account cookie for " + logName(name), ex);
         }
     }
 
@@ -274,7 +276,7 @@ public final class PreAuthRestrictionListener implements Listener {
             .exceptionally(ex -> {
                 Throwable cause = ex instanceof CompletionException && ex.getCause() != null
                     ? ex.getCause() : ex;
-                plugin.getLogger().warning("Session restore failed for " + name + ": " + cause.getMessage());
+                plugin.getLogger().log(Level.WARNING, "Session restore failed for " + logName(name), cause);
                 if (restoreAllowed(player, name)) {
                     showPrompt(player, name, registered);
                 }
@@ -322,11 +324,11 @@ public final class PreAuthRestrictionListener implements Listener {
                                 try {
                                     accountCookie.storeSession(player, rotated.orElseThrow().rawToken());
                                 } catch (RuntimeException ex) {
-                                    plugin.getLogger().warning("Could not store rotated session cookie for "
-                                        + name + ": " + ex.getMessage());
+                                    plugin.getLogger().log(Level.WARNING, "Could not store rotated session cookie for "
+                                        + logName(name), ex);
                                 }
                                 plugin.getServer().getPluginManager().callEvent(new LoginEvent(player));
-                                plugin.getLogger().info("restored session for " + name);
+                                plugin.getLogger().info("restored session for " + logName(name));
                             }));
                         }, workers);
                     case IP_CHANGED -> sessions.revoke(stored.id(), "IP_CHANGED", now)
@@ -377,7 +379,7 @@ public final class PreAuthRestrictionListener implements Listener {
                 io.papermc.paper.dialog.Dialog dialog = buildJavaDialog(player, registered);
                 AccountDialogs.show(player, dialog);
             } catch (RuntimeException | LinkageError ex) {
-                plugin.getLogger().warning("Could not show account dialog for " + name + ": " + ex.getMessage());
+                plugin.getLogger().log(Level.WARNING, "Could not show account dialog for " + logName(name), ex);
             }
         });
     }
@@ -416,8 +418,7 @@ public final class PreAuthRestrictionListener implements Listener {
                 ? AccountDialogs.buildLoginDialog(callback)
                 : AccountDialogs.buildRegisterDialog(callback);
         } catch (RuntimeException | LinkageError ex) {
-            plugin.getLogger().warning("Dialog callback unavailable; falling back to command dialog: "
-                + ex.getMessage());
+            plugin.getLogger().log(Level.WARNING, "Dialog callback unavailable; falling back to command dialog", ex);
             return registered ? AccountDialogs.buildLoginDialog() : AccountDialogs.buildRegisterDialog();
         }
     }
@@ -435,8 +436,8 @@ public final class PreAuthRestrictionListener implements Listener {
             try {
                 storage.setLoggedIn(name).whenComplete((ignored, error) -> {
                     if (error != null) {
-                        plugin.getLogger().warning("Could not mark trusted Bedrock login for "
-                            + name + ": " + error.getMessage());
+                        plugin.getLogger().log(Level.WARNING, "Could not mark trusted Bedrock login for "
+                            + logName(name), error);
                         return;
                     }
                     onMain.accept(() -> {
@@ -448,8 +449,7 @@ public final class PreAuthRestrictionListener implements Listener {
                     });
                 });
             } catch (RuntimeException ex) {
-                plugin.getLogger().warning("Could not mark trusted Bedrock login for " + name
-                    + ": " + ex.getMessage());
+                plugin.getLogger().log(Level.WARNING, "Could not mark trusted Bedrock login for " + logName(name), ex);
             }
             return;
         }
@@ -469,7 +469,7 @@ public final class PreAuthRestrictionListener implements Listener {
                     sendTextPrompt(player, registered);
                 }
             } catch (RuntimeException ex) {
-                plugin.getLogger().warning("Could not send Bedrock auth form for " + name + ": " + ex.getMessage());
+                plugin.getLogger().log(Level.WARNING, "Could not send Bedrock auth form for " + logName(name), ex);
                 sendTextPrompt(player, registered);
             }
         });
@@ -512,7 +512,7 @@ public final class PreAuthRestrictionListener implements Listener {
                 });
             }
         } catch (RuntimeException ex) {
-            plugin.getLogger().warning("Could not reshow Bedrock auth form for " + name + ": " + ex.getMessage());
+            plugin.getLogger().log(Level.WARNING, "Could not reshow Bedrock auth form for " + logName(name), ex);
             sendTextPrompt(player, registered);
         }
     }
@@ -533,7 +533,7 @@ public final class PreAuthRestrictionListener implements Listener {
             try {
                 event.quitMessage(null);
             } catch (RuntimeException ex) {
-                plugin.getLogger().fine("Could not hide quit message: " + ex.getMessage());
+                plugin.getLogger().log(Level.FINE, "Could not hide quit message", ex);
             }
         }
         onQuit(event.getPlayer());
@@ -893,6 +893,11 @@ public final class PreAuthRestrictionListener implements Listener {
         if (event.getEntity() instanceof Player player) {
             cancelIfRestricted(player, event);
         }
+    }
+
+    /** Sanitizes a player name before it reaches a log line. */
+    private static String logName(String name) {
+        return InputSanitizer.sanitizeForLog(name);
     }
 
     private static String normalize(String name) {

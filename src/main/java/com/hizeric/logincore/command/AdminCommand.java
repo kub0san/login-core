@@ -5,12 +5,13 @@ import com.hizeric.logincore.config.Settings;
 import com.hizeric.logincore.handshake.LoginMetrics;
 import com.hizeric.logincore.handshake.PremiumSupport;
 import com.hizeric.logincore.mojang.MojangClient;
+import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.session.SessionStore;
 import com.hizeric.logincore.storage.Storage;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Bukkit;
-import org.bukkit.ChatColor;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -28,11 +29,22 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.logging.Level;
 
 public final class AdminCommand implements CommandExecutor, TabCompleter {
 
     private static final List<String> ROOT_ARGUMENTS = List.of("status", "sessions", "reload", "reset");
-    private static final String SERVER_BUSY = ChatColor.RED + "Server is busy. Please try again.";
+    private static final MiniMessage MINI_MESSAGE = MiniMessage.miniMessage();
+    private static final Component SERVER_BUSY =
+        MINI_MESSAGE.deserialize("<red>Server is busy. Please try again.");
+
+    private void message(CommandSender sender, String miniMessageText) {
+        sender.sendMessage(MINI_MESSAGE.deserialize(miniMessageText));
+    }
+
+    private static String escape(String value) {
+        return InputSanitizer.escapeMiniMessage(value);
+    }
 
     private final JavaPlugin plugin;
     private final Storage storage;
@@ -79,19 +91,19 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (!sender.hasPermission("logincore.admin")) {
-            sender.sendMessage(ChatColor.RED + "You do not have permission to use this command.");
+            message(sender, "<red>You do not have permission to use this command.");
             return true;
         }
         if (args.length >= 1 && "sessions".equalsIgnoreCase(args[0])) {
             if (args.length == 2) {
                 if (!InputSanitizer.validName(args[1])) {
-                    sender.sendMessage(ChatColor.RED + "Invalid player name.");
+                    message(sender, "<red>Invalid player name.");
                     return true;
                 }
                 listSessions(sender, args[1]);
             } else if (args.length == 3 && "revoke".equalsIgnoreCase(args[1])) {
                 if (!InputSanitizer.validName(args[2])) {
-                    sender.sendMessage(ChatColor.RED + "Invalid player name.");
+                    message(sender, "<red>Invalid player name.");
                     return true;
                 }
                 revokeSessions(sender, args[2]);
@@ -107,7 +119,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
         if (args.length >= 1 && "reset".equalsIgnoreCase(args[0])) {
             if (args.length == 2) {
                 if (!InputSanitizer.validName(args[1])) {
-                    sender.sendMessage(ChatColor.RED + "Invalid player name.");
+                    message(sender, "<red>Invalid player name.");
                     return true;
                 }
                 resetAccount(sender, args[1]);
@@ -123,7 +135,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
                 showStatusJson(sender);
             } else if (args.length == 2) {
                 if (!InputSanitizer.validName(args[1])) {
-                    sender.sendMessage(ChatColor.RED + "Invalid player name.");
+                    message(sender, "<red>Invalid player name.");
                     return true;
                 }
                 showPlayerStatus(sender, args[1]);
@@ -185,35 +197,49 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
 
     private void showSummary(CommandSender sender) {
         if (plugin == null) {
+            message(sender, "<red>login-core is unavailable.");
             return;
         }
-        sender.sendMessage(ChatColor.GOLD + "login-core mode: " + settingsSnapshot().mode());
-        sender.sendMessage(ChatColor.GRAY + "PacketEvents available: " + packetEventsAvailable());
+        message(sender, "<gold>login-core mode: " + escape(settingsSnapshot().mode()));
+        message(sender, "<gray>PacketEvents available: " + packetEventsAvailable());
         if (storage == null) {
-            sender.sendMessage(ChatColor.RED + "Storage is unavailable.");
+            message(sender, "<red>Storage is unavailable.");
             return;
         }
-        storage.summary().whenComplete((summary, error) -> onMain(sender, () -> {
+        CompletableFuture<Storage.Summary> summaryFuture;
+        try {
+            summaryFuture = storage.summary();
+        } catch (RejectedExecutionException ex) {
+            reportError(sender, ex);
+            return;
+        }
+        summaryFuture.whenComplete((summary, error) -> onMain(sender, () -> {
             if (error != null) {
                 reportError(sender, error);
                 return;
             }
-            MojangClient.Metrics lookups = mojang == null
-                ? new MojangClient.Metrics(0, 0, 0, 0) : mojang.metrics();
-            LoginMetrics.Snapshot handshakes = loginMetrics == null
-                ? new LoginMetrics.Snapshot(0, 0, 0) : loginMetrics.snapshot();
-            sender.sendMessage(ChatColor.GRAY + "Links: " + summary.links());
-            sender.sendMessage(ChatColor.GRAY + "Lookups: " + lookups.lookupCalls() + ", cache hits: "
-                + lookups.cacheHits() + ", HTTP requests: " + lookups.httpRequests() + ", HTTP 429s: "
-                + lookups.rateLimitedResponses());
-            sender.sendMessage(ChatColor.GRAY + "Premium verifications: " + handshakes.verified()
-                + ", failed: " + handshakes.failed() + ", throttled: " + handshakes.throttled());
+            message(sender, "<gray>Links: " + summary.links());
+            if (mojang == null) {
+                message(sender, "<gray>Lookups: unavailable");
+            } else {
+                MojangClient.Metrics lookups = mojang.metrics();
+                message(sender, "<gray>Lookups: " + lookups.lookupCalls() + ", cache hits: "
+                    + lookups.cacheHits() + ", HTTP requests: " + lookups.httpRequests() + ", HTTP 429s: "
+                    + lookups.rateLimitedResponses());
+            }
+            if (loginMetrics == null) {
+                message(sender, "<gray>Premium verifications: unavailable");
+            } else {
+                LoginMetrics.Snapshot handshakes = loginMetrics.snapshot();
+                message(sender, "<gray>Premium verifications: " + handshakes.verified()
+                    + ", failed: " + handshakes.failed() + ", throttled: " + handshakes.throttled());
+            }
         }));
     }
 
     private void showPlayerStatus(CommandSender sender, String name) {
         if (storage == null) {
-            sender.sendMessage(ChatColor.RED + "Storage is unavailable.");
+            message(sender, "<red>Storage is unavailable.");
             return;
         }
         if (workers == null) {
@@ -230,7 +256,8 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
             // shortcut: without a Mojang client (tests/offline builds) skip the UUID lookup instead of NPE.
             CompletableFuture<Optional<Storage.Link>> uuidLink = mojang == null
                 ? CompletableFuture.completedFuture(Optional.empty())
-                : CompletableFuture.supplyAsync(() -> mojang.lookupName(name).mojangUuid(), executor)
+                : CompletableFuture.supplyAsync(
+                    () -> mojang.lookupName(name, RateBudget.ADMIN_IP_BUCKET).mojangUuid(), executor)
                     .thenCompose(uuid -> uuid == null
                         ? CompletableFuture.completedFuture(Optional.empty())
                         : storage.linkByUuid(uuid.toString()));
@@ -240,7 +267,8 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
                     if (error != null) {
                         reportError(sender, error);
                     } else {
-                        sender.sendMessage(ChatColor.GOLD + name + ChatColor.GRAY + " — " + result);
+                        String note = mojang == null ? ", mojang lookup: unavailable" : "";
+                        message(sender, "<gold>" + escape(name) + "<gray> — " + escape(result + note));
                     }
                 }));
         } catch (RejectedExecutionException ex) {
@@ -252,24 +280,30 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
     /** Lists live sessions (ids/IP keys/timestamps only — never tokens or hashes). */
     private void listSessions(CommandSender sender, String name) {
         if (sessions == null) {
-            sender.sendMessage(ChatColor.RED + "Sessions are unavailable.");
+            message(sender, "<red>Sessions are unavailable.");
             return;
         }
         String nameLower = name.toLowerCase(Locale.ROOT);
-        sessions.listLive(nameLower, System.currentTimeMillis())
-            .whenComplete((live, error) -> onMain(sender, () -> {
+        CompletableFuture<List<SessionStore.LiveSession>> liveFuture;
+        try {
+            liveFuture = sessions.listLive(nameLower, System.currentTimeMillis());
+        } catch (RejectedExecutionException ex) {
+            reportError(sender, ex);
+            return;
+        }
+        liveFuture.whenComplete((live, error) -> onMain(sender, () -> {
                 if (error != null) {
                     reportError(sender, error);
                     return;
                 }
                 if (live.isEmpty()) {
-                    sender.sendMessage(ChatColor.GRAY + "No live sessions for " + name + ".");
+                    message(sender, "<gray>No live sessions for " + escape(name) + ".");
                     return;
                 }
-                sender.sendMessage(ChatColor.GOLD + "Live sessions for " + name + ":");
+                message(sender, "<gold>Live sessions for " + escape(name) + ":");
                 for (SessionStore.LiveSession session : live) {
-                    sender.sendMessage(ChatColor.GRAY + " #" + session.id()
-                        + " ip_key=" + session.ipKey() + " ip_match=" + session.ipMatch()
+                    message(sender, "<gray> #" + session.id()
+                        + " ip_key=" + escape(session.ipKey()) + " ip_match=" + escape(session.ipMatch())
                         + " last_seen=" + java.time.Instant.ofEpochMilli(session.lastSeenAt())
                         + " expires=" + java.time.Instant.ofEpochMilli(session.expiresAt()));
                 }
@@ -278,19 +312,25 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
 
     private void revokeSessions(CommandSender sender, String name) {
         if (sessions == null) {
-            sender.sendMessage(ChatColor.RED + "Sessions are unavailable.");
+            message(sender, "<red>Sessions are unavailable.");
             return;
         }
         String nameLower = name.toLowerCase(Locale.ROOT);
-        sessions.revokeAll(nameLower, "ADMIN_REVOKE", System.currentTimeMillis())
-            .whenComplete((revoked, error) -> onMain(sender, () -> {
+        CompletableFuture<Integer> revokeFuture;
+        try {
+            revokeFuture = sessions.revokeAll(nameLower, "ADMIN_REVOKE", System.currentTimeMillis());
+        } catch (RejectedExecutionException ex) {
+            reportError(sender, ex);
+            return;
+        }
+        revokeFuture.whenComplete((revoked, error) -> onMain(sender, () -> {
                 if (error != null) {
                     reportError(sender, error);
                     return;
                 }
                 audit(sender, "sessions.revoke", name, "success");
-                sender.sendMessage(ChatColor.GREEN + "Revoked " + revoked
-                    + " session(s) for " + name + ".");
+                message(sender, "<green>Revoked " + revoked
+                    + " session(s) for " + escape(name) + ".");
             }));
     }
 
@@ -302,7 +342,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
      */
     private void resetAccount(CommandSender sender, String name) {
         if (storage == null) {
-            sender.sendMessage(ChatColor.RED + "Storage is unavailable.");
+            message(sender, "<red>Storage is unavailable.");
             return;
         }
         CompletableFuture<Storage.ResetResult> reset;
@@ -319,16 +359,22 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
             }
             if (result == Storage.ResetResult.NOT_FOUND) {
                 audit(sender, "reset", name, "not-found");
-                sender.sendMessage(ChatColor.RED + "No account found for " + name + ".");
+                message(sender, "<red>No account found for " + escape(name) + ".");
                 return;
             }
             audit(sender, "reset", name, "success");
             String nameLower = name.toLowerCase(Locale.ROOT);
             if (sessions != null) {
                 // Idempotent: the storage transaction already revoked live sessions.
-                sessions.revokeAll(nameLower, "ADMIN_RESET", System.currentTimeMillis());
+                try {
+                    sessions.revokeAll(nameLower, "ADMIN_RESET", System.currentTimeMillis());
+                } catch (RuntimeException ex) {
+                    if (plugin != null) {
+                        plugin.getLogger().log(Level.WARNING, "Could not revoke sessions after account reset", ex);
+                    }
+                }
             }
-            sender.sendMessage(ChatColor.GREEN + "Account reset for " + name
+            message(sender, "<green>Account reset for " + escape(name)
                 + ". They can register again.");
             for (Player online : Bukkit.getOnlinePlayers()) {
                 if (online.getName().equalsIgnoreCase(name)) {
@@ -381,28 +427,28 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
         Throwable cause = error instanceof CompletionException && error.getCause() != null
             ? error.getCause() : error;
         if (plugin != null) {
-            plugin.getLogger().warning("Admin command failed: " + cause.getMessage());
+            plugin.getLogger().log(Level.WARNING, "Admin command failed", cause);
         }
-        sender.sendMessage(ChatColor.RED + "Operation failed. Check server logs for details.");
+        message(sender, "<red>Operation failed. Check server logs for details.");
     }
 
     /** Reloadable keys swap atomically; restart-only changes refuse the whole reload. */
     private void reload(CommandSender sender) {
         if (!(plugin instanceof LoginCore core)) {
-            sender.sendMessage(ChatColor.RED + "Reload is unavailable.");
+            message(sender, "<red>Reload is unavailable.");
             return;
         }
         LoginCore.ReloadOutcome outcome = core.reloadSettings();
         if (outcome.swapped()) {
             audit(sender, "reload", "-", "success");
-            sender.sendMessage(ChatColor.GREEN + "login-core configuration reloaded.");
+            message(sender, "<green>login-core configuration reloaded.");
         } else if (!outcome.restartOnlyChanged().isEmpty()) {
             audit(sender, "reload", "-", "refused-restart-only");
-            sender.sendMessage(ChatColor.RED + "Reload refused: restart required for: "
-                + String.join(", ", outcome.restartOnlyChanged()));
+            message(sender, "<red>Reload refused: restart required for: "
+                + escape(String.join(", ", outcome.restartOnlyChanged())));
         } else {
             audit(sender, "reload", "-", "refused-invalid");
-            sender.sendMessage(ChatColor.RED + "Reload refused: " + outcome.error());
+            message(sender, "<red>Reload refused: " + escape(String.valueOf(outcome.error())));
         }
     }
 
@@ -412,10 +458,19 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
             sender.sendMessage("{\"error\":\"storage unavailable\"}");
             return;
         }
-        CompletableFuture<Integer> accounts = storage.accountCount();
-        CompletableFuture<Integer> liveSessions = sessions == null
-            ? CompletableFuture.completedFuture(0)
-            : sessions.countLive(System.currentTimeMillis());
+        if (sessions == null) {
+            sender.sendMessage("{\"error\":\"sessions unavailable\"}");
+            return;
+        }
+        CompletableFuture<Integer> accounts;
+        CompletableFuture<Integer> liveSessions;
+        try {
+            accounts = storage.accountCount();
+            liveSessions = sessions.countLive(System.currentTimeMillis());
+        } catch (RejectedExecutionException ex) {
+            sender.sendMessage("{\"error\":\"status unavailable\"}");
+            return;
+        }
         accounts.whenComplete((accountCount, accountError) ->
             liveSessions.whenComplete((sessionCount, sessionError) -> onMain(sender, () -> {
                 if (accountError != null || sessionError != null) {
@@ -492,11 +547,11 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
     }
 
     private void usage(CommandSender sender) {
-        sender.sendMessage(ChatColor.YELLOW + "/logincore status [name]");
-        sender.sendMessage(ChatColor.YELLOW + "/logincore status json");
-        sender.sendMessage(ChatColor.YELLOW + "/logincore sessions <name>");
-        sender.sendMessage(ChatColor.YELLOW + "/logincore sessions revoke <name>");
-        sender.sendMessage(ChatColor.YELLOW + "/logincore reload");
-        sender.sendMessage(ChatColor.YELLOW + "/logincore reset <name>");
+        message(sender, "<yellow>/logincore status [name]");
+        message(sender, "<yellow>/logincore status json");
+        message(sender, "<yellow>/logincore sessions <name>");
+        message(sender, "<yellow>/logincore sessions revoke <name>");
+        message(sender, "<yellow>/logincore reload");
+        message(sender, "<yellow>/logincore reset <name>");
     }
 }

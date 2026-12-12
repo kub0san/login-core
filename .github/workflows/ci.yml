@@ -65,11 +65,12 @@ jobs:
             echo "::error::plugin.yml not found in $JAR"
             exit 1
           fi
-          SQLITE_LIB=$(sed -n 's/^[[:space:]-]*\(org\.xerial:sqlite-jdbc:[^[:space:]]*\).*/\1/p' src/main/resources/plugin.yml | head -n 1)
-          if [ -z "$SQLITE_LIB" ]; then
-            echo "::error::sqlite-jdbc libraries entry not found in src/main/resources/plugin.yml"
+          SQLITE_VERSION=$(sed -n 's/^sqliteVersion=//p' gradle.properties | tr -d '\r' | head -n 1)
+          if [ -z "$SQLITE_VERSION" ]; then
+            echo "::error::sqliteVersion property not found in gradle.properties"
             exit 1
           fi
+          SQLITE_LIB="org.xerial:sqlite-jdbc:$SQLITE_VERSION"
           unzip -p "$JAR" plugin.yml > jar-plugin.yml
           if ! grep -q '^libraries:' jar-plugin.yml || ! grep -Fq "$SQLITE_LIB" jar-plugin.yml; then
             echo "::error::plugin.yml libraries sqlite entry ($SQLITE_LIB) not intact in $JAR"
