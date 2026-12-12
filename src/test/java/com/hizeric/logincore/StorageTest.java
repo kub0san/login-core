@@ -940,6 +940,31 @@ class StorageTest {
     }
 
     @Test
+    void verifiedPasswordHashReturnsHashOnlyOnMatchAndVerifiesOffSqliteThread() throws Exception {
+        List<String> threads = Collections.synchronizedList(new ArrayList<>());
+        Executor recording = runnable -> ForkJoinPool.commonPool().execute(() -> {
+            threads.add(Thread.currentThread().getName());
+            runnable.run();
+        });
+        try (Storage storage = new Storage(temporaryDirectory.resolve("verified-hash.db"),
+             Duration.ofDays(7), recording)) {
+            assertTrue(storage.registerPlayer("HashGuy", "hunter2").get());
+            String stored = storage.authmePassword("HashGuy").get().orElseThrow();
+
+            assertEquals(java.util.Optional.of(stored), storage.verifiedPasswordHash("HashGuy", "hunter2").get(),
+                "a correct password yields the exact stored hash it was verified against");
+            assertTrue(storage.verifiedPasswordHash("HashGuy", "wrongpass").get().isEmpty());
+            assertTrue(storage.verifiedPasswordHash("NoSuchGuy", "hunter2").get().isEmpty());
+            assertTrue(storage.verifiedPasswordHash("HashGuy", null).get().isEmpty());
+            assertTrue(storage.verifiedPasswordHash(null, "hunter2").get().isEmpty());
+
+            assertFalse(threads.isEmpty(), "BCrypt must run on the injected workers executor");
+            assertTrue(threads.stream().noneMatch("login-core-SQLite"::equals),
+                "BCrypt must not run on the SQLite thread: " + threads);
+        }
+    }
+
+    @Test
     void concurrentBlockingPasswordChecksCompleteWithoutDeadlock() throws Exception {
         // Regression: command handlers occupy the worker pool's core threads and block on Storage
         // futures. Storage BCrypt must not run on that same pool, or both BCrypt tasks queue behind

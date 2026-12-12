@@ -687,6 +687,24 @@ public final class Storage implements AutoCloseable, Db {
             hash -> com.hizeric.logincore.auth.PasswordHasher.verify(password, hash), workers);
     }
 
+    /**
+     * Like {@link #verifyPassword}, but completes with the stored hash itself — only when the
+     * password verifies against that exact fetched hash, empty otherwise ({@code #19} round 1).
+     * Credential writes that were proofed outside their transaction (e.g. /claim) bind this
+     * hash into the write so a hash changed after verification refuses instead of landing.
+     * BCrypt runs on {@code workers}; the hash is never exposed without a successful proof.
+     */
+    public CompletableFuture<Optional<String>> verifiedPasswordHash(String name, String password) {
+        if (name == null || name.isBlank() || password == null) {
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
+        return storedPasswordHash(name).thenApplyAsync(
+            hash -> hash != null
+                && com.hizeric.logincore.auth.PasswordHasher.verify(password, hash)
+                    ? Optional.of(hash) : Optional.empty(),
+            workers);
+    }
+
     /** The stored hash for a name (null when no account row); fetched on the SQLite thread. */
     private CompletableFuture<String> storedPasswordHash(String name) {
         return submit(() -> {
@@ -742,17 +760,15 @@ public final class Storage implements AutoCloseable, Db {
         // same outcome as a wrong old password). The PREMIUM classification is likewise
         // re-read inside the transaction, not just by the command-layer pre-check.
         String key = classificationKey(name);
-        CompletableFuture<String> verifiedHash = storedPasswordHash(name).thenApplyAsync(
-            hash -> hash != null
-                && com.hizeric.logincore.auth.PasswordHasher.verify(oldPassword, hash) ? hash : null,
-            workers);
+        CompletableFuture<String> verifiedHash =
+            verifiedPasswordHash(name, oldPassword).thenApply(hash -> hash.orElse(null));
         return chain(verifiedHash, hash -> {
             if (hash == null) {
                 return CompletableFuture.completedFuture(false);
             }
             return chain(CompletableFuture.supplyAsync(() -> hashPassword(newPassword), workers),
                 hashed -> submit(() -> inTransaction(() -> {
-                    if ("PREMIUM".equals(storedClassification(key))) {
+                    if ("PREMIUM".equalsIgnoreCase(storedClassification(key))) {
                         connection.rollback();
                         return false;
                     }

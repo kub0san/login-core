@@ -1,6 +1,5 @@
 package com.hizeric.logincore.command;
 
-import com.hizeric.logincore.auth.PasswordHasher;
 import com.hizeric.logincore.mojang.LookupResult;
 import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
@@ -145,12 +144,10 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
                 onMain.accept(() -> message(sender, "<red>Premium accounts do not use /claim."));
                 return;
             }
-            // Fetch the stored hash first and verify against that exact value (#19), so the
-            // hash handed to the transfer is the one the password was proofed against;
-            // fetching after verifyPassword could bind a hash changed in between instead.
-            // authmePassword is the existing stored-hash seam; no new hash-exposing API.
-            String expectedPasswordHash = await(storage.authmePassword(oldName)).orElse(null);
-            if (expectedPasswordHash == null || !PasswordHasher.verify(password, expectedPasswordHash)) {
+            // One Storage call fetches the hash and verifies on its BCrypt pool (#19 round 1),
+            // returning the hash only on proof — the value bound into the transfer below.
+            String expectedPasswordHash = await(storage.verifiedPasswordHash(oldName, password)).orElse(null);
+            if (expectedPasswordHash == null) {
                 failures.recordFailure(oldKey);
                 // One generic reply for wrong password and no such account: no enumeration.
                 onMain.accept(() -> message(sender, "<red>" + CLAIM_FAILED));
