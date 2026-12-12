@@ -40,12 +40,15 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -364,6 +367,53 @@ class StorageTest {
             storage.putLink("Alpha", UUID, "Alpha", "AUTO").get();
             assertThrows(Exception.class, () -> storage.putLink("Beta", UUID, "Beta", "AUTO").get());
             assertEquals(1, storage.summary().get().links());
+        }
+    }
+
+    @Test
+    void failedMigrationLeavesDatabaseUnstampedAndWithoutHalfAppliedDdl() throws Exception {
+        Path legacyDatabase = temporaryDirectory.resolve("half-migration.db");
+        try (Connection connection = open(legacyDatabase); Statement statement = connection.createStatement()) {
+            statement.executeUpdate("""
+                CREATE TABLE links (
+                    name_lower TEXT PRIMARY KEY,
+                    mojang_uuid TEXT NOT NULL,
+                    canonical_name TEXT,
+                    linked_at INTEGER NOT NULL,
+                    last_verified_at INTEGER NOT NULL,
+                    source TEXT NOT NULL
+                )
+                """);
+            for (String name : new String[]{"alpha", "beta"}) {
+                statement.executeUpdate("INSERT INTO links (name_lower, mojang_uuid, canonical_name, linked_at, last_verified_at, source) "
+                    + "VALUES ('" + name + "', '" + UUID + "', 'x', 0, 0, 'AUTO')");
+            }
+        }
+
+        // Duplicate premium UUIDs fail the migration after DDL has run; the whole migration
+        // (renames, CREATEs, version stamp) must roll back together, not half-commit.
+        assertThrows(SQLException.class, () -> new Storage(legacyDatabase));
+
+        try (Connection connection = open(legacyDatabase);
+             Statement statement = connection.createStatement();
+             ResultSet links = statement.executeQuery("SELECT COUNT(*) FROM links")) {
+            assertEquals(0, userVersion(legacyDatabase), "a failed migration must not claim the new schema");
+            assertFalse(hasTable(legacyDatabase, "accounts"),
+                "accounts CREATE from the failed migration must be rolled back");
+            assertFalse(hasTable(legacyDatabase, "offline_player_identities"),
+                "identity CREATE from the failed migration must be rolled back");
+            assertFalse(hasTable(legacyDatabase, "account_classification"));
+            assertTrue(links.next());
+            assertEquals(2, links.getInt(1), "the pre-migration links rows must survive intact");
+        }
+
+        // Fixing the duplicates lets the same database migrate cleanly on the next start.
+        try (Connection connection = open(legacyDatabase); Statement statement = connection.createStatement()) {
+            statement.executeUpdate("DELETE FROM links WHERE name_lower = 'beta'");
+        }
+        try (Storage storage = new Storage(legacyDatabase)) {
+            assertEquals(7, userVersion(legacyDatabase));
+            assertTrue(hasTable(legacyDatabase, "accounts"));
         }
     }
 
@@ -1157,6 +1207,92 @@ class StorageTest {
     }
 
     @Test
+    void closeFailsQueuedWorkInsteadOfLeavingItHanging() throws Exception {
+        Path database = temporaryDirectory.resolve("close-dropped-queue.db");
+        Storage storage = new Storage(database);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CompletableFuture<Object> blocker = storage.run(connection -> {
+            started.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new SQLException("blocked SQL work interrupted", ex);
+            }
+            return null;
+        });
+        assertTrue(started.await(5, TimeUnit.SECONDS), "blocking SQL work should be running");
+        // Queued behind the blocker on the single SQL thread; it cannot start before shutdownNow drains it.
+        CompletableFuture<Boolean> queued = storage.isRegistered("QueuedGuy");
+        assertFalse(queued.isDone(), "queued work waits behind the blocker");
+
+        storage.close();
+
+        assertTrue(blocker.isCompletedExceptionally(), "interrupted blocker must not complete normally");
+        assertTrue(queued.isCompletedExceptionally(),
+            "work dropped by shutdownNow must complete exceptionally, not hang forever");
+        ExecutionException ex = assertThrows(ExecutionException.class,
+            () -> queued.get(1, TimeUnit.SECONDS));
+        assertTrue(ex.getCause() instanceof RejectedExecutionException,
+            "dropped-queue cause must be RejectedExecutionException, was " + ex.getCause());
+    }
+
+    @Test
+    void autoCommitRestoreFailureAfterSuccessSurfacesAndIsLogged() throws Exception {
+        Path database = temporaryDirectory.resolve("autocommit-restore-success.db");
+        Storage storage = new Storage(database);
+        Connection real = storageConnection(storage);
+        installAutoCommitRestoreFailure(storage, real);
+        Logger logger = Logger.getLogger(Storage.class.getName());
+        List<LogRecord> records = Collections.synchronizedList(new ArrayList<>());
+        Handler handler = new Handler() {
+            @Override public void publish(LogRecord record) { records.add(record); }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        logger.addHandler(handler);
+        try {
+            ExecutionException ex = assertThrows(ExecutionException.class,
+                () -> storage.runInTransaction(connection -> {
+                    connection.commit();
+                    return "ok";
+                }).get(5, TimeUnit.SECONDS));
+            assertNotNull(findCause(ex, "restore boom"),
+                "a failed auto-commit restore after success must surface, not be swallowed: " + ex);
+        } finally {
+            logger.removeHandler(handler);
+            restoreRealConnection(storage, real);
+            storage.close();
+        }
+        assertTrue(records.stream().anyMatch(record -> record.getMessage() != null
+                && record.getMessage().contains("auto-commit")),
+            "the restore failure must be logged loudly: " + records);
+    }
+
+    @Test
+    void autoCommitRestoreFailureIsSuppressedOntoPrimaryFailure() throws Exception {
+        Path database = temporaryDirectory.resolve("autocommit-restore-primary.db");
+        Storage storage = new Storage(database);
+        Connection real = storageConnection(storage);
+        installAutoCommitRestoreFailure(storage, real);
+        try {
+            ExecutionException ex = assertThrows(ExecutionException.class,
+                () -> storage.runInTransaction(connection -> {
+                    throw new SQLException("primary boom");
+                }).get(5, TimeUnit.SECONDS));
+            Throwable primary = findCause(ex, "primary boom");
+            assertNotNull(primary, "the primary failure must remain the reported cause: " + ex);
+            assertTrue(java.util.Arrays.stream(primary.getSuppressed())
+                    .anyMatch(suppressed -> String.valueOf(suppressed.getMessage()).contains("restore boom")),
+                "the restore failure must be suppressed onto the primary failure");
+        } finally {
+            restoreRealConnection(storage, real);
+            storage.close();
+        }
+    }
+
+    @Test
     void changePasswordClearsAccountTokenAndConsumesLiveTokens() throws Exception {
         Path database = temporaryDirectory.resolve("change-password-atomic.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {
@@ -1641,6 +1777,40 @@ class StorageTest {
             }
         }
         return false;
+    }
+
+    /** Proxy connection that delegates everything except restoring auto-commit, which fails. */
+    private static void installAutoCommitRestoreFailure(Storage storage, Connection real) throws Exception {
+        Connection failing = (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+            new Class<?>[]{Connection.class}, (proxy, method, args) -> {
+                if ("setAutoCommit".equals(method.getName()) && Boolean.TRUE.equals(args[0])) {
+                    throw new SQLException("restore boom");
+                }
+                try {
+                    return method.invoke(real, args);
+                } catch (InvocationTargetException ex) {
+                    throw ex.getCause();
+                }
+            });
+        Field field = Storage.class.getDeclaredField("connection");
+        field.setAccessible(true);
+        field.set(storage, failing);
+    }
+
+    private static void restoreRealConnection(Storage storage, Connection real) throws Exception {
+        Field field = Storage.class.getDeclaredField("connection");
+        field.setAccessible(true);
+        field.set(storage, real);
+        real.setAutoCommit(true);
+    }
+
+    private static Throwable findCause(Throwable start, String messagePart) {
+        for (Throwable cause = start; cause != null; cause = cause.getCause()) {
+            if (String.valueOf(cause.getMessage()).contains(messagePart)) {
+                return cause;
+            }
+        }
+        return null;
     }
 
     private static Connection storageConnection(Storage storage) throws Exception {

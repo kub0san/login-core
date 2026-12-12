@@ -125,6 +125,9 @@ public final class Storage implements AutoCloseable, Db {
                 boolean needsMigration = schemaVersion < CURRENT_SCHEMA_VERSION;
 
                 // Durability pragmas stay idempotent across restarts; they precede all DDL.
+                // journal_mode/busy_timeout/synchronous are connection settings SQLite does
+                // not apply transactionally (journal_mode cannot change inside a transaction),
+                // so they intentionally stay outside the migration transaction below.
                 statement.execute("PRAGMA journal_mode=WAL");
                 statement.execute("PRAGMA busy_timeout=5000");
                 statement.execute("PRAGMA synchronous=NORMAL");
@@ -133,65 +136,66 @@ public final class Storage implements AutoCloseable, Db {
                     backupDatabase();
                 }
 
-                // v5: rename the legacy authme table before any CREATE; the backup above
-                // (taken for every existing database needing migration) covers this DDL.
-                if (tableExists(statement, "authme") && !tableExists(statement, "accounts")) {
-                    statement.executeUpdate("ALTER TABLE authme RENAME TO accounts");
-                }
-
-                statement.executeUpdate("""
-                    CREATE TABLE IF NOT EXISTS links (
-                        name_lower TEXT PRIMARY KEY,
-                        mojang_uuid TEXT NOT NULL,
-                        canonical_name TEXT,
-                        linked_at INTEGER NOT NULL,
-                        last_verified_at INTEGER NOT NULL,
-                        source TEXT NOT NULL
-                    )
-                    """);
-                // Account columns keep the legacy AuthMe layout so imported rows slot in unchanged.
-                statement.executeUpdate("""
-                    CREATE TABLE IF NOT EXISTS accounts (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        username VARCHAR(255) NOT NULL UNIQUE,
-                        password VARCHAR(255) NOT NULL,
-                        totp VARCHAR(16),
-                        ip VARCHAR(40),
-                        lastlogin BIGINT,
-                        regdate BIGINT NOT NULL,
-                        regip VARCHAR(40),
-                        x DOUBLE NOT NULL DEFAULT '0.0',
-                        y DOUBLE NOT NULL DEFAULT '0.0',
-                        z DOUBLE NOT NULL DEFAULT '0.0',
-                        world VARCHAR(255) NOT NULL DEFAULT 'world',
-                        yaw FLOAT,
-                        pitch FLOAT,
-                        email VARCHAR(255),
-                        isLogged INT DEFAULT '0',
-                        realname VARCHAR(255) NOT NULL DEFAULT 'Player',
-                        salt varchar(255),
-                        hasSession INT NOT NULL DEFAULT '0',
-                        premiumUUID VARCHAR(36),
-                        playerUUID VARCHAR(36)
-                    )
-                    """);
-
-                // v6: stable offline identities. Created unconditionally (fresh installs never
-                // enter the migration block below with user_version 0 already handled there).
-                statement.executeUpdate("""
-                    CREATE TABLE IF NOT EXISTS offline_player_identities (
-                        stable_uuid TEXT PRIMARY KEY,
-                        current_name_lower TEXT NOT NULL UNIQUE,
-                        account_id INTEGER UNIQUE REFERENCES accounts(id) ON DELETE SET NULL,
-                        created_at INTEGER NOT NULL,
-                        updated_at INTEGER NOT NULL
-                    )
-                    """);
-
                 if (needsMigration) {
                     boolean autoCommit = connection.getAutoCommit();
                     connection.setAutoCommit(false);
                     try {
+                        // All migration DDL runs inside this transaction (the pragmas and the
+                        // backup above are the only pre-transaction steps, and neither is
+                        // transactional), so a crash or failure mid-migration rolls the rename,
+                        // CREATEs and the version stamp back together instead of half-applying.
+                        // v5: rename the legacy authme table before any CREATE.
+                        if (tableExists(statement, "authme") && !tableExists(statement, "accounts")) {
+                            statement.executeUpdate("ALTER TABLE authme RENAME TO accounts");
+                        }
+
+                        statement.executeUpdate("""
+                            CREATE TABLE IF NOT EXISTS links (
+                                name_lower TEXT PRIMARY KEY,
+                                mojang_uuid TEXT NOT NULL,
+                                canonical_name TEXT,
+                                linked_at INTEGER NOT NULL,
+                                last_verified_at INTEGER NOT NULL,
+                                source TEXT NOT NULL
+                            )
+                            """);
+                        // Account columns keep the legacy AuthMe layout so imported rows slot in unchanged.
+                        statement.executeUpdate("""
+                            CREATE TABLE IF NOT EXISTS accounts (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                username VARCHAR(255) NOT NULL UNIQUE,
+                                password VARCHAR(255) NOT NULL,
+                                totp VARCHAR(16),
+                                ip VARCHAR(40),
+                                lastlogin BIGINT,
+                                regdate BIGINT NOT NULL,
+                                regip VARCHAR(40),
+                                x DOUBLE NOT NULL DEFAULT '0.0',
+                                y DOUBLE NOT NULL DEFAULT '0.0',
+                                z DOUBLE NOT NULL DEFAULT '0.0',
+                                world VARCHAR(255) NOT NULL DEFAULT 'world',
+                                yaw FLOAT,
+                                pitch FLOAT,
+                                email VARCHAR(255),
+                                isLogged INT DEFAULT '0',
+                                realname VARCHAR(255) NOT NULL DEFAULT 'Player',
+                                salt varchar(255),
+                                hasSession INT NOT NULL DEFAULT '0',
+                                premiumUUID VARCHAR(36),
+                                playerUUID VARCHAR(36)
+                            )
+                            """);
+
+                        // v6: stable offline identities.
+                        statement.executeUpdate("""
+                            CREATE TABLE IF NOT EXISTS offline_player_identities (
+                                stable_uuid TEXT PRIMARY KEY,
+                                current_name_lower TEXT NOT NULL UNIQUE,
+                                account_id INTEGER UNIQUE REFERENCES accounts(id) ON DELETE SET NULL,
+                                created_at INTEGER NOT NULL,
+                                updated_at INTEGER NOT NULL
+                            )
+                            """);
                         // links.mojang_uuid is NOT NULL, so OFFLINE accounts cannot live in links.
                         // Retire the old column (and its trigger) in favour of account_classification.
                         statement.executeUpdate("DROP TRIGGER IF EXISTS links_classification_immutable");
@@ -351,21 +355,31 @@ public final class Storage implements AutoCloseable, Db {
                         statement.execute("PRAGMA user_version = " + CURRENT_SCHEMA_VERSION);
                         connection.commit();
                     } catch (SQLException ex) {
-                        connection.rollback();
+                        try {
+                            connection.rollback();
+                        } catch (SQLException rollbackFailure) {
+                            ex.addSuppressed(rollbackFailure);
+                        }
                         throw ex;
                     } finally {
                         connection.setAutoCommit(autoCommit);
                     }
                 }
             }
-        } catch (SQLException ex) {
+        } catch (Throwable ex) {
+            // Any init failure (checked or runtime) must not leak the open connection/WAL lock.
             if (connection != null) {
                 try {
                     connection.close();
-                } catch (SQLException closeFailure) {
+                } catch (Throwable closeFailure) {
                     ex.addSuppressed(closeFailure);
                 }
             }
+            if (ex instanceof SQLException) {
+                throw new SQLException("Unable to initialize login-core SQLite storage", ex);
+            }
+            if (ex instanceof RuntimeException re) throw re;
+            if (ex instanceof Error error) throw error;
             throw new SQLException("Unable to initialize login-core SQLite storage", ex);
         }
     }
@@ -1891,23 +1905,38 @@ public final class Storage implements AutoCloseable, Db {
     private <T> T inTransaction(SqlOperation<T> operation) throws SQLException {
         boolean autoCommit = connection.getAutoCommit();
         connection.setAutoCommit(false);
+        T result = null;
+        Throwable primary = null;
         try {
-            return operation.run();
+            result = operation.run();
         } catch (Throwable t) {
+            primary = t;
             try {
                 connection.rollback();
             } catch (SQLException rb) {
                 t.addSuppressed(rb);
             }
-            if (t instanceof SQLException se) throw se;
-            if (t instanceof RuntimeException re) throw re;
-            if (t instanceof Error e) throw e;
-            throw new IllegalStateException(t);
-        } finally {
-            try {
-                connection.setAutoCommit(autoCommit);
-            } catch (SQLException ignored) { }
         }
+        try {
+            connection.setAutoCommit(autoCommit);
+        } catch (SQLException restore) {
+            // Never swallow this: a failed restore leaves the connection in a phantom
+            // transaction that would silently enlist later writes.
+            LOGGER.warning("Failed to restore auto-commit state on login-core SQLite storage: "
+                + restore.getMessage());
+            if (primary != null) {
+                primary.addSuppressed(restore);
+            } else {
+                throw restore;
+            }
+        }
+        if (primary != null) {
+            if (primary instanceof SQLException se) throw se;
+            if (primary instanceof RuntimeException re) throw re;
+            if (primary instanceof Error e) throw e;
+            throw new IllegalStateException(primary);
+        }
+        return result;
     }
 
     private <T> CompletableFuture<T> submit(SqlOperation<T> operation) {
@@ -1917,21 +1946,7 @@ public final class Storage implements AutoCloseable, Db {
             return future;
         }
         try {
-            executor.execute(() -> {
-                // Cancellation check at execution time: a future cancelled while queued
-                // must skip its write entirely, not merely discard the result (#12).
-                if (future.isCancelled()) {
-                    return;
-                }
-                try {
-                    future.complete(operation.run());
-                } catch (SQLException ex) {
-                    future.completeExceptionally(new CompletionException(
-                        new IllegalStateException("login-core storage operation failed", ex)));
-                } catch (Throwable ex) {
-                    future.completeExceptionally(ex);
-                }
-            });
+            executor.execute(new QueuedSql<>(future, operation));
         } catch (RejectedExecutionException ex) {
             // Queue saturated (AbortPolicy): fail the future, never run on the caller thread.
             future.completeExceptionally(ex);
@@ -1999,16 +2014,36 @@ public final class Storage implements AutoCloseable, Db {
         return normalize(name).trim();
     }
 
+    /** Completes futures of queued SQL work drained by {@code shutdownNow} so they never hang. */
+    private static void failDroppedQueued(List<Runnable> dropped) {
+        for (Runnable task : dropped) {
+            if (task instanceof QueuedSql<?> queued) {
+                queued.failDropped();
+            }
+        }
+    }
+
     @Override
     public void close() {
         closed.set(true);
         executor.shutdown();
         try {
             if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                executor.shutdownNow();
+                failDroppedQueued(executor.shutdownNow());
+                // Bounded second wait: do not touch the connection while the interrupted
+                // task may still be running against it.
+                if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                    LOGGER.warning("login-core SQLite executor still running after shutdown; "
+                        + "closing the storage connection anyway");
+                }
             }
         } catch (InterruptedException ex) {
-            executor.shutdownNow();
+            failDroppedQueued(executor.shutdownNow());
+            try {
+                executor.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                // The interrupt flag is restored below.
+            }
             Thread.currentThread().interrupt();
         }
         if (connection != null) {
@@ -2040,6 +2075,40 @@ public final class Storage implements AutoCloseable, Db {
     @FunctionalInterface
     private interface SqlOperation<T> {
         T run() throws SQLException;
+    }
+
+    /** SQL work queued on the single SQLite thread; {@link #failDropped} completes its future on shutdown. */
+    private static final class QueuedSql<T> implements Runnable {
+
+        private final CompletableFuture<T> future;
+        private final SqlOperation<T> operation;
+
+        private QueuedSql(CompletableFuture<T> future, SqlOperation<T> operation) {
+            this.future = future;
+            this.operation = operation;
+        }
+
+        @Override
+        public void run() {
+            // Cancellation check at execution time: a future cancelled while queued
+            // must skip its write entirely, not merely discard the result (#12).
+            if (future.isCancelled()) {
+                return;
+            }
+            try {
+                future.complete(operation.run());
+            } catch (SQLException ex) {
+                future.completeExceptionally(new CompletionException(
+                    new IllegalStateException("login-core storage operation failed", ex)));
+            } catch (Throwable ex) {
+                future.completeExceptionally(ex);
+            }
+        }
+
+        private void failDropped() {
+            future.completeExceptionally(
+                new RejectedExecutionException("login-core storage is closed"));
+        }
     }
 
     public record Link(String name, String mojangUuid, String canonicalName, String source) {
