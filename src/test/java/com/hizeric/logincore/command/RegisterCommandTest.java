@@ -121,7 +121,9 @@ class RegisterCommandTest {
         assertFalse(state.isAuthenticated(TestUuids.of("existingguy")));
         assertTrue(storage.verifyPassword("ExistingGuy", "oldpass1").get());
         assertFalse(storage.verifyPassword("ExistingGuy", "newpass1").get());
-        assertTrue(player.said("already registered"), player.transcript());
+        // #32: existence is pre-proof here, so the refusal is the generic registration failure.
+        assertTrue(player.said("Registration failed. Please try again."), player.transcript());
+        assertFalse(player.said("already registered"), player.transcript());
     }
 
     @Test
@@ -133,7 +135,8 @@ class RegisterCommandTest {
 
         assertFalse(state.isAuthenticated(TestUuids.of("premiumguy")));
         assertFalse(storage.verifyPassword("PremiumGuy", "secret12").get());
-        assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
+        assertTrue(player.said("Registration failed. Please try again."), player.transcript());
+        assertFalse(player.transcript().toLowerCase().contains("premium"), player.transcript());
     }
 
     @Test
@@ -169,7 +172,8 @@ class RegisterCommandTest {
         assertFalse(storage.verifyPassword("Namesake", "secret12").get());
         assertTrue(storage.classification("Namesake").get().isEmpty());
         assertFalse(state.isAuthenticated(TestUuids.of("namesake")));
-        assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
+        assertTrue(player.said("Registration failed. Please try again."), player.transcript());
+        assertFalse(player.transcript().toLowerCase().contains("premium"), player.transcript());
     }
 
     @Test
@@ -187,7 +191,9 @@ class RegisterCommandTest {
         assertFalse(storage.verifyPassword("TimeoutGuy", "secret12").get());
         assertTrue(storage.classification("TimeoutGuy").get().isEmpty());
         assertFalse(state.isAuthenticated(TestUuids.of("timeoutguy")));
-        assertTrue(player.said("verify"), player.transcript());
+        // #32: an unverifiable name and a confirmed premium name share one generic refusal.
+        assertTrue(player.said("Registration failed. Please try again."), player.transcript());
+        assertFalse(player.said("Unable to verify"), player.transcript());
     }
 
     @Test
@@ -206,6 +212,8 @@ class RegisterCommandTest {
         assertFalse(storage.verifyPassword("PremiumGuy", "secret12").get());
         assertEquals("PREMIUM", storage.classification("PremiumGuy").get().orElseThrow());
         assertFalse(state.isAuthenticated(TestUuids.of("premiumguy")));
+        assertTrue(player.said("Registration failed. Please try again."), player.transcript());
+        assertFalse(player.transcript().toLowerCase().contains("premium"), player.transcript());
     }
 
     @Test
@@ -265,7 +273,8 @@ class RegisterCommandTest {
             "no registration row may be created for a confirmed premium name");
         assertTrue(storage.classification("ShadowVictim").get().isEmpty());
         assertFalse(state.isAuthenticated(TestUuids.of("shadowvictim")));
-        assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
+        assertTrue(player.said("Registration failed. Please try again."), player.transcript());
+        assertFalse(player.transcript().toLowerCase().contains("premium"), player.transcript());
     }
 
     @Test

@@ -141,7 +141,9 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
                 return;
             }
             if ("PREMIUM".equalsIgnoreCase(await(storage.classification(oldName)).orElse(null))) {
-                onMain.accept(() -> message(sender, "<red>Premium accounts do not use /claim."));
+                // #32: pre-proof refusal — dummy verify for timing parity, generic claim copy.
+                await(storage.dummyVerify(password));
+                onMain.accept(() -> message(sender, "<red>" + CLAIM_FAILED));
                 return;
             }
             // One Storage call fetches the hash and verifies on its BCrypt pool (#19 round 1),

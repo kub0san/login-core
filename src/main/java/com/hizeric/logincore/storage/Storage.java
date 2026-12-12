@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 public final class Storage implements AutoCloseable, Db {
@@ -693,7 +694,8 @@ public final class Storage implements AutoCloseable, Db {
     }
 
     private static String hashPassword(String password) {
-        String salt = com.hizeric.logincore.auth.BCrypt.gensalt(12);
+        String salt = com.hizeric.logincore.auth.BCrypt.gensalt(
+            com.hizeric.logincore.auth.PasswordHasher.CURRENT_ROUNDS);
         return com.hizeric.logincore.auth.BCrypt.hashpw(password, salt);
     }
 
@@ -749,14 +751,22 @@ public final class Storage implements AutoCloseable, Db {
 
     /**
      * Verifies a plain password against the stored BCrypt hash. Returns false if no account or
-     * unsupported hash. Only the hash lookup runs on the SQLite thread; BCrypt runs on workers.
+     * unsupported hash — those paths run a dummy BCrypt verify at the current cost so their
+     * timing matches a real verify (#32). A successful verify against a hash below the current
+     * cost schedules a fire-and-forget rehash that never blocks or fails the login. Only the
+     * hash lookup runs on the SQLite thread; BCrypt runs on workers.
      */
     public CompletableFuture<Boolean> verifyPassword(String name, String password) {
         if (name == null || name.isBlank() || password == null) {
             return CompletableFuture.completedFuture(false);
         }
-        return storedPasswordHash(name).thenApplyAsync(
-            hash -> com.hizeric.logincore.auth.PasswordHasher.verify(password, hash), workers);
+        return storedPasswordHash(name).thenApplyAsync(hash -> {
+            boolean verified = verifyStoredPassword(password, hash);
+            if (verified) {
+                maybeRehash(name, password, hash);
+            }
+            return verified;
+        }, workers);
     }
 
     /**
@@ -765,16 +775,74 @@ public final class Storage implements AutoCloseable, Db {
      * Credential writes that were proofed outside their transaction (e.g. /claim) bind this
      * hash into the write so a hash changed after verification refuses instead of landing.
      * BCrypt runs on {@code workers}; the hash is never exposed without a successful proof.
+     * Missing/unsupported accounts pay the dummy verify too (#32), but a success here does
+     * NOT rehash: the hash-bound writes above would race a concurrent rehash and spuriously
+     * refuse, so the upgrade lands on the next plain {@link #verifyPassword} login (and
+     * /changepassword always writes a fresh current-cost hash itself).
      */
     public CompletableFuture<Optional<String>> verifiedPasswordHash(String name, String password) {
         if (name == null || name.isBlank() || password == null) {
             return CompletableFuture.completedFuture(Optional.empty());
         }
         return storedPasswordHash(name).thenApplyAsync(
-            hash -> hash != null
-                && com.hizeric.logincore.auth.PasswordHasher.verify(password, hash)
-                    ? Optional.of(hash) : Optional.empty(),
+            hash -> verifyStoredPassword(password, hash) ? Optional.of(hash) : Optional.empty(),
             workers);
+    }
+
+    /**
+     * Runs a dummy BCrypt verify on the workers pool and always completes false. Lets callers
+     * that refuse before any password check (e.g. a PREMIUM-classified login, #32) pay the
+     * same BCrypt cost as a real verify attempt, with no state change.
+     */
+    public CompletableFuture<Boolean> dummyVerify(String password) {
+        String plain = password == null ? "" : password;
+        return CompletableFuture.supplyAsync(
+            () -> com.hizeric.logincore.auth.PasswordHasher.dummyVerify(plain), workers);
+    }
+
+    /** Real verify against a supported hash; dummy verify (discarded) when there is none (#32). */
+    private static boolean verifyStoredPassword(String password, String hash) {
+        if (hash == null || !com.hizeric.logincore.auth.PasswordHasher.isSupported(hash)) {
+            com.hizeric.logincore.auth.PasswordHasher.dummyVerify(password);
+            return false;
+        }
+        return com.hizeric.logincore.auth.PasswordHasher.verify(password, hash);
+    }
+
+    /**
+     * Fire-and-forget upgrade of a just-verified legacy hash to the current cost (#32).
+     * The UPDATE is bound to the verified hash, so a concurrent password change that landed
+     * first makes it affect 0 rows and it is skipped silently. Only the password column is
+     * touched. Failures are logged and never fail the login that triggered this.
+     */
+    private void maybeRehash(String name, String password, String verifiedHash) {
+        if (com.hizeric.logincore.auth.PasswordHasher.roundsOf(verifiedHash)
+                >= com.hizeric.logincore.auth.PasswordHasher.CURRENT_ROUNDS) {
+            return;
+        }
+        try {
+            CompletableFuture.supplyAsync(() -> hashPassword(password), workers)
+                .thenCompose(newHash -> submit(() -> {
+                    try (PreparedStatement statement = connection.prepareStatement(
+                            "UPDATE accounts SET password = ? WHERE username = ? COLLATE NOCASE AND password = ?")) {
+                        statement.setString(1, newHash);
+                        statement.setString(2, normalize(name));
+                        statement.setString(3, verifiedHash);
+                        statement.executeUpdate();
+                        return null;
+                    }
+                }))
+                .whenComplete((updated, error) -> {
+                    if (error != null && !closed.get()) {
+                        LOGGER.log(Level.WARNING,
+                            "Rehash-on-login failed for " + normalize(name), error);
+                    }
+                });
+        } catch (Throwable ex) {
+            if (!closed.get()) {
+                LOGGER.log(Level.WARNING, "Rehash-on-login failed for " + normalize(name), ex);
+            }
+        }
     }
 
     /** The stored hash for a name (null when no account row); fetched on the SQLite thread. */

@@ -51,6 +51,8 @@ public final class AuthService {
     public static final String THROTTLED = "<red>Too many attempts. Please wait a moment.";
     public static final String SERVER_BUSY = "<red>Server is busy. Please try again.";
     public static final String LOGIN_FAILED = "<red>Login failed. Please try again.";
+    /** Generic pre-proof registration refusal (#32): reveals neither existence nor classification. */
+    private static final String REGISTRATION_FAILED = "<red>Registration failed. Please try again.";
     private static final String TOO_MANY_ATTEMPTS_KICK =
         "<red>Too many failed login attempts. Reconnect and try again.";
 
@@ -241,7 +243,14 @@ public final class AuthService {
         try {
             String classification = await(storage.classification(name)).orElse(null);
             if ("PREMIUM".equalsIgnoreCase(classification)) {
-                onMain.accept(() -> message(player, "<red>Premium accounts do not use passwords."));
+                // #32: this refusal is pre-proof, so pay a dummy BCrypt verify and answer with
+                // the wrong-password copy (no failure recorded, budget shown unspent) instead
+                // of leaking the PREMIUM classification by message or timing.
+                await(storage.dummyVerify(password));
+                int recorded = failures == null ? 0 : failures.currentFailures(name);
+                int remaining = Math.max(0, settings().login().maxFailures() - recorded);
+                onMain.accept(() -> message(player,
+                    "<red>Incorrect password. " + remaining + " attempts remaining."));
                 return;
             }
             // A name that exhausted its failure budget stays refused — even with the correct
@@ -311,7 +320,10 @@ public final class AuthService {
         try {
             String classification = await(storage.classification(name)).orElse(null);
             if ("PREMIUM".equalsIgnoreCase(classification)) {
-                onMain.accept(() -> message(player, "<red>Premium accounts do not use passwords."));
+                // #32: pre-proof classification refusal — dummy verify for timing parity with
+                // the hashing registration path, generic copy so nothing is leaked.
+                await(storage.dummyVerify(password));
+                onMain.accept(() -> message(player, REGISTRATION_FAILED));
                 return;
             }
             // Bedrock names carry the Floodgate prefix, so a Mojang lookup can never classify them;
@@ -326,14 +338,12 @@ public final class AuthService {
             if (!bedrock && (enforceLookup || shadowLookup)) {
                 LookupResult result = nameLookup == null ? null : nameLookup.apply(name, remoteIp(player));
                 if (enforceLookup && (result == null || !result.isNotPremium())) {
-                    String denial = result != null && result.isPremium()
-                        ? "<red>Premium accounts do not use passwords."
-                        : "<red>Unable to verify your account name. Try again later.";
-                    onMain.accept(() -> message(player, denial));
+                    // #32: confirmed-premium and unverifiable names share one generic refusal.
+                    onMain.accept(() -> message(player, REGISTRATION_FAILED));
                     return;
                 }
                 if (shadowLookup && result != null && result.isPremium()) {
-                    onMain.accept(() -> message(player, "<red>Premium accounts do not use passwords."));
+                    onMain.accept(() -> message(player, REGISTRATION_FAILED));
                     return;
                 }
             }
@@ -341,7 +351,8 @@ public final class AuthService {
                 ? storage.registerOffline(name, password)
                 : storage.registerPlayer(name, password));
             if (!registered) {
-                onMain.accept(() -> message(player, "<red>That account is already registered. Use /login."));
+                // #32: existence is pre-proof in the register flow, so refuse generically.
+                onMain.accept(() -> message(player, REGISTRATION_FAILED));
                 return;
             }
             registrationsPerIp.computeIfAbsent(ip, key -> new AtomicInteger()).incrementAndGet();
@@ -367,7 +378,7 @@ public final class AuthService {
             onMain.accept(() -> message(player, SERVER_BUSY));
         } catch (Exception ex) {
             plugin.getLogger().log(Level.WARNING, "Registration failed for " + name, ex);
-            onMain.accept(() -> message(player, "<red>Registration failed. Please try again."));
+            onMain.accept(() -> message(player, REGISTRATION_FAILED));
         }
     }
 

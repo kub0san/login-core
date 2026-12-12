@@ -1359,6 +1359,176 @@ class StorageTest {
     }
 
     @Test
+    void missingOrUnsupportedAccountVerifyRunsDummyBcryptWork() throws Exception {
+        // #32: a missing/unsupported account must pay the same BCrypt cost as a real
+        // verify, so response timing cannot enumerate accounts. Counting workers
+        // submissions plus a cost floor on elapsed time proves the dummy verify ran
+        // (an instant null-hash return submits no work and takes ~0ms).
+        AtomicInteger bcryptTasks = new AtomicInteger();
+        Executor counting = runnable -> {
+            bcryptTasks.incrementAndGet();
+            ForkJoinPool.commonPool().execute(runnable);
+        };
+        Path database = temporaryDirectory.resolve("dummy-verify.db");
+        try (Storage storage = new Storage(database, Duration.ofDays(7), counting);
+             Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("RealGuy", "hunter2").get());
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE accounts SET password = ? WHERE username = 'realguy' COLLATE NOCASE")) {
+                update.setString(1, "not-a-bcrypt-hash");
+                assertEquals(1, update.executeUpdate());
+            }
+
+            bcryptTasks.set(0);
+            long started = System.nanoTime();
+            assertFalse(storage.verifyPassword("NoSuchGuy", "hunter2").get(),
+                "a missing account must not verify");
+            long missingMillis = (System.nanoTime() - started) / 1_000_000;
+            assertEquals(1, bcryptTasks.get(), "missing-account verify must submit BCrypt work");
+            assertTrue(missingMillis >= 40,
+                "missing-account verify must pay dummy BCrypt cost, took " + missingMillis + "ms");
+
+            bcryptTasks.set(0);
+            started = System.nanoTime();
+            assertFalse(storage.verifyPassword("RealGuy", "hunter2").get(),
+                "an unsupported stored hash must not verify");
+            long unsupportedMillis = (System.nanoTime() - started) / 1_000_000;
+            assertEquals(1, bcryptTasks.get(), "unsupported-hash verify must submit BCrypt work");
+            assertTrue(unsupportedMillis >= 40,
+                "unsupported-hash verify must pay dummy BCrypt cost, took " + unsupportedMillis + "ms");
+
+            bcryptTasks.set(0);
+            started = System.nanoTime();
+            assertTrue(storage.verifiedPasswordHash("NoSuchGuy", "hunter2").get().isEmpty());
+            long verifiedHashMillis = (System.nanoTime() - started) / 1_000_000;
+            assertEquals(1, bcryptTasks.get(), "verifiedPasswordHash must submit dummy BCrypt work");
+            assertTrue(verifiedHashMillis >= 40,
+                "verifiedPasswordHash for a missing account must pay dummy cost, took " + verifiedHashMillis + "ms");
+        }
+    }
+
+    @Test
+    void dummyVerifySeamRunsBcryptWorkAndAlwaysReturnsFalse() throws Exception {
+        AtomicInteger bcryptTasks = new AtomicInteger();
+        Executor counting = runnable -> {
+            bcryptTasks.incrementAndGet();
+            ForkJoinPool.commonPool().execute(runnable);
+        };
+        try (Storage storage = new Storage(temporaryDirectory.resolve("dummy-seam.db"),
+             Duration.ofDays(7), counting)) {
+            long started = System.nanoTime();
+            assertFalse(storage.dummyVerify("hunter2").get(), "the dummy seam never grants a login");
+            long elapsedMillis = (System.nanoTime() - started) / 1_000_000;
+            assertEquals(1, bcryptTasks.get(), "the dummy seam must run on the BCrypt workers");
+            assertTrue(elapsedMillis >= 40,
+                "the dummy seam must pay BCrypt cost, took " + elapsedMillis + "ms");
+            assertFalse(storage.dummyVerify(null).get(), "a null password must not verify either");
+        }
+    }
+
+    @Test
+    void successfulVerifyRehashesLegacyLowCostHashToCurrentCost() throws Exception {
+        Path database = temporaryDirectory.resolve("rehash-on-login.db");
+        try (GatedWorkers workers = new GatedWorkers();
+             Storage storage = new Storage(database, Duration.ofDays(7), workers);
+             Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("LegacyGuy", "hunter2").get());
+            String legacyHash = BCrypt.hashpw("hunter2", BCrypt.gensalt(6));
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE accounts SET password = ? WHERE username = 'legacyguy' COLLATE NOCASE")) {
+                update.setString(1, legacyHash);
+                assertEquals(1, update.executeUpdate());
+            }
+            workers.arm();
+
+            CompletableFuture<Boolean> attempt = storage.verifyPassword("LegacyGuy", "hunter2");
+            assertTrue(workers.awaitStarted(0), "verification must be running");
+            workers.releaseTask(0);
+            assertTrue(attempt.get(10, TimeUnit.SECONDS),
+                "the login completes on the proof alone, without waiting for the rehash");
+            assertTrue(workers.awaitStarted(1), "the rehash must be queued on the workers pool");
+            workers.releaseTask(1);
+            workers.releaseAll();
+
+            // Poll the SQL-thread read until the fire-and-forget rehash lands (deadline, not a blind sleep).
+            String upgraded = storage.authmePassword("LegacyGuy").get().orElseThrow();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!upgraded.startsWith("$2a$12$") && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+                upgraded = storage.authmePassword("LegacyGuy").get().orElseThrow();
+            }
+            assertTrue(upgraded.startsWith("$2a$12$"),
+                "a successful login must upgrade a cost-6 hash to the current cost, got: " + upgraded);
+            assertNotEquals(legacyHash, upgraded);
+            assertTrue(storage.verifyPassword("LegacyGuy", "hunter2").get(),
+                "the upgraded hash must still verify the same password");
+            assertFalse(storage.verifyPassword("LegacyGuy", "wrongpass").get(),
+                "a wrong password must still fail against the upgraded hash");
+        }
+    }
+
+    @Test
+    void verifyDoesNotRehashCurrentCostHashOrAfterFailedVerify() throws Exception {
+        Path database = temporaryDirectory.resolve("no-rehash.db");
+        try (GatedWorkers workers = new GatedWorkers();
+             Storage storage = new Storage(database, Duration.ofDays(7), workers);
+             Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("CurrentGuy", "hunter2").get());
+            String currentHash = storage.authmePassword("CurrentGuy").get().orElseThrow();
+            assertTrue(storage.registerPlayer("LegacyGuy", "hunter2").get());
+            String legacyHash = BCrypt.hashpw("hunter2", BCrypt.gensalt(6));
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE accounts SET password = ? WHERE username = 'legacyguy' COLLATE NOCASE")) {
+                update.setString(1, legacyHash);
+                assertEquals(1, update.executeUpdate());
+            }
+
+            workers.arm();
+            CompletableFuture<Boolean> currentAttempt = storage.verifyPassword("CurrentGuy", "hunter2");
+            assertTrue(workers.awaitStarted(0), "current-cost verification must be running");
+            workers.releaseTask(0);
+            assertTrue(currentAttempt.get(10, TimeUnit.SECONDS));
+            assertEquals(1, workers.submitted.get(),
+                "an already-current hash must not schedule a rehash");
+            assertEquals(currentHash, storage.authmePassword("CurrentGuy").get().orElseThrow(),
+                "an already-current hash must be left byte-identical");
+
+            workers.arm();
+            CompletableFuture<Boolean> failedAttempt = storage.verifyPassword("LegacyGuy", "wrongpass");
+            assertTrue(workers.awaitStarted(0), "failed verification must be running");
+            workers.releaseTask(0);
+            assertFalse(failedAttempt.get(10, TimeUnit.SECONDS));
+            assertEquals(1, workers.submitted.get(),
+                "a failed verify must not schedule a rehash");
+            assertEquals(legacyHash, storage.authmePassword("LegacyGuy").get().orElseThrow(),
+                "a failed verify must leave the legacy hash untouched");
+            workers.releaseAll();
+        }
+    }
+
+    @Test
+    void verifiedPasswordHashDoesNotRehash() throws Exception {
+        // Rehash-on-login lives in verifyPassword only: verifiedPasswordHash also feeds the
+        // hash-bound /changepassword and /claim writes, which a racing rehash would spuriously refuse.
+        Path database = temporaryDirectory.resolve("verified-hash-no-rehash.db");
+        try (Storage storage = new Storage(database, Duration.ofDays(7));
+             Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("LegacyGuy", "hunter2").get());
+            String legacyHash = BCrypt.hashpw("hunter2", BCrypt.gensalt(6));
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE accounts SET password = ? WHERE username = 'legacyguy' COLLATE NOCASE")) {
+                update.setString(1, legacyHash);
+                assertEquals(1, update.executeUpdate());
+            }
+
+            assertEquals(Optional.of(legacyHash),
+                storage.verifiedPasswordHash("LegacyGuy", "hunter2").get());
+            assertEquals(legacyHash, storage.authmePassword("LegacyGuy").get().orElseThrow(),
+                "verifiedPasswordHash must return the stored hash without rewriting it");
+        }
+    }
+
+    @Test
     void concurrentBlockingPasswordChecksCompleteWithoutDeadlock() throws Exception {
         // Regression: command handlers occupy the worker pool's core threads and block on Storage
         // futures. Storage BCrypt must not run on that same pool, or both BCrypt tasks queue behind

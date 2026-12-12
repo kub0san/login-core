@@ -79,6 +79,25 @@ class ClaimCommandTest {
     }
 
     @Test
+    void storedPremiumOldNameSharesTheGenericClaimMessage() throws Exception {
+        // #32: the stored-PREMIUM refusal is pre-proof, so it must not read differently
+        // from a wrong password or an unknown account.
+        storage.setClassification("PremiumGuy", "PREMIUM").get();
+        storage.registerPlayer("PremiumGuy", "secret12").get();
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+
+        assertTrue(command.onCommand(player.player(), null, "claim",
+            new String[]{"PremiumGuy", "secret12"}));
+
+        assertEquals(1, player.messages().size(), player.transcript());
+        assertEquals("Claim failed. Check the old name and password.", player.messages().get(0),
+            player.transcript());
+        assertFalse(player.transcript().toLowerCase().contains("premium"), player.transcript());
+        assertTrue(storage.isRegistered("PremiumGuy").get(), "a refused claim must not transfer the account");
+        assertFalse(storage.isRegistered("NewGuy").get());
+    }
+
+    @Test
     void sixthAttemptFromFreshIpIsRefusedEvenWithTheCorrectPassword() throws Exception {
         Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
         for (int attempt = 0; attempt < 5; attempt++) {
