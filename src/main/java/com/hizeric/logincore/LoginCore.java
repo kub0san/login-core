@@ -176,6 +176,22 @@ public final class LoginCore extends JavaPlugin {
             new ThreadPoolExecutor.AbortPolicy());
     }
 
+    /** ENFORCE+unavailable is SEVERE; SHADOW (and any non-ENFORCE) is WARNING, never INFO. */
+    static Level premiumAvailabilityLevel(String mode, boolean available) {
+        if (available) {
+            return Level.INFO;
+        }
+        return "ENFORCE".equalsIgnoreCase(mode) ? Level.SEVERE : Level.WARNING;
+    }
+
+    /** Logs premium-verification state truthfully at enable time; the only place this is decided. */
+    static void logPremiumAvailability(Logger logger, String mode, boolean available) {
+        logger.log(premiumAvailabilityLevel(mode, available), available
+            ? "login-core login verification is active in " + mode + " mode."
+            : "login-core premium verification is NOT active in " + mode + " mode: "
+                + "PacketEvents support is unavailable, premium handshakes will not run.");
+    }
+
     /** Shared main-thread seam: schedule while enabled, log and drop once disabled. */
     static Consumer<Runnable> mainThread(JavaPlugin plugin) {
         return action -> {
@@ -326,7 +342,7 @@ public final class LoginCore extends JavaPlugin {
             getServer().getPluginManager().registerEvents(authListener, this);
 
             AdminCommand adminCommand =
-                new AdminCommand(this, storage, mojang, workers, loginMetrics, sessionStore);
+                new AdminCommand(this, storage, mojang, workers, loginMetrics, sessionStore, premiumSupport);
             getCommand("logincore").setExecutor(adminCommand);
             getCommand("logincore").setTabCompleter(adminCommand);
 
@@ -399,7 +415,9 @@ public final class LoginCore extends JavaPlugin {
                     @EventHandler public void onRegister(RegisterEvent event) { pearls.restoreFor(event.getPlayer()); }
                 }, this);
             }
-            getLogger().info("login-core login verification is active in " + getConfig().getString("mode") + " mode.");
+            // NoOp covers both PE-absent and PE-not-initialized, so this one check is enough.
+            logPremiumAvailability(getLogger(), getSettings().mode(),
+                premiumSupport != null && premiumSupport.available());
         } catch (SQLException | IOException ex) {
             getLogger().severe("login-core could not initialize required storage or encryption: " + ex.getMessage());
             getServer().getPluginManager().disablePlugin(this);

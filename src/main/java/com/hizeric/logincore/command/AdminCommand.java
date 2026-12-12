@@ -3,6 +3,7 @@ package com.hizeric.logincore.command;
 import com.hizeric.logincore.LoginCore;
 import com.hizeric.logincore.config.Settings;
 import com.hizeric.logincore.handshake.LoginMetrics;
+import com.hizeric.logincore.handshake.PremiumSupport;
 import com.hizeric.logincore.mojang.MojangClient;
 import com.hizeric.logincore.session.SessionStore;
 import com.hizeric.logincore.storage.Storage;
@@ -37,6 +38,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
     private final ExecutorService workers;
     private final LoginMetrics loginMetrics;
     private final SessionStore sessions;
+    private final PremiumSupport premiumSupport;
 
     public AdminCommand(JavaPlugin plugin, Storage storage, MojangClient mojang,
                         ExecutorService workers, LoginMetrics loginMetrics) {
@@ -45,12 +47,23 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
 
     public AdminCommand(JavaPlugin plugin, Storage storage, MojangClient mojang,
                         ExecutorService workers, LoginMetrics loginMetrics, SessionStore sessions) {
+        this(plugin, storage, mojang, workers, loginMetrics, sessions, null);
+    }
+
+    public AdminCommand(JavaPlugin plugin, Storage storage, MojangClient mojang,
+                        ExecutorService workers, LoginMetrics loginMetrics, SessionStore sessions,
+                        PremiumSupport premiumSupport) {
         this.plugin = plugin;
         this.storage = storage;
         this.mojang = mojang;
         this.workers = workers;
         this.loginMetrics = loginMetrics;
         this.sessions = sessions;
+        this.premiumSupport = premiumSupport;
+    }
+
+    private boolean packetEventsAvailable() {
+        return premiumSupport != null && premiumSupport.available();
     }
 
     @Override
@@ -152,6 +165,7 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
             return;
         }
         sender.sendMessage(ChatColor.GOLD + "login-core mode: " + settingsSnapshot().mode());
+        sender.sendMessage(ChatColor.GRAY + "PacketEvents available: " + packetEventsAvailable());
         if (storage == null) {
             sender.sendMessage(ChatColor.RED + "Storage is unavailable.");
             return;
@@ -334,16 +348,22 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
                     return;
                 }
                 sender.sendMessage(statusJson(pluginVersion(), settingsSnapshot(),
-                    accountCount, sessionCount, onlineCount(), unauthenticatedCount()));
+                    accountCount, sessionCount, onlineCount(), unauthenticatedCount(), packetEventsAvailable()));
             })));
     }
 
     static String statusJson(String version, Settings settings, int accounts, int liveSessions,
                              int onlinePlayers, int unauthenticated) {
+        return statusJson(version, settings, accounts, liveSessions, onlinePlayers, unauthenticated, false);
+    }
+
+    static String statusJson(String version, Settings settings, int accounts, int liveSessions,
+                             int onlinePlayers, int unauthenticated, boolean packetEventsAvailable) {
         return "{"
             + "\"version\":\"" + version + "\""
             + ",\"schema_version\":" + Storage.currentSchemaVersion()
             + ",\"premium_mode\":\"" + settings.mode() + "\""
+            + ",\"packetevents_available\":" + packetEventsAvailable
             + ",\"bedrock_enabled\":" + settings.bedrock().enabled()
             + ",\"bedrock_auth_mode\":\"" + settings.bedrock().authMode() + "\""
             + ",\"session_enabled\":" + settings.session().enabled()
