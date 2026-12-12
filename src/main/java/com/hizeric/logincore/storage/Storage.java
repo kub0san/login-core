@@ -1492,7 +1492,10 @@ public final class Storage implements AutoCloseable, Db {
     /**
      * Hashes the cookie token and verifies its restore_tokens record before reading the archive:
      * the record must be unconsumed, unexpired, unreplaced and bound to this name and IP. Tokens
-     * without a record are rejected; only tokens issued into restore_tokens can restore.
+     * without a record may still restore via the hardened legacy fallback (see
+     * {@link #legacyEvictedRow}): a UUID-shaped token archived before restore_tokens existed,
+     * bound to the archived name and to {@code evicted_at + restoreTokenTtl}. evicted_accounts
+     * has no IP column, so the legacy path cannot mirror the managed IP binding.
      */
     public CompletableFuture<Optional<EvictedAccount>> findEvicted(
         String token, String name, InetSocketAddress address) {
@@ -1503,17 +1506,23 @@ public final class Storage implements AutoCloseable, Db {
         throws SQLException {
         String hash = AccountCookie.hash(rawToken);
         if (tokenState(hash, rawToken, name, remoteIp) == TokenState.REJECTED) {
-            return legacyEvictedRow(rawToken);
+            return legacyEvictedRow(rawToken, name);
         }
         return findEvictedByKey(hash);
     }
 
     /**
-     * Legacy fallback: pre-restore_tokens accounts were archived under their raw UUID
-     * account_token, which never got a restore_tokens record. Accept only a UUID-shaped
-     * presented token that constant-time matches the archived token.
+     * Legacy fallback (#22): pre-restore_tokens accounts were archived under their raw UUID
+     * account_token, which never got a restore_tokens record. Hardened to mirror the managed
+     * path as far as the evicted_accounts schema allows: the presented token must be
+     * UUID-shaped and constant-time match the archived token, must be within the same TTL the
+     * managed tokens use ({@code evicted_at + restoreTokenTtl}; a NULL evicted_at — impossible
+     * under the NOT NULL DDL, so only a foreign table shape can produce one — fails closed as
+     * expired), and the joining name must match the archived old_username, or differ only when
+     * a premium identity now holds that archived name (the tokenState premium-takeover
+     * exception). There is no IP binding: evicted_accounts has no IP column.
      */
-    private Optional<EvictedAccount> legacyEvictedRow(String rawToken) throws SQLException {
+    private Optional<EvictedAccount> legacyEvictedRow(String rawToken, String name) throws SQLException {
         if (rawToken == null || rawToken.isBlank()) {
             return Optional.empty();
         }
@@ -1522,13 +1531,36 @@ public final class Storage implements AutoCloseable, Db {
         } catch (IllegalArgumentException ex) {
             return Optional.empty();
         }
-        Optional<EvictedAccount> row = findEvictedByKey(rawToken);
-        if (row.isPresent() && row.get().token() != null && MessageDigest.isEqual(
-                rawToken.getBytes(StandardCharsets.UTF_8),
-                row.get().token().getBytes(StandardCharsets.UTF_8))) {
-            return row;
+        String oldUsername;
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT token, old_username, evicted_at FROM evicted_accounts WHERE token = ?")) {
+            statement.setString(1, rawToken);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()
+                    || result.getString("token") == null
+                    || !MessageDigest.isEqual(
+                        rawToken.getBytes(StandardCharsets.UTF_8),
+                        result.getString("token").getBytes(StandardCharsets.UTF_8))) {
+                    return Optional.empty();
+                }
+                Object evictedAt = result.getObject("evicted_at");
+                if (evictedAt == null
+                    || ((Number) evictedAt).longValue()
+                        <= Instant.now().toEpochMilli() - restoreTokenTtl.toMillis()) {
+                    return Optional.empty();
+                }
+                oldUsername = result.getString("old_username");
+            }
         }
-        return Optional.empty();
+        if (name == null || oldUsername == null) {
+            return Optional.empty();
+        }
+        String archivedKey = classificationKey(oldUsername);
+        if (!classificationKey(name).equals(archivedKey)
+            && !"PREMIUM".equals(storedClassification(archivedKey))) {
+            return Optional.empty();
+        }
+        return findEvictedByKey(rawToken);
     }
 
     private Optional<EvictedAccount> findEvictedByKey(String token) throws SQLException {
@@ -1615,7 +1647,7 @@ public final class Storage implements AutoCloseable, Db {
         return submit(() -> inTransaction(() -> {
             TokenState state = tokenState(hash, rawToken, joiningName, remoteIp);
             Optional<EvictedAccount> archived = state == TokenState.REJECTED
-                ? legacyEvictedRow(rawToken)
+                ? legacyEvictedRow(rawToken, joiningName)
                 : findEvictedByKey(hash);
             if (archived.isEmpty()) {
                 connection.rollback();
