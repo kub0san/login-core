@@ -1,6 +1,7 @@
 package com.hizeric.logincore.auth;
 
 import com.hizeric.logincore.bedrock.BedrockSupport;
+import com.hizeric.logincore.command.InputSanitizer;
 import com.hizeric.logincore.events.LoginEvent;
 import com.hizeric.logincore.events.RegisterEvent;
 import com.hizeric.logincore.mojang.MojangClient;
@@ -40,6 +41,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.logging.Level;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -179,13 +181,17 @@ public final class LoginListener implements Listener {
         this.onlinePlayerLookup = bukkitOnlinePlayerLookup(plugin);
     }
 
+    /** Sanitizes an attacker-controlled pre-login name before it reaches a log line. */
+    private static String logName(String name) {
+        return InputSanitizer.sanitizeForLog(name);
+    }
+
     private static Function<String, Player> bukkitOnlinePlayerLookup(Plugin plugin) {
         return name -> {
             try {
                 return Bukkit.getPlayerExact(name);
             } catch (RuntimeException ex) {
-                plugin.getLogger().fine("Could not look up an online squatter for " + name
-                    + ": " + ex.getMessage());
+                plugin.getLogger().log(Level.FINE, "Could not look up an online squatter for " + logName(name), ex);
                 return null;
             }
         };
@@ -239,8 +245,8 @@ public final class LoginListener implements Listener {
         try {
             resolveLoginProfile(event);
         } catch (RuntimeException ex) {
-            plugin.getLogger().severe("Could not resolve the login profile for " + event.getName()
-                + "; refusing login: " + ex.getMessage());
+            plugin.getLogger().log(Level.SEVERE, "Could not resolve the login profile for "
+                + logName(event.getName()) + "; refusing login", ex);
             try {
                 event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("identity-conflict"));
             } catch (RuntimeException ignored) {
@@ -298,13 +304,13 @@ public final class LoginListener implements Listener {
             }
             resolved = await(storage.resolveOfflineIdentity(event.getName(), original));
         } catch (CompletionException | RejectedExecutionException | IllegalStateException ex) {
-            plugin.getLogger().severe("Offline identity resolution failed for " + event.getName()
-                + ": " + ex.getMessage());
+            plugin.getLogger().log(Level.SEVERE, "Offline identity resolution failed for "
+                + logName(event.getName()), ex);
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("identity-conflict"));
             return;
         }
         if (resolved.status() == Storage.OfflineResolveStatus.CONFLICT || resolved.stableUuid().isEmpty()) {
-            plugin.getLogger().warning("Offline identity conflict for " + event.getName() + "; refusing login");
+            plugin.getLogger().warning("Offline identity conflict for " + logName(event.getName()) + "; refusing login");
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("identity-conflict"));
             return;
         }
@@ -394,7 +400,7 @@ public final class LoginListener implements Listener {
             // Single transactional commit, on the async pre-login thread: never on the main thread.
             CommitResult result = commitIdentity(session, event.getUniqueId());
             if (result == CommitResult.CONFLICT) {
-                plugin.getLogger().severe("Premium identity for " + session.name()
+                plugin.getLogger().severe("Premium identity for " + logName(session.name())
                     + " could not be persisted; refusing to grant access.");
                 authState.logout(event.getUniqueId());
                 event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("account-conflict"));
@@ -411,7 +417,7 @@ public final class LoginListener implements Listener {
                     return;
                 }
                 if (!register.test(event.getName(), randomPassword())) {
-                    plugin.getLogger().severe("Could not prepare the account for " + event.getName());
+                    plugin.getLogger().severe("Could not prepare the account for " + logName(event.getName()));
                     authState.logout(event.getUniqueId());
                     event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("account-conflict"));
                     return;
@@ -428,15 +434,15 @@ public final class LoginListener implements Listener {
                 try {
                     token = await(storage.authmeToken(event.getName())).orElse("");
                 } catch (CompletionException | RejectedExecutionException ex) {
-                    plugin.getLogger().warning("Could not read the created account token for "
-                        + event.getName() + ": " + ex.getMessage());
+                    plugin.getLogger().log(Level.WARNING, "Could not read the created account token for "
+                        + logName(event.getName()), ex);
                 }
                 pendingRegistrations.put(key, token);
                 pendingRegistrationCreatedAt.put(key, System.currentTimeMillis());
             }
         } catch (RuntimeException ex) {
-            plugin.getLogger().severe("Login verification rejected the verified login for "
-                + event.getName() + ": " + ex.getMessage());
+            plugin.getLogger().log(Level.SEVERE, "Login verification rejected the verified login for "
+                + logName(event.getName()), ex);
             // A pre-login kick gets no PlayerQuitEvent, so clear any authentication set before the failure.
             authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
@@ -496,8 +502,8 @@ public final class LoginListener implements Listener {
             }
             return false;
         } catch (RuntimeException ex) {
-            plugin.getLogger().warning("IP session restore failed for " + event.getName()
-                + "; refusing session grant: " + ex.getMessage());
+            plugin.getLogger().log(Level.WARNING, "IP session restore failed for "
+                + logName(event.getName()) + "; refusing session grant", ex);
             authState.logout(event.getUniqueId());
             return false;
         }
@@ -518,8 +524,8 @@ public final class LoginListener implements Listener {
             try {
                 return lookupDuplicate(event.getName());
             } catch (RuntimeException ex) {
-                plugin.getLogger().fine("Could not check for an online duplicate of " + event.getName()
-                    + ": " + ex.getMessage());
+                plugin.getLogger().log(Level.FINE, "Could not check for an online duplicate of "
+                    + logName(event.getName()), ex);
                 return false;
             }
         }
@@ -535,12 +541,12 @@ public final class LoginListener implements Listener {
             return result.get(1, TimeUnit.SECONDS);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            plugin.getLogger().fine("Duplicate check interrupted for " + event.getName()
-                + "; failing open");
+            plugin.getLogger().log(Level.FINE, "Duplicate check interrupted for "
+                + logName(event.getName()) + "; failing open", ex);
             return false;
         } catch (ExecutionException | TimeoutException | RuntimeException ex) {
-            plugin.getLogger().fine("Could not check for an online duplicate of " + event.getName()
-                + ": " + ex.getMessage());
+            plugin.getLogger().log(Level.FINE, "Could not check for an online duplicate of "
+                + logName(event.getName()), ex);
             return false;
         }
     }
@@ -582,7 +588,7 @@ public final class LoginListener implements Listener {
         if (verification.status() != MojangClient.SessionStatus.VERIFIED
             || verification.uuid() == null
             || verification.canonicalName() == null || verification.canonicalName().isBlank()) {
-            plugin.getLogger().warning("Refusing identity commit for " + session.name()
+            plugin.getLogger().warning("Refusing identity commit for " + logName(session.name())
                 + ": Mojang session is not verified");
             return CommitResult.CONFLICT;
         }
@@ -595,20 +601,21 @@ public final class LoginListener implements Listener {
                     if (!migrationEnabled) {
                         // Fail closed when eviction (and therefore reclaim) is off: no rename commit.
                         plugin.getLogger().warning("Premium rename migration is disabled; refusing "
-                            + oldName + " -> " + session.name());
+                            + logName(oldName) + " -> " + logName(session.name()));
                         return CommitResult.CONFLICT;
                     }
                     String newToken = UUID.randomUUID().toString();
                     Storage.RenameMigrationResult migrated = await(storage.migratePremiumRename(
                         oldName, session.name(), mojangUuid, newToken));
                     if (migrated != Storage.RenameMigrationResult.COMMITTED) {
-                        plugin.getLogger().severe("Premium rename " + oldName + " -> " + session.name()
+                        plugin.getLogger().severe("Premium rename " + logName(oldName)
+                            + " -> " + logName(session.name())
                             + " could not be persisted; refusing to grant access.");
                         return CommitResult.CONFLICT;
                     }
                     // Free the squatted name only now that the migration committed.
                     evictOnlineSquatter(session.name(), callerUuid);
-                    plugin.getLogger().info("Migrated premium identity " + oldName + " -> " + session.name());
+                    plugin.getLogger().info("Migrated premium identity " + logName(oldName) + " -> " + logName(session.name()));
                     return CommitResult.MIGRATED;
                 }
             }
@@ -632,8 +639,8 @@ public final class LoginListener implements Listener {
             try {
                 squatter = onlinePlayerLookup.apply(name);
             } catch (RuntimeException ex) {
-                plugin.getLogger().warning("Could not look up an online squatter for " + name
-                    + ": " + ex.getMessage());
+                plugin.getLogger().log(Level.WARNING, "Could not look up an online squatter for "
+                    + logName(name), ex);
                 return;
             }
             if (squatter == null) {
@@ -654,10 +661,10 @@ public final class LoginListener implements Listener {
                 verifiedSessions.consume(name, address);
                 authState.logout(squatter);
                 squatter.kick(message("account-conflict"));
-                plugin.getLogger().info("Evicted online squatter holding the name " + name);
+                plugin.getLogger().info("Evicted online squatter holding the name " + logName(name));
             } catch (RuntimeException ex) {
-                plugin.getLogger().warning("Could not cancel in-flight auth for online squatter " + name
-                    + ": " + ex.getMessage());
+                plugin.getLogger().log(Level.WARNING, "Could not cancel in-flight auth for online squatter "
+                    + logName(name), ex);
             }
         });
     }
@@ -684,8 +691,8 @@ public final class LoginListener implements Listener {
             String name = key.substring(0, key.indexOf('@'));
             storage.deleteAccountIfToken(name, token).whenComplete((deleted, error) -> {
                 if (error != null) {
-                    plugin.getLogger().warning("Could not sweep orphaned pending registration for "
-                        + name + ": " + error.getMessage());
+                    plugin.getLogger().log(Level.WARNING, "Could not sweep orphaned pending registration for "
+                        + logName(name), error);
                 }
             });
         }
@@ -715,8 +722,8 @@ public final class LoginListener implements Listener {
                 // exactly that row (token-matched) instead of orphaning the account.
                 storage.deleteAccountIfToken(name, createdToken).whenComplete((deleted, error) -> {
                     if (error != null) {
-                        plugin.getLogger().warning("Could not delete orphaned account for rejected join "
-                            + name + ": " + error.getMessage());
+                        plugin.getLogger().log(Level.WARNING, "Could not delete orphaned account for rejected join "
+                            + logName(name), error);
                     }
                 });
             }
@@ -764,7 +771,7 @@ public final class LoginListener implements Listener {
             result = CommitResult.CONFLICT;
         }
         if (result != CommitResult.COMMITTED && result != CommitResult.MIGRATED) {
-            plugin.getLogger().severe("Premium identity for " + session.name()
+            plugin.getLogger().severe("Premium identity for " + logName(session.name())
                 + " could not be persisted after password login; refusing to release.");
             onMain.accept(() -> player.kick(message("account-conflict")));
             onMain.accept(() -> authState.logout(player.getUniqueId()));

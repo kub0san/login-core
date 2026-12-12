@@ -13,6 +13,9 @@ public final class RateBudget {
     /** Shared bucket for null/blank IPs; all unknown-IP callers throttle together (conservative). */
     public static final String GLOBAL_IP_BUCKET = "__unknown__";
 
+    /** Dedicated per-IP bucket for admin-triggered lookups, so they never burn the shared unknown-IP bucket. */
+    public static final String ADMIN_IP_BUCKET = "__admin__";
+
     private static final int MAX_TRACKED_IPS = 10_000;
     private final int globalLimit;
     private final Duration globalWindow;

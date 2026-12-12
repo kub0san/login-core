@@ -35,6 +35,27 @@ public final class InputSanitizer {
         return false;
     }
 
+    private static final int MAX_LOG_NAME_LENGTH = 64;
+
+    /**
+     * Makes an attacker-controlled name safe for a log line: strips C0 controls
+     * (CR/LF/NUL/...) and DEL so it cannot forge extra log lines, and caps length.
+     * This is log sanitizing only, not MiniMessage escaping (see {@link #escapeMiniMessage}).
+     */
+    public static String sanitizeForLog(String value) {
+        if (value == null) {
+            return "";
+        }
+        StringBuilder result = new StringBuilder(Math.min(value.length(), MAX_LOG_NAME_LENGTH));
+        for (int index = 0; index < value.length() && result.length() < MAX_LOG_NAME_LENGTH; index++) {
+            char character = value.charAt(index);
+            if (character >= 0x20 && character != 0x7f) {
+                result.append(character);
+            }
+        }
+        return result.toString();
+    }
+
     /** Minecraft-style player name: 1..16 letters, digits or underscores. */
     public static boolean validName(String value) {
         return value != null && NAME.matcher(value).matches();
