@@ -51,6 +51,8 @@ public final class AuthService {
     public static final String THROTTLED = "<red>Too many attempts. Please wait a moment.";
     public static final String SERVER_BUSY = "<red>Server is busy. Please try again.";
     public static final String LOGIN_FAILED = "<red>Login failed. Please try again.";
+    private static final String TOO_MANY_ATTEMPTS_KICK =
+        "<red>Too many failed login attempts. Reconnect and try again.";
 
     /** Per-future storage wait bound (seconds); package-private seam so tests can shorten it. */
     long storageTimeoutSeconds = 5;
@@ -242,6 +244,15 @@ public final class AuthService {
                 onMain.accept(() -> message(player, "<red>Premium accounts do not use passwords."));
                 return;
             }
+            // A name that exhausted its failure budget stays refused — even with the correct
+            // password, from a fresh IP/reconnect — until the window lapses; checking before
+            // verifyPassword keeps every reconnect from restarting BCrypt guessing (#13). The
+            // PREMIUM refusal above stays first, so a locked premium-stored name still gets it.
+            // Keyed by the same normalized name recordFailure/reset use below.
+            if (failures.isLocked(name)) {
+                onMain.accept(() -> player.kick(miniMessage.deserialize(TOO_MANY_ATTEMPTS_KICK)));
+                return;
+            }
             if (await(storage.verifyPassword(name, password))) {
                 // The hook may commit an identity and hash a password; run it off main, then use
                 // its result in the main callback. Persist the logged-in flag only after it grants,
@@ -275,8 +286,7 @@ public final class AuthService {
             int failureCount = failures.recordFailure(name);
             int maxFailures = settings().login().maxFailures();
             if (failureCount >= maxFailures) {
-                onMain.accept(() -> player.kick(miniMessage.deserialize(
-                    "<red>Too many failed login attempts. Reconnect and try again.")));
+                onMain.accept(() -> player.kick(miniMessage.deserialize(TOO_MANY_ATTEMPTS_KICK)));
             } else {
                 int remaining = Math.max(0, maxFailures - failureCount);
                 onMain.accept(() -> message(player, "<red>Incorrect password. " + remaining + " attempts remaining."));
