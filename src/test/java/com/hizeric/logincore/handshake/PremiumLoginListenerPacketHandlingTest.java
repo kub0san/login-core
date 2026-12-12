@@ -91,6 +91,49 @@ class PremiumLoginListenerPacketHandlingTest {
     }
 
     @Test
+    void loginStartWithNullChannelIsCancelled() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("login-null-channel.db"))) {
+            PremiumLoginListener listener = new PremiumLoginListener(TestPlugin.create(), storage,
+                new VerifiedSessions(), null, null, null, new LoginMetrics());
+            User user = PacketEventsTestSupport.fakeUser(null, ClientVersion.V_1_21_11);
+            ByteBuf buffer = PacketEventsTestSupport.loginStartBuffer(NAME, USER_UUID);
+            PacketReceiveEvent event = PacketEventsTestSupport.fakeEvent(
+                null, user, PacketType.Login.Client.LOGIN_START, buffer);
+
+            listener.onPacketReceive(event);
+
+            assertTrue(event.isCancelled(),
+                "a LOGIN_START with no channel must be cancelled, never forwarded (#40)");
+            assertEquals(0, fakeApi.sentCount(WrapperLoginServerDisconnect.class),
+                "there is no channel to disconnect on");
+            assertTrue(attempts(listener).isEmpty(), "no attempt may be created");
+            buffer.release();
+        }
+    }
+
+    @Test
+    void loginStartWithInactiveChannelIsCancelled() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("login-inactive-channel.db"))) {
+            PremiumLoginListener listener = new PremiumLoginListener(TestPlugin.create(), storage,
+                new VerifiedSessions(), null, null, null, new LoginMetrics());
+            EmbeddedChannel channel = new EmbeddedChannel();
+            channel.close();
+            assertTrue(!channel.isActive(), "the channel under test must be inactive");
+            User user = PacketEventsTestSupport.fakeUser(channel, ClientVersion.V_1_21_11);
+            ByteBuf buffer = PacketEventsTestSupport.loginStartBuffer(NAME, USER_UUID);
+            PacketReceiveEvent event = PacketEventsTestSupport.fakeEvent(
+                channel, user, PacketType.Login.Client.LOGIN_START, buffer);
+
+            listener.onPacketReceive(event);
+
+            assertTrue(event.isCancelled(),
+                "a LOGIN_START on an inactive channel must be cancelled, never forwarded (#40)");
+            assertTrue(attempts(listener).isEmpty(), "no attempt may be created");
+            buffer.release();
+        }
+    }
+
+    @Test
     void encryptionResponseWithoutAttemptIsCancelledOnly() throws Exception {
         try (Storage storage = new Storage(temporaryDirectory.resolve("enc-no-attempt.db"))) {
             PremiumLoginListener listener = new PremiumLoginListener(TestPlugin.create(), storage,

@@ -73,6 +73,66 @@ class SettingsTest {
     }
 
     @Test
+    void mojangThrottleAndRateLimitNumericsRejectNonPositiveValuesByKey() throws Exception {
+        Object[][] cases = {
+            {"mojang.global-lookups-per-10min", 0},
+            {"mojang.global-lookups-per-10min", -1},
+            {"throttle.per-ip-new-names-per-minute", 0},
+            {"throttle.per-ip-new-names-per-minute", -5},
+            {"throttle.max-pending-handshakes-per-ip", 0},
+            {"throttle.max-pending-handshakes-per-ip", -2},
+            {"rate-limit.ip-attempts-per-minute", 0},
+            {"rate-limit.ip-attempts-per-minute", -1},
+            {"rate-limit.cleanup-interval-seconds", 0},
+            {"rate-limit.cleanup-interval-seconds", -30},
+            {"handshake-timeout-seconds", 0},
+            {"handshake-timeout-seconds", -1},
+        };
+        for (Object[] c : cases) {
+            String key = (String) c[0];
+            Object value = c[1];
+            YamlConfiguration bad = bundled();
+            bad.set(key, value);
+            IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> Settings.from(bad, null, LOGGER), key + "=" + value);
+            assertTrue(ex.getMessage().contains(key),
+                "message must name " + key + ": " + ex.getMessage());
+            assertTrue(ex.getMessage().contains(String.valueOf(value)),
+                "message must name rejected value for " + key + ": " + ex.getMessage());
+        }
+    }
+
+    @Test
+    void pearlMaxAgeRejectsNonPositiveValuesByKey() throws Exception {
+        for (int value : new int[]{0, -24}) {
+            YamlConfiguration bad = bundled();
+            bad.set("persistence.ender-pearls.max-age-hours", value);
+            IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> Settings.from(bad, null, LOGGER), "max-age-hours=" + value);
+            assertTrue(ex.getMessage().contains("persistence.ender-pearls.max-age-hours"),
+                ex.getMessage());
+            assertTrue(ex.getMessage().contains(String.valueOf(value)), ex.getMessage());
+        }
+    }
+
+    @Test
+    void lookupUrlsRequireHttpsByKey() throws Exception {
+        YamlConfiguration badLookup = bundled();
+        badLookup.set("mojang.lookup-url", "http://api.minecraftservices.com/minecraft/profile/lookup/name/%s");
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+            () -> Settings.from(badLookup, null, LOGGER));
+        assertTrue(ex.getMessage().contains("mojang.lookup-url"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("https"), ex.getMessage());
+
+        YamlConfiguration badFallback = bundled();
+        badFallback.set("mojang.lookup-fallback-url", "http://api.mojang.com/users/profiles/minecraft/%s");
+        ex = assertThrows(IllegalArgumentException.class,
+            () -> Settings.from(badFallback, null, LOGGER));
+        assertTrue(ex.getMessage().contains("mojang.lookup-fallback-url"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("https"), ex.getMessage());
+    }
+
+    @Test
     void tempbanFallsBackToKickAtBuildTime() throws Exception {
         YamlConfiguration config = bundled();
         config.set("login.on-max-failures", "TEMPBAN");

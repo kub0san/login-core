@@ -45,6 +45,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executor;
@@ -54,6 +56,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -342,7 +345,7 @@ public final class LoginCore extends JavaPlugin {
             getServer().getPluginManager().registerEvents(authListener, this);
 
             AdminCommand adminCommand =
-                new AdminCommand(this, storage, mojang, workers, loginMetrics, sessionStore, premiumSupport);
+                new AdminCommand(this, storage, mojang, workers, loginMetrics, sessionStore, premiumSupport, authState);
             getCommand("logincore").setExecutor(adminCommand);
             getCommand("logincore").setTabCompleter(adminCommand);
 
@@ -366,6 +369,11 @@ public final class LoginCore extends JavaPlugin {
                         }
                     });
                 }
+                storage.purgeRestoreTokens(System.currentTimeMillis()).whenComplete((purged, error) -> {
+                    if (error != null) {
+                        getLogger().warning("Restore token purge failed: " + error.getMessage());
+                    }
+                });
             }, cleanupSeconds * 20L, cleanupSeconds * 20L);
             Consumer<Runnable> onMain = mainThread(this);
             // One per-name failure budget shared by the password commands.
@@ -558,11 +566,29 @@ public final class LoginCore extends JavaPlugin {
         migrationEnabled = candidate.migrationEnabled();
         bedrockSettings = candidate.bedrock();
         sessionSettings = candidate.session();
-        if (getCommand("logincore") == null) {
-            getLogger().severe("The /logincore command is missing from plugin.yml.");
+        // Generic over the descriptor so a plugin.yml command can never drift past this check.
+        var declaredCommands = getDescription() == null ? null : getDescription().getCommands();
+        List<String> missing = missingDeclaredCommands(
+            declaredCommands == null ? List.of() : declaredCommands.keySet(),
+            name -> getCommand(name) != null);
+        for (String name : missing) {
+            getLogger().severe("The /" + name + " command is missing from plugin.yml.");
+        }
+        if (!missing.isEmpty()) {
             return false;
         }
         return true;
+    }
+
+    /** Declared plugin.yml commands with no registered {@code PluginCommand}, in declared order. */
+    static List<String> missingDeclaredCommands(Collection<String> declared, Predicate<String> registered) {
+        List<String> missing = new ArrayList<>();
+        for (String name : declared) {
+            if (!registered.test(name)) {
+                missing.add(name);
+            }
+        }
+        return List.copyOf(missing);
     }
 
     /** A lookup template is usable only with exactly one {@code %s} and no stray {@code %} characters. */

@@ -2,6 +2,7 @@ package com.hizeric.logincore.command;
 
 import com.hizeric.logincore.TestPlugin;
 import com.hizeric.logincore.TestUuids;
+import com.hizeric.logincore.command.PasswordCommandTestSupport.MutablePlayer;
 import com.hizeric.logincore.command.PasswordCommandTestSupport.Recorder;
 import com.hizeric.logincore.mojang.LookupResult;
 import com.hizeric.logincore.mojang.RateBudget;
@@ -14,6 +15,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -121,7 +124,9 @@ class RegisterCommandTest {
         assertFalse(state.isAuthenticated(TestUuids.of("existingguy")));
         assertTrue(storage.verifyPassword("ExistingGuy", "oldpass1").get());
         assertFalse(storage.verifyPassword("ExistingGuy", "newpass1").get());
-        assertTrue(player.said("already registered"), player.transcript());
+        // #32: existence is pre-proof here, so the refusal is the generic registration failure.
+        assertTrue(player.said("Registration failed. Please try again."), player.transcript());
+        assertFalse(player.said("already registered"), player.transcript());
     }
 
     @Test
@@ -133,7 +138,8 @@ class RegisterCommandTest {
 
         assertFalse(state.isAuthenticated(TestUuids.of("premiumguy")));
         assertFalse(storage.verifyPassword("PremiumGuy", "secret12").get());
-        assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
+        assertTrue(player.said("Registration failed. Please try again."), player.transcript());
+        assertFalse(player.transcript().toLowerCase().contains("premium"), player.transcript());
     }
 
     @Test
@@ -169,7 +175,8 @@ class RegisterCommandTest {
         assertFalse(storage.verifyPassword("Namesake", "secret12").get());
         assertTrue(storage.classification("Namesake").get().isEmpty());
         assertFalse(state.isAuthenticated(TestUuids.of("namesake")));
-        assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
+        assertTrue(player.said("Registration failed. Please try again."), player.transcript());
+        assertFalse(player.transcript().toLowerCase().contains("premium"), player.transcript());
     }
 
     @Test
@@ -187,7 +194,9 @@ class RegisterCommandTest {
         assertFalse(storage.verifyPassword("TimeoutGuy", "secret12").get());
         assertTrue(storage.classification("TimeoutGuy").get().isEmpty());
         assertFalse(state.isAuthenticated(TestUuids.of("timeoutguy")));
-        assertTrue(player.said("verify"), player.transcript());
+        // #32: an unverifiable name and a confirmed premium name share one generic refusal.
+        assertTrue(player.said("Registration failed. Please try again."), player.transcript());
+        assertFalse(player.said("Unable to verify"), player.transcript());
     }
 
     @Test
@@ -206,6 +215,8 @@ class RegisterCommandTest {
         assertFalse(storage.verifyPassword("PremiumGuy", "secret12").get());
         assertEquals("PREMIUM", storage.classification("PremiumGuy").get().orElseThrow());
         assertFalse(state.isAuthenticated(TestUuids.of("premiumguy")));
+        assertTrue(player.said("Registration failed. Please try again."), player.transcript());
+        assertFalse(player.transcript().toLowerCase().contains("premium"), player.transcript());
     }
 
     @Test
@@ -265,7 +276,8 @@ class RegisterCommandTest {
             "no registration row may be created for a confirmed premium name");
         assertTrue(storage.classification("ShadowVictim").get().isEmpty());
         assertFalse(state.isAuthenticated(TestUuids.of("shadowvictim")));
-        assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
+        assertTrue(player.said("Registration failed. Please try again."), player.transcript());
+        assertFalse(player.transcript().toLowerCase().contains("premium"), player.transcript());
     }
 
     @Test
@@ -313,6 +325,58 @@ class RegisterCommandTest {
     void tabCompletionNeverSuggestsPasswords() {
         assertTrue(command.onTabComplete(PasswordCommandTestSupport.player("OfflineGuy").player(), null,
             "register", new String[]{""}).isEmpty());
+    }
+
+    @Test
+    void concurrentSecondRegisterIsRefusedBusyAndNeverEntersSecondPath() throws Exception {
+        // #37: a second submit while the first registration is queued/in-flight must be
+        // refused busy before any lookup/BCrypt/DB work, exactly like /login's guard.
+        java.util.List<Runnable> queued = new CopyOnWriteArrayList<>();
+        Executor queueingWorkers = queued::add;
+        AtomicInteger lookups = new AtomicInteger();
+        RegisterCommand queuedCommand = new RegisterCommand(TestPlugin.create(), queueingWorkers, storage, state,
+            "ENFORCE", (name, ip) -> {
+                lookups.incrementAndGet();
+                return LookupResult.notPremium();
+            }, PasswordCommandTestSupport.permissiveBudget());
+        Recorder player = PasswordCommandTestSupport.player("DoubleGuy");
+
+        assertTrue(queuedCommand.onCommand(player.player(), null, "register",
+            new String[]{"secret12", "secret12"}));
+        assertEquals(1, queued.size(), "the first registration must be queued exactly once");
+
+        assertTrue(queuedCommand.onCommand(player.player(), null, "register",
+            new String[]{"otherpass", "otherpass"}));
+        assertEquals(1, queued.size(), "the concurrent second register must not queue a second worker path");
+        assertTrue(player.said("already in progress"), player.transcript());
+
+        queued.get(0).run();
+        assertEquals(1, lookups.get(), "only the first registration may reach the name lookup");
+        assertTrue(storage.verifyPassword("DoubleGuy", "secret12").get());
+        assertFalse(storage.verifyPassword("DoubleGuy", "otherpass").get());
+        assertTrue(storage.isRegistered("DoubleGuy").get());
+    }
+
+    @Test
+    void registrationUsesNameSnapshotCapturedAtSubmit() throws Exception {
+        // #37: the worker must not re-read the live Player name after submit; mutating it
+        // while the first registration is still queued must not redirect the account.
+        java.util.List<Runnable> queued = new CopyOnWriteArrayList<>();
+        Executor queueingWorkers = queued::add;
+        RegisterCommand queuedCommand = new RegisterCommand(TestPlugin.create(), queueingWorkers, storage, state,
+            "ENFORCE", (name, ip) -> LookupResult.notPremium(),
+            PasswordCommandTestSupport.permissiveBudget());
+        MutablePlayer player = PasswordCommandTestSupport.mutablePlayer("SnapshotGuy", "203.0.113.1");
+
+        assertTrue(queuedCommand.onCommand(player.recorder().player(), null, "register",
+            new String[]{"secret12", "secret12"}));
+        player.name().set("MutatedGuy");
+        queued.get(0).run();
+
+        assertTrue(storage.verifyPassword("SnapshotGuy", "secret12").get(),
+            "registration must commit under the submit-time name snapshot");
+        assertFalse(storage.isRegistered("MutatedGuy").get());
+        assertTrue(state.isAuthenticated(TestUuids.of("snapshotguy")));
     }
 
     @Test

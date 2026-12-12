@@ -54,7 +54,7 @@
                      "instance":  "server-9",
                      "bot":  "PwBot1",
                      "action":  "command",
-                     "command":  "/login PwNew456"
+                     "command":  "/login [REDACTED-TEST-PASSWORD]"
                  }
     },
     {

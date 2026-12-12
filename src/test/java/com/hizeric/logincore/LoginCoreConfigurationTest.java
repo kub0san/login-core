@@ -56,6 +56,24 @@ class LoginCoreConfigurationTest {
     }
 
     @Test
+    void missingDeclaredCommandsReportsEveryUnregisteredPluginYmlCommand() throws Exception {
+        YamlConfiguration pluginYml = new YamlConfiguration();
+        try (var reader = Files.newBufferedReader(
+                Path.of("src", "main", "resources", "plugin.yml"), StandardCharsets.UTF_8)) {
+            pluginYml.load(reader);
+        }
+        var declared = pluginYml.getConfigurationSection("commands").getKeys(false);
+        assertTrue(declared.containsAll(List.of(
+            "logincore", "login", "register", "changepassword", "claim", "logout")), declared.toString());
+        assertTrue(LoginCore.missingDeclaredCommands(declared, name -> true).isEmpty());
+        assertEquals(List.of("claim"),
+            LoginCore.missingDeclaredCommands(declared, name -> !"claim".equals(name)));
+        assertEquals(List.of("logincore", "logout"),
+            LoginCore.missingDeclaredCommands(List.of("logincore", "login", "logout"),
+                name -> "login".equals(name)));
+    }
+
+    @Test
     void lookupFailurePolicyAcceptsDeprecatedAllowAndDenyOnly() {
         assertTrue(LoginCore.validLookupFailurePolicy("ALLOW"));
         assertTrue(LoginCore.validLookupFailurePolicy("allow"));

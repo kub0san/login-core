@@ -26,6 +26,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -103,6 +104,89 @@ class StorageTest {
             assertEquals(Storage.ClassificationResult.ALREADY_DIFFERENT,
                 storage.setClassification("notch", "PREMIUM").get());
             assertEquals("OFFLINE", classification(connection, "notch"));
+        }
+    }
+
+    @Test
+    void snapshotMatchesSeparateReadsForLinkedPremiumAccount() throws Exception {
+        Path database = temporaryDirectory.resolve("snapshot-linked.db");
+        try (Storage storage = new Storage(database)) {
+            storage.putLink("Notch", UUID, "Notch", "AUTO").get();
+            storage.setClassification("Notch", "PREMIUM").get();
+            assertTrue(storage.registerPlayer("Notch", "secret12").get());
+
+            Storage.NameSnapshot snapshot = storage.snapshot("NOTCH").get();
+
+            assertTrue(snapshot.registered());
+            assertEquals(Optional.of("PREMIUM"), snapshot.classification());
+            assertEquals(UUID.toString(), snapshot.link().orElseThrow().mojangUuid());
+            assertEquals(storage.account("notch").get().link(), snapshot.link());
+            assertEquals(storage.classification("notch").get(), snapshot.classification());
+            assertEquals(storage.isRegistered("notch").get(), snapshot.registered());
+        }
+    }
+
+    @Test
+    void snapshotForUnknownAndBlankNamesIsEmpty() throws Exception {
+        Path database = temporaryDirectory.resolve("snapshot-unknown.db");
+        try (Storage storage = new Storage(database)) {
+            Storage.NameSnapshot unknown = storage.snapshot("Nobody").get();
+            assertFalse(unknown.registered());
+            assertTrue(unknown.link().isEmpty());
+            assertTrue(unknown.classification().isEmpty());
+
+            Storage.NameSnapshot blank = storage.snapshot("  ").get();
+            assertFalse(blank.registered());
+            assertTrue(blank.link().isEmpty());
+            assertTrue(blank.classification().isEmpty());
+        }
+    }
+
+    @Test
+    void snapshotCarriesNoPasswordHashField() {
+        List<String> components = new ArrayList<>();
+        for (var component : Storage.NameSnapshot.class.getRecordComponents()) {
+            components.add(component.getName());
+        }
+        assertEquals(List.of("link", "registered", "classification"), components,
+            "the snapshot must never expose a password hash to admin/premium readers (#40)");
+    }
+
+    @Test
+    void snapshotIsOneQueuedOperationNotThreeReads() throws Exception {
+        Path database = temporaryDirectory.resolve("snapshot-single-submit.db");
+        try (Storage storage = new Storage(database)) {
+            storage.putLink("Queued", UUID, "Queued", "AUTO").get();
+            CountDownLatch blockerStarted = new CountDownLatch(1);
+            CountDownLatch releaseBlocker = new CountDownLatch(1);
+            CompletableFuture<Object> blocker = storage.run(connection -> {
+                blockerStarted.countDown();
+                try {
+                    if (!releaseBlocker.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("test blocker was never released");
+                    }
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(ex);
+                }
+                return null;
+            });
+            try {
+                assertTrue(blockerStarted.await(10, TimeUnit.SECONDS),
+                    "the SQL thread must be held by the blocker");
+                CompletableFuture<Storage.NameSnapshot> snapshot = storage.snapshot("queued");
+                Field executorField = Storage.class.getDeclaredField("executor");
+                executorField.setAccessible(true);
+                ThreadPoolExecutor executor = (ThreadPoolExecutor) executorField.get(storage);
+                assertEquals(1, executor.getQueue().size(),
+                    "snapshot() must queue exactly one operation on the SQL thread (#40)");
+                releaseBlocker.countDown();
+                Storage.NameSnapshot result = snapshot.get(10, TimeUnit.SECONDS);
+                assertTrue(result.link().isPresent());
+                blocker.get(10, TimeUnit.SECONDS);
+            } finally {
+                releaseBlocker.countDown();
+            }
         }
     }
 
@@ -761,6 +845,167 @@ class StorageTest {
     }
 
     @Test
+    void resetAccountDeletesAllRowsForTargetAndLeavesOthers() throws Exception {
+        Path database = temporaryDirectory.resolve("reset-account.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            // Alice: account + link + classification + identity + restore token + live
+            // session + an evicted archive under her old name.
+            insertAccount(connection, "Alice", "alice-hash", 42L, "Alice",
+                "123e4567-e89b-12d3-a456-426614174001");
+            storage.putLink("Alice", UUID, "Alice", "AUTO").get();
+            storage.setClassification("Alice", "PREMIUM").get();
+            assertEquals(Storage.OfflineResolveStatus.CREATED,
+                storage.resolveOfflineIdentity("Alice",
+                    java.util.UUID.fromString("123e4567-e89b-12d3-a456-426614174002")).get().status());
+            String aliceRawToken = storage.issueRestoreToken("Alice", ADDRESS).get().orElseThrow();
+            insertLiveSession(connection, "alice-session-hash", "alice");
+            insertEvicted(connection, "alice-evicted-token", "Alice");
+            // Bob's archive merely references Alice's restore token as its key; it is NOT
+            // Alice's archive (old_username is Bob) and must survive.
+            insertEvicted(connection, AccountCookie.hash(aliceRawToken), "Bob");
+            // Bob: everything Alice has, untouched.
+            insertAccount(connection, "Bob", "bob-hash", 43L, "Bob",
+                "123e4567-e89b-12d3-a456-426614174003");
+            storage.setClassification("Bob", "OFFLINE").get();
+            assertEquals(Storage.OfflineResolveStatus.CREATED,
+                storage.resolveOfflineIdentity("Bob",
+                    java.util.UUID.fromString("123e4567-e89b-12d3-a456-426614174004")).get().status());
+            storage.issueRestoreToken("Bob", ADDRESS).get();
+            insertLiveSession(connection, "bob-session-hash", "bob");
+
+            assertEquals(Storage.ResetResult.RESET, storage.resetAccount("ALICE").get());
+
+            assertFalse(storage.isRegistered("alice").get());
+            assertTrue(storage.classification("alice").get().isEmpty());
+            assertTrue(storage.link("alice").get().isEmpty());
+            assertEquals(0, countMatching(connection,
+                "SELECT COUNT(*) FROM accounts WHERE username = 'alice' COLLATE NOCASE"));
+            assertEquals(0, countMatching(connection,
+                "SELECT COUNT(*) FROM offline_player_identities WHERE current_name_lower = 'alice'"));
+            assertEquals(0, countMatching(connection,
+                "SELECT COUNT(*) FROM restore_tokens WHERE name_lower = 'alice'"));
+            assertEquals(0, countMatching(connection,
+                "SELECT COUNT(*) FROM login_sessions WHERE account_name_lower = 'alice' AND revoked_at IS NULL"),
+                "no live session may survive a reset");
+            assertEquals(0, countMatching(connection,
+                "SELECT COUNT(*) FROM evicted_accounts WHERE old_username = 'Alice' COLLATE NOCASE"),
+                "archives whose OLD name is the target are deleted");
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM evicted_accounts WHERE old_username = 'Bob'"),
+                "another name's archive survives even though its token referenced Alice's token");
+            // Bob untouched.
+            assertTrue(storage.isRegistered("bob").get());
+            assertEquals("OFFLINE", storage.classification("bob").get().orElseThrow());
+            assertEquals("bob-hash", accountString(connection, "bob", "password"));
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM offline_player_identities WHERE current_name_lower = 'bob'"));
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM restore_tokens WHERE name_lower = 'bob'"));
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM login_sessions WHERE account_name_lower = 'bob' AND revoked_at IS NULL"));
+        }
+    }
+
+    @Test
+    void resetAccountNotFoundDeletesNothing() throws Exception {
+        Path database = temporaryDirectory.resolve("reset-not-found.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            insertAccount(connection, "Alice", "alice-hash", 42L, "Alice", null);
+            storage.setClassification("Alice", "OFFLINE").get();
+
+            assertEquals(Storage.ResetResult.NOT_FOUND, storage.resetAccount("Nobody").get());
+
+            assertTrue(storage.isRegistered("alice").get(), "a miss must delete nothing");
+            assertEquals("OFFLINE", storage.classification("alice").get().orElseThrow());
+        }
+    }
+
+    @Test
+    void resetAccountClearsClassificationOnlySquat() throws Exception {
+        Path database = temporaryDirectory.resolve("reset-classification-only.db");
+        try (Storage storage = new Storage(database)) {
+            storage.setClassification("Ghost", "OFFLINE").get();
+
+            assertEquals(Storage.ResetResult.RESET, storage.resetAccount("ghost").get());
+            assertTrue(storage.classification("ghost").get().isEmpty(),
+                "a classification-only squat is a found account to reset");
+        }
+    }
+
+    @Test
+    void resetAccountRollsBackWhenDeleteFailsMidway() throws Exception {
+        Path database = temporaryDirectory.resolve("reset-rollback.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            insertAccount(connection, "Alice", "alice-hash", 42L, "Alice", null);
+            storage.setClassification("Alice", "OFFLINE").get();
+            storage.issueRestoreToken("Alice", ADDRESS).get();
+            assertEquals(Storage.OfflineResolveStatus.CREATED,
+                storage.resolveOfflineIdentity("Alice",
+                    java.util.UUID.fromString("123e4567-e89b-12d3-a456-426614174002")).get().status());
+            // Force the accounts delete (the last step) to abort: every earlier delete in
+            // the transaction must roll back with it.
+            try (Statement statement = connection.createStatement()) {
+                statement.executeUpdate("""
+                    CREATE TRIGGER fail_reset_delete BEFORE DELETE ON accounts
+                    BEGIN SELECT RAISE(ABORT, 'forced reset failure'); END
+                    """);
+            }
+            try {
+                storage.resetAccount("alice").get();
+                org.junit.jupiter.api.Assertions.fail("expected the forced failure to surface");
+            } catch (ExecutionException expected) {
+                // surfaced, not swallowed
+            }
+            assertTrue(storage.isRegistered("alice").get(), "rollback: account intact");
+            assertEquals("OFFLINE", storage.classification("alice").get().orElseThrow());
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM restore_tokens WHERE name_lower = 'alice'"),
+                "rollback: restore token intact");
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM offline_player_identities WHERE current_name_lower = 'alice'"),
+                "rollback: identity intact");
+
+            try (Statement statement = connection.createStatement()) {
+                statement.executeUpdate("DROP TRIGGER fail_reset_delete");
+            }
+            assertEquals(Storage.ResetResult.RESET, storage.resetAccount("alice").get(),
+                "storage is not poisoned after the rollback");
+        }
+    }
+
+    // #16 residue pin: the refusal in renameEvictionRefusesWhenNoMatchableTokenExists
+    // blocks the premium owner until an admin resets the squatter; /logincore reset is
+    // that recovery path.
+    @Test
+    void resetAccountUnblocksBlockedPremiumRename() throws Exception {
+        Path database = temporaryDirectory.resolve("reset-unblocks-rename.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            storage.putLink("OldName", UUID, "OldName", "AUTO").get();
+            storage.setClassification("OldName", "PREMIUM").get();
+            insertAccount(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
+            // Squatter after /changepassword: account_token NULL and no live restore token.
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", null);
+            storage.setClassification("NewName", "OFFLINE").get();
+
+            assertEquals(Storage.RenameMigrationResult.CONFLICT,
+                storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get(),
+                "B1 semantics: eviction refuses while the squatter has no matchable token");
+            assertEquals("squatter-hash", accountString(connection, "newname", "password"));
+
+            assertEquals(Storage.ResetResult.RESET, storage.resetAccount("newname").get());
+
+            assertEquals(Storage.RenameMigrationResult.COMMITTED,
+                storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get(),
+                "after the reset the premium rename must succeed (squatter row gone)");
+            assertEquals("PREMIUM", storage.classification("NewName").get().orElseThrow());
+            assertEquals(UUID, storage.link("NewName").get().orElseThrow().mojangUuid());
+            assertEquals(0, countEvicted(connection), "no squatter archive was written");
+            String password = accountString(connection, "newname", "password");
+            assertNotEquals("squatter-hash", password, "the premium account replaces the squatter");
+        }
+    }
+
+    @Test
     void registerPlayerAssignsAnAccountToken() throws Exception {
         Path database = temporaryDirectory.resolve("register-token.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {
@@ -967,6 +1212,105 @@ class StorageTest {
     }
 
     @Test
+    void nocaseAccountLookupUsesUsernameIndex() throws Exception {
+        Path database = temporaryDirectory.resolve("nocase-index.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            try (PreparedStatement insert = connection.prepareStatement(
+                "INSERT INTO accounts (username, password, regdate) VALUES (?, 'hash', 1)")) {
+                for (int i = 0; i < 200; i++) {
+                    insert.setString(1, "user" + i);
+                    insert.executeUpdate();
+                }
+            }
+            String plan = planText(connection,
+                "SELECT password FROM accounts WHERE username = ? COLLATE NOCASE", "USER42");
+            assertTrue(plan.contains("SEARCH accounts USING INDEX idx_accounts_username_nocase"),
+                "dominant NOCASE lookup must SEARCH via the nocase index, plan was: " + plan);
+            assertFalse(plan.contains("SCAN accounts"), "NOCASE lookup must not scan, plan was: " + plan);
+
+            String tokenPlan = planText(connection, """
+                SELECT token_hash FROM restore_tokens
+                WHERE name_lower = ? AND consumed_at IS NULL AND replaced_by IS NULL AND expires_at > ?
+                ORDER BY created_at DESC LIMIT 1
+                """, "alice", System.currentTimeMillis());
+            assertTrue(tokenPlan.contains("SEARCH restore_tokens USING INDEX idx_restore_tokens_name_lower"),
+                "restore-token lookup by name must SEARCH via its index, plan was: " + tokenPlan);
+        }
+    }
+
+    @Test
+    void indexesAreCreatedOnExistingVersion7Database() throws Exception {
+        Path database = temporaryDirectory.resolve("v7-indexes.db");
+        try (Storage storage = new Storage(database)) {
+            assertTrue(storage.registerPlayer("Alice", "hunter2").get());
+        }
+        // Simulate production: a v7-stamped database written before these indexes existed.
+        try (Connection connection = open(database); Statement statement = connection.createStatement()) {
+            statement.executeUpdate("DROP INDEX IF EXISTS idx_accounts_username_nocase");
+            statement.executeUpdate("DROP INDEX IF EXISTS idx_restore_tokens_name_lower");
+        }
+        assertEquals(7, userVersion(database));
+        assertFalse(hasIndex(database, "idx_accounts_username_nocase"));
+
+        try (Storage storage = new Storage(database)) {
+            assertTrue(hasIndex(database, "idx_accounts_username_nocase"),
+                "the nocase index must be created unconditionally at startup");
+            assertTrue(hasIndex(database, "idx_restore_tokens_name_lower"),
+                "the restore-token index must be created unconditionally at startup");
+            assertEquals(7, userVersion(database), "index creation must not bump the schema version");
+            assertTrue(storage.isRegistered("ALICE").get(), "existing accounts survive");
+        }
+    }
+
+    @Test
+    void issueRestoreTokenPurgesDeadTokensForThatNameOnly() throws Exception {
+        Path database = temporaryDirectory.resolve("issue-purge.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            insertAccount(connection, "Alice", "alice-hash", 1L, "Alice", "alice-token");
+            insertAccount(connection, "Bob", "bob-hash", 1L, "Bob", "bob-token");
+            long now = System.currentTimeMillis();
+            insertRestoreToken(connection, "alice-live", "alice", now - 1000, now + 86_400_000L, null, null);
+            insertRestoreToken(connection, "alice-expired", "alice", now - 2000, now - 1000, null, null);
+            insertRestoreToken(connection, "alice-consumed", "alice", now - 2000, now + 86_400_000L, now - 500, null);
+            insertRestoreToken(connection, "alice-replaced", "alice", now - 3000, now + 86_400_000L, null, "alice-live");
+            insertRestoreToken(connection, "bob-expired", "bob", now - 2000, now - 1000, null, null);
+            insertRestoreToken(connection, "bob-live", "bob", now - 1000, now + 86_400_000L, null, null);
+
+            String raw = storage.issueRestoreToken("Alice", ADDRESS).get().orElseThrow();
+
+            assertFalse(restoreTokenExists(connection, "alice-expired"), "expired token purged on issue");
+            assertFalse(restoreTokenExists(connection, "alice-consumed"), "consumed token purged on issue");
+            assertFalse(restoreTokenExists(connection, "alice-replaced"),
+                "previously replaced token purged on issue");
+            assertTrue(restoreTokenExists(connection, "alice-live"),
+                "the token superseded by this issue keeps its row (marked replaced)");
+            assertTrue(restoreTokenExists(connection, AccountCookie.hash(raw)), "the new token is recorded");
+            assertTrue(restoreTokenExists(connection, "bob-expired"),
+                "issuance purge is per-name; Bob's expired token waits for the periodic purge");
+            assertTrue(restoreTokenExists(connection, "bob-live"), "Bob's live token is untouched");
+        }
+    }
+
+    @Test
+    void purgeRestoreTokensDeletesDeadTokensAcrossNames() throws Exception {
+        Path database = temporaryDirectory.resolve("periodic-purge.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            long now = System.currentTimeMillis();
+            insertRestoreToken(connection, "alice-live", "alice", now - 1000, now + 86_400_000L, null, null);
+            insertRestoreToken(connection, "alice-expired", "alice", now - 2000, now - 1000, null, null);
+            insertRestoreToken(connection, "alice-consumed", "alice", now - 2000, now + 86_400_000L, now - 500, null);
+            insertRestoreToken(connection, "alice-replaced", "alice", now - 3000, now + 86_400_000L, null, "alice-live");
+            insertRestoreToken(connection, "bob-expired", "bob", now - 2000, now - 1000, null, null);
+            insertRestoreToken(connection, "bob-live", "bob", now - 1000, now + 86_400_000L, null, null);
+
+            assertEquals(4, storage.purgeRestoreTokens(now).get(), "all dead tokens across names are deleted");
+            assertTrue(restoreTokenExists(connection, "alice-live"), "live tokens survive the purge");
+            assertTrue(restoreTokenExists(connection, "bob-live"), "live tokens survive the purge");
+            assertEquals(0, storage.purgeRestoreTokens(now).get(), "a second purge finds nothing");
+        }
+    }
+
+    @Test
     void verifyPasswordRunsBcryptOffTheSqliteThread() throws Exception {
         List<String> threads = Collections.synchronizedList(new ArrayList<>());
         Executor recording = runnable -> ForkJoinPool.commonPool().execute(() -> {
@@ -1011,6 +1355,176 @@ class StorageTest {
             assertFalse(threads.isEmpty(), "BCrypt must run on the injected workers executor");
             assertTrue(threads.stream().noneMatch("login-core-SQLite"::equals),
                 "BCrypt must not run on the SQLite thread: " + threads);
+        }
+    }
+
+    @Test
+    void missingOrUnsupportedAccountVerifyRunsDummyBcryptWork() throws Exception {
+        // #32: a missing/unsupported account must pay the same BCrypt cost as a real
+        // verify, so response timing cannot enumerate accounts. Counting workers
+        // submissions plus a cost floor on elapsed time proves the dummy verify ran
+        // (an instant null-hash return submits no work and takes ~0ms).
+        AtomicInteger bcryptTasks = new AtomicInteger();
+        Executor counting = runnable -> {
+            bcryptTasks.incrementAndGet();
+            ForkJoinPool.commonPool().execute(runnable);
+        };
+        Path database = temporaryDirectory.resolve("dummy-verify.db");
+        try (Storage storage = new Storage(database, Duration.ofDays(7), counting);
+             Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("RealGuy", "hunter2").get());
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE accounts SET password = ? WHERE username = 'realguy' COLLATE NOCASE")) {
+                update.setString(1, "not-a-bcrypt-hash");
+                assertEquals(1, update.executeUpdate());
+            }
+
+            bcryptTasks.set(0);
+            long started = System.nanoTime();
+            assertFalse(storage.verifyPassword("NoSuchGuy", "hunter2").get(),
+                "a missing account must not verify");
+            long missingMillis = (System.nanoTime() - started) / 1_000_000;
+            assertEquals(1, bcryptTasks.get(), "missing-account verify must submit BCrypt work");
+            assertTrue(missingMillis >= 40,
+                "missing-account verify must pay dummy BCrypt cost, took " + missingMillis + "ms");
+
+            bcryptTasks.set(0);
+            started = System.nanoTime();
+            assertFalse(storage.verifyPassword("RealGuy", "hunter2").get(),
+                "an unsupported stored hash must not verify");
+            long unsupportedMillis = (System.nanoTime() - started) / 1_000_000;
+            assertEquals(1, bcryptTasks.get(), "unsupported-hash verify must submit BCrypt work");
+            assertTrue(unsupportedMillis >= 40,
+                "unsupported-hash verify must pay dummy BCrypt cost, took " + unsupportedMillis + "ms");
+
+            bcryptTasks.set(0);
+            started = System.nanoTime();
+            assertTrue(storage.verifiedPasswordHash("NoSuchGuy", "hunter2").get().isEmpty());
+            long verifiedHashMillis = (System.nanoTime() - started) / 1_000_000;
+            assertEquals(1, bcryptTasks.get(), "verifiedPasswordHash must submit dummy BCrypt work");
+            assertTrue(verifiedHashMillis >= 40,
+                "verifiedPasswordHash for a missing account must pay dummy cost, took " + verifiedHashMillis + "ms");
+        }
+    }
+
+    @Test
+    void dummyVerifySeamRunsBcryptWorkAndAlwaysReturnsFalse() throws Exception {
+        AtomicInteger bcryptTasks = new AtomicInteger();
+        Executor counting = runnable -> {
+            bcryptTasks.incrementAndGet();
+            ForkJoinPool.commonPool().execute(runnable);
+        };
+        try (Storage storage = new Storage(temporaryDirectory.resolve("dummy-seam.db"),
+             Duration.ofDays(7), counting)) {
+            long started = System.nanoTime();
+            assertFalse(storage.dummyVerify("hunter2").get(), "the dummy seam never grants a login");
+            long elapsedMillis = (System.nanoTime() - started) / 1_000_000;
+            assertEquals(1, bcryptTasks.get(), "the dummy seam must run on the BCrypt workers");
+            assertTrue(elapsedMillis >= 40,
+                "the dummy seam must pay BCrypt cost, took " + elapsedMillis + "ms");
+            assertFalse(storage.dummyVerify(null).get(), "a null password must not verify either");
+        }
+    }
+
+    @Test
+    void successfulVerifyRehashesLegacyLowCostHashToCurrentCost() throws Exception {
+        Path database = temporaryDirectory.resolve("rehash-on-login.db");
+        try (GatedWorkers workers = new GatedWorkers();
+             Storage storage = new Storage(database, Duration.ofDays(7), workers);
+             Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("LegacyGuy", "hunter2").get());
+            String legacyHash = BCrypt.hashpw("hunter2", BCrypt.gensalt(6));
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE accounts SET password = ? WHERE username = 'legacyguy' COLLATE NOCASE")) {
+                update.setString(1, legacyHash);
+                assertEquals(1, update.executeUpdate());
+            }
+            workers.arm();
+
+            CompletableFuture<Boolean> attempt = storage.verifyPassword("LegacyGuy", "hunter2");
+            assertTrue(workers.awaitStarted(0), "verification must be running");
+            workers.releaseTask(0);
+            assertTrue(attempt.get(10, TimeUnit.SECONDS),
+                "the login completes on the proof alone, without waiting for the rehash");
+            assertTrue(workers.awaitStarted(1), "the rehash must be queued on the workers pool");
+            workers.releaseTask(1);
+            workers.releaseAll();
+
+            // Poll the SQL-thread read until the fire-and-forget rehash lands (deadline, not a blind sleep).
+            String upgraded = storage.authmePassword("LegacyGuy").get().orElseThrow();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!upgraded.startsWith("$2a$12$") && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+                upgraded = storage.authmePassword("LegacyGuy").get().orElseThrow();
+            }
+            assertTrue(upgraded.startsWith("$2a$12$"),
+                "a successful login must upgrade a cost-6 hash to the current cost, got: " + upgraded);
+            assertNotEquals(legacyHash, upgraded);
+            assertTrue(storage.verifyPassword("LegacyGuy", "hunter2").get(),
+                "the upgraded hash must still verify the same password");
+            assertFalse(storage.verifyPassword("LegacyGuy", "wrongpass").get(),
+                "a wrong password must still fail against the upgraded hash");
+        }
+    }
+
+    @Test
+    void verifyDoesNotRehashCurrentCostHashOrAfterFailedVerify() throws Exception {
+        Path database = temporaryDirectory.resolve("no-rehash.db");
+        try (GatedWorkers workers = new GatedWorkers();
+             Storage storage = new Storage(database, Duration.ofDays(7), workers);
+             Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("CurrentGuy", "hunter2").get());
+            String currentHash = storage.authmePassword("CurrentGuy").get().orElseThrow();
+            assertTrue(storage.registerPlayer("LegacyGuy", "hunter2").get());
+            String legacyHash = BCrypt.hashpw("hunter2", BCrypt.gensalt(6));
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE accounts SET password = ? WHERE username = 'legacyguy' COLLATE NOCASE")) {
+                update.setString(1, legacyHash);
+                assertEquals(1, update.executeUpdate());
+            }
+
+            workers.arm();
+            CompletableFuture<Boolean> currentAttempt = storage.verifyPassword("CurrentGuy", "hunter2");
+            assertTrue(workers.awaitStarted(0), "current-cost verification must be running");
+            workers.releaseTask(0);
+            assertTrue(currentAttempt.get(10, TimeUnit.SECONDS));
+            assertEquals(1, workers.submitted.get(),
+                "an already-current hash must not schedule a rehash");
+            assertEquals(currentHash, storage.authmePassword("CurrentGuy").get().orElseThrow(),
+                "an already-current hash must be left byte-identical");
+
+            workers.arm();
+            CompletableFuture<Boolean> failedAttempt = storage.verifyPassword("LegacyGuy", "wrongpass");
+            assertTrue(workers.awaitStarted(0), "failed verification must be running");
+            workers.releaseTask(0);
+            assertFalse(failedAttempt.get(10, TimeUnit.SECONDS));
+            assertEquals(1, workers.submitted.get(),
+                "a failed verify must not schedule a rehash");
+            assertEquals(legacyHash, storage.authmePassword("LegacyGuy").get().orElseThrow(),
+                "a failed verify must leave the legacy hash untouched");
+            workers.releaseAll();
+        }
+    }
+
+    @Test
+    void verifiedPasswordHashDoesNotRehash() throws Exception {
+        // Rehash-on-login lives in verifyPassword only: verifiedPasswordHash also feeds the
+        // hash-bound /changepassword and /claim writes, which a racing rehash would spuriously refuse.
+        Path database = temporaryDirectory.resolve("verified-hash-no-rehash.db");
+        try (Storage storage = new Storage(database, Duration.ofDays(7));
+             Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("LegacyGuy", "hunter2").get());
+            String legacyHash = BCrypt.hashpw("hunter2", BCrypt.gensalt(6));
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE accounts SET password = ? WHERE username = 'legacyguy' COLLATE NOCASE")) {
+                update.setString(1, legacyHash);
+                assertEquals(1, update.executeUpdate());
+            }
+
+            assertEquals(Optional.of(legacyHash),
+                storage.verifiedPasswordHash("LegacyGuy", "hunter2").get());
+            assertEquals(legacyHash, storage.authmePassword("LegacyGuy").get().orElseThrow(),
+                "verifiedPasswordHash must return the stored hash without rewriting it");
         }
     }
 
@@ -1677,6 +2191,39 @@ class StorageTest {
         }
     }
 
+    private static void insertLiveSession(Connection connection, String tokenHash, String nameLower)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+            INSERT INTO login_sessions
+                (token_hash, account_name_lower, ip_key, ip_match, created_at, last_seen_at, expires_at)
+            VALUES (?, ?, '127.0.0.1', 'EXACT', 0, 0, 9999999999999)
+            """)) {
+            statement.setString(1, tokenHash);
+            statement.setString(2, nameLower);
+            statement.executeUpdate();
+        }
+    }
+
+    private static void insertEvicted(Connection connection, String token, String oldUsername)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+            INSERT INTO evicted_accounts (token, old_username, password, regdate, realname, evicted_at, reason)
+            VALUES (?, ?, 'archived-hash', 5, ?, 10, 'premium-rename')
+            """)) {
+            statement.setString(1, token);
+            statement.setString(2, oldUsername);
+            statement.setString(3, oldUsername);
+            statement.executeUpdate();
+        }
+    }
+
+    private static int countMatching(Connection connection, String countSql) throws SQLException {
+        try (Statement statement = connection.createStatement();
+             ResultSet result = statement.executeQuery(countSql)) {
+            return result.next() ? result.getInt(1) : 0;
+        }
+    }
+
     private static int countEvicted(Connection connection) throws SQLException {
         try (Statement statement = connection.createStatement();
              ResultSet result = statement.executeQuery("SELECT COUNT(*) FROM evicted_accounts")) {
@@ -1760,6 +2307,67 @@ class StorageTest {
              PreparedStatement statement = connection.prepareStatement(
                  "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")) {
             statement.setString(1, table);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        }
+    }
+
+    private static boolean hasIndex(Path database, String index) throws Exception {
+        try (Connection connection = open(database);
+             PreparedStatement statement = connection.prepareStatement(
+                 "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?")) {
+            statement.setString(1, index);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        }
+    }
+
+    private static String planText(Connection connection, String sql, Object... params) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("EXPLAIN QUERY PLAN " + sql)) {
+            for (int i = 0; i < params.length; i++) {
+                if (params[i] instanceof Number number) {
+                    statement.setLong(i + 1, number.longValue());
+                } else {
+                    statement.setString(i + 1, String.valueOf(params[i]));
+                }
+            }
+            StringBuilder plan = new StringBuilder();
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    plan.append(result.getString("detail")).append("; ");
+                }
+            }
+            return plan.toString();
+        }
+    }
+
+    private static void insertRestoreToken(Connection connection, String hash, String nameLower,
+                                           long createdAt, long expiresAt, Long consumedAt,
+                                           String replacedBy) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+            INSERT INTO restore_tokens (token_hash, name_lower, remote_ip, created_at, expires_at, consumed_at, replaced_by)
+            VALUES (?, ?, '127.0.0.1', ?, ?, ?, ?)
+            """)) {
+            statement.setString(1, hash);
+            statement.setString(2, nameLower);
+            statement.setLong(3, createdAt);
+            statement.setLong(4, expiresAt);
+            if (consumedAt == null) {
+                statement.setNull(5, java.sql.Types.INTEGER);
+            } else {
+                statement.setLong(5, consumedAt);
+            }
+            statement.setString(6, replacedBy);
+            statement.executeUpdate();
+        }
+    }
+
+    private static boolean restoreTokenExists(Connection connection, String hash) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT 1 FROM restore_tokens WHERE token_hash = ?")) {
+            statement.setString(1, hash);
             try (ResultSet result = statement.executeQuery()) {
                 return result.next();
             }

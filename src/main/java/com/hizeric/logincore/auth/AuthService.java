@@ -51,6 +51,8 @@ public final class AuthService {
     public static final String THROTTLED = "<red>Too many attempts. Please wait a moment.";
     public static final String SERVER_BUSY = "<red>Server is busy. Please try again.";
     public static final String LOGIN_FAILED = "<red>Login failed. Please try again.";
+    /** Generic pre-proof registration refusal (#32): reveals neither existence nor classification. */
+    private static final String REGISTRATION_FAILED = "<red>Registration failed. Please try again.";
     private static final String TOO_MANY_ATTEMPTS_KICK =
         "<red>Too many failed login attempts. Reconnect and try again.";
 
@@ -176,8 +178,13 @@ public final class AuthService {
             reply(player, THROTTLED);
             return;
         }
+        // Snapshot everything the worker needs on the calling thread (#37); the worker
+        // must not read live Player state. The Player itself is only used in main callbacks.
+        String name = normalize(player.getName());
+        InetSocketAddress address = player.getAddress();
+        boolean bedrock = bedrockPlayer.test(playerId);
         try {
-            workers.execute(() -> login(player, playerId, normalize(player.getName()), password));
+            workers.execute(() -> login(player, playerId, name, password, address, bedrock));
         } catch (RejectedExecutionException ex) {
             if (tracked) inFlight.remove(playerId);
             reply(player, SERVER_BUSY);
@@ -193,22 +200,38 @@ public final class AuthService {
             reply(player, "<green>You are already logged in.");
             return;
         }
+        // Snapshot everything the worker needs on the calling thread (#37); the worker
+        // must not read live Player state. The Player itself is only used in main callbacks.
+        UUID playerId = player.getUniqueId();
+        String name = player.getName();
+        InetSocketAddress address = player.getAddress();
+        String ip = remoteIp(player);
+        boolean bedrock = bedrockPlayer.test(playerId);
+        boolean tracked = playerId != null;
+        if (tracked && !inFlight.add(playerId)) {
+            reply(player, "<yellow>Register already in progress.");
+            return;
+        }
         String candidate = password == null ? "" : password;
         String confirmation = confirm == null ? "" : confirm;
         if (InputSanitizer.hasControlChars(candidate) || InputSanitizer.hasControlChars(confirmation)) {
+            if (tracked) inFlight.remove(playerId);
             reply(player, "<red>Invalid password.");
             return;
         }
         Settings current = settings();
         if (!current.registration().enabled()) {
+            if (tracked) inFlight.remove(playerId);
             reply(player, "<red>Registration is disabled.");
             return;
         }
         if (!candidate.equals(confirmation)) {
+            if (tracked) inFlight.remove(playerId);
             reply(player, "<red>Passwords do not match.");
             return;
         }
         if (!PasswordPolicy.valid(candidate, current.passwords())) {
+            if (tracked) inFlight.remove(playerId);
             int bytes = candidate.getBytes(StandardCharsets.UTF_8).length;
             reply(player, bytes < current.passwords().minLength()
                 || bytes > current.passwords().maxLength()
@@ -216,41 +239,57 @@ public final class AuthService {
                 : "<red>That password is not allowed.");
             return;
         }
-        String ip = remoteIp(player);
         int maxPerIp = current.registration().maxPerIp();
         if (maxPerIp > 0) {
             AtomicInteger count = registrationsPerIp.get(ip);
             if (count != null && count.get() >= maxPerIp) {
+                if (tracked) inFlight.remove(playerId);
                 reply(player, "<red>Registration limit reached for this IP.");
                 return;
             }
         }
         // One token per attempt caps both registrations and name lookups from the same IP.
         if (!rateBudget.tryAcquireBoth(ip)) {
+            if (tracked) inFlight.remove(playerId);
             reply(player, THROTTLED);
             return;
         }
         try {
-            workers.execute(() -> register(player, candidate, ip));
+            workers.execute(() -> register(player, playerId, name, address, bedrock, candidate, ip));
         } catch (RejectedExecutionException ex) {
+            if (tracked) inFlight.remove(playerId);
             reply(player, SERVER_BUSY);
         }
     }
 
-    private void login(Player player, UUID playerId, String name, String password) {
+    private void login(Player player, UUID playerId, String name, String password,
+                       InetSocketAddress address, boolean bedrock) {
         try {
             String classification = await(storage.classification(name)).orElse(null);
-            if ("PREMIUM".equalsIgnoreCase(classification)) {
-                onMain.accept(() -> message(player, "<red>Premium accounts do not use passwords."));
-                return;
-            }
             // A name that exhausted its failure budget stays refused — even with the correct
             // password, from a fresh IP/reconnect — until the window lapses; checking before
-            // verifyPassword keeps every reconnect from restarting BCrypt guessing (#13). The
-            // PREMIUM refusal above stays first, so a locked premium-stored name still gets it.
-            // Keyed by the same normalized name recordFailure/reset use below.
+            // verifyPassword keeps every reconnect from restarting BCrypt guessing (#13).
+            // This runs before the PREMIUM branch too, so a locked premium-stored name takes
+            // the same fast lockout refusal as a locked cracked name. Keyed by the same
+            // normalized name recordFailure/reset use below.
             if (failures.isLocked(name)) {
                 onMain.accept(() -> player.kick(miniMessage.deserialize(TOO_MANY_ATTEMPTS_KICK)));
+                return;
+            }
+            if ("PREMIUM".equalsIgnoreCase(classification)) {
+                // #32: this refusal is pre-proof, so pay a dummy BCrypt verify, then record
+                // and answer exactly like a wrong password (#32 round 1) — otherwise the
+                // frozen remaining count would itself classify the name as premium.
+                await(storage.dummyVerify(password));
+                int failureCount = failures.recordFailure(name);
+                int maxFailures = settings().login().maxFailures();
+                if (failureCount >= maxFailures) {
+                    onMain.accept(() -> player.kick(miniMessage.deserialize(TOO_MANY_ATTEMPTS_KICK)));
+                } else {
+                    int remaining = Math.max(0, maxFailures - failureCount);
+                    onMain.accept(() -> message(player,
+                        "<red>Incorrect password. " + remaining + " attempts remaining."));
+                }
                 return;
             }
             if (await(storage.verifyPassword(name, password))) {
@@ -272,7 +311,7 @@ public final class AuthService {
                     return;
                 }
                 await(storage.setLoggedIn(name));
-                issueSession(player, name, classification, bedrockPlayer.test(player.getUniqueId()));
+                issueSession(player, name, classification, bedrock, address);
                 onMain.accept(() -> {
                     if (!player.isOnline()) {
                         return;
@@ -306,17 +345,19 @@ public final class AuthService {
         }
     }
 
-    private void register(Player player, String password, String ip) {
-        String name = player.getName();
+    private void register(Player player, UUID playerId, String name, InetSocketAddress address,
+                          boolean bedrock, String password, String ip) {
         try {
             String classification = await(storage.classification(name)).orElse(null);
             if ("PREMIUM".equalsIgnoreCase(classification)) {
-                onMain.accept(() -> message(player, "<red>Premium accounts do not use passwords."));
+                // #32: pre-proof classification refusal — dummy verify for timing parity with
+                // the hashing registration path, generic copy so nothing is leaked.
+                await(storage.dummyVerify(password));
+                onMain.accept(() -> message(player, REGISTRATION_FAILED));
                 return;
             }
             // Bedrock names carry the Floodgate prefix, so a Mojang lookup can never classify them;
             // Floodgate verification at login is the identity proof. Classify OFFLINE directly.
-            boolean bedrock = bedrockPlayer.test(player.getUniqueId());
             boolean alreadyOffline = "OFFLINE".equalsIgnoreCase(classification);
             boolean enforceLookup = "ENFORCE".equalsIgnoreCase(mode) && !alreadyOffline;
             // #15: SHADOW also looks the name up, but refuses only a confirmed PREMIUM —
@@ -324,16 +365,14 @@ public final class AuthService {
             boolean shadowLookup = "SHADOW".equalsIgnoreCase(mode) && !alreadyOffline;
             boolean needsOfflineClassification = bedrock || enforceLookup;
             if (!bedrock && (enforceLookup || shadowLookup)) {
-                LookupResult result = nameLookup == null ? null : nameLookup.apply(name, remoteIp(player));
+                LookupResult result = nameLookup == null ? null : nameLookup.apply(name, ip);
                 if (enforceLookup && (result == null || !result.isNotPremium())) {
-                    String denial = result != null && result.isPremium()
-                        ? "<red>Premium accounts do not use passwords."
-                        : "<red>Unable to verify your account name. Try again later.";
-                    onMain.accept(() -> message(player, denial));
+                    // #32: confirmed-premium and unverifiable names share one generic refusal.
+                    onMain.accept(() -> message(player, REGISTRATION_FAILED));
                     return;
                 }
                 if (shadowLookup && result != null && result.isPremium()) {
-                    onMain.accept(() -> message(player, "<red>Premium accounts do not use passwords."));
+                    onMain.accept(() -> message(player, REGISTRATION_FAILED));
                     return;
                 }
             }
@@ -341,7 +380,8 @@ public final class AuthService {
                 ? storage.registerOffline(name, password)
                 : storage.registerPlayer(name, password));
             if (!registered) {
-                onMain.accept(() -> message(player, "<red>That account is already registered. Use /login."));
+                // #32: existence is pre-proof in the register flow, so refuse generically.
+                onMain.accept(() -> message(player, REGISTRATION_FAILED));
                 return;
             }
             registrationsPerIp.computeIfAbsent(ip, key -> new AtomicInteger()).incrementAndGet();
@@ -352,8 +392,8 @@ public final class AuthService {
             // classification committed by the registration itself (the pre-registration value
             // above may legitimately be null) and issue only if it is OFFLINE.
             String committedClassification = await(storage.classification(name)).orElse(null);
-            issueSession(player, normalize(name), committedClassification, bedrock);
-            storeAccountCookie(player);
+            issueSession(player, normalize(name), committedClassification, bedrock, address);
+            storeAccountCookie(player, name, address);
             onMain.accept(() -> {
                 if (!player.isOnline()) {
                     return;
@@ -367,7 +407,13 @@ public final class AuthService {
             onMain.accept(() -> message(player, SERVER_BUSY));
         } catch (Exception ex) {
             plugin.getLogger().log(Level.WARNING, "Registration failed for " + name, ex);
-            onMain.accept(() -> message(player, "<red>Registration failed. Please try again."));
+            onMain.accept(() -> message(player, REGISTRATION_FAILED));
+        } finally {
+            // Queued after any outcome callback above, so the guard lifts only once
+            // the main thread has applied (or dropped) that outcome (mirrors login).
+            if (playerId != null) {
+                onMain.accept(() -> inFlight.remove(playerId));
+            }
         }
     }
 
@@ -378,13 +424,14 @@ public final class AuthService {
      * the mode checks IP. In IP mode the row is created but no cookie is stored. Best-effort:
      * a failure never fails the login, and raw tokens are never logged.
      */
-    private void issueSession(Player player, String nameLower, String classification, boolean bedrock) {
+    private void issueSession(Player player, String nameLower, String classification, boolean bedrock,
+                              InetSocketAddress address) {
         if (sessions == null || !sessionSettings.enabled()
                 || !SessionStore.eligibleForSession(classification, bedrock)) {
             return;
         }
         try {
-            String ipKey = IpNormalizer.key(player.getAddress(), sessionSettings.ipMatch());
+            String ipKey = IpNormalizer.key(address, sessionSettings.ipMatch());
             if (sessionSettings.checksIp() && ipKey == null) {
                 return;
             }
@@ -412,12 +459,24 @@ public final class AuthService {
     }
 
     /** Best-effort: a missing token or cookie failure must never fail registration. */
-    private void storeAccountCookie(Player player) {
+    private void storeAccountCookie(Player player, String name, InetSocketAddress address) {
+        storeAccountCookie(plugin, storage, accountCookie, cookieEnabled, onMain, player, name, address);
+    }
+
+    /**
+     * Shared restore-token cookie storer (#37): the single implementation behind both this
+     * class and {@code LoginListener}, which run in the same package with the same deps.
+     * Name/address are snapshots taken by the caller on its own thread; the Player is only
+     * touched inside the main-thread store callback. Best-effort throughout.
+     */
+    static void storeAccountCookie(org.bukkit.plugin.Plugin plugin, Storage storage, AccountCookie cookie,
+                                   boolean cookieEnabled, Consumer<Runnable> onMain,
+                                   Player player, String name, InetSocketAddress address) {
         if (!cookieEnabled) {
             return;
         }
         try {
-            storage.issueRestoreToken(player.getName(), player.getAddress()).whenComplete((found, error) -> {
+            storage.issueRestoreToken(name, address).whenComplete((found, error) -> {
                 if (error != null) {
                     plugin.getLogger().warning("Could not look up account token: " + error.getMessage());
                     return;
@@ -431,7 +490,7 @@ public final class AuthService {
                 }
                 onMain.accept(() -> {
                     try {
-                        accountCookie.store(player, token);
+                        cookie.store(player, token);
                     } catch (RuntimeException ex) {
                         plugin.getLogger().warning("Could not store account cookie: " + ex.getMessage());
                     }
@@ -483,7 +542,8 @@ public final class AuthService {
         player.sendMessage(miniMessage.deserialize(text));
     }
 
-    private static String remoteIp(Player player) {
+    /** Shared remote-IP snapshot for the password commands (#37); call on the calling thread. */
+    public static String remoteIp(Player player) {
         InetSocketAddress address = player.getAddress();
         if (address == null) {
             return RateBudget.GLOBAL_IP_BUCKET;

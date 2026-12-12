@@ -146,7 +146,8 @@ class LoginCommandTest {
         assertTrue(command.onCommand(player.player(), null, "login", new String[]{"secret12"}));
 
         assertFalse(state.isAuthenticated(TestUuids.of("premiumguy")));
-        assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
+        assertTrue(player.said("Incorrect password. 4 attempts remaining."), player.transcript());
+        assertFalse(player.transcript().toLowerCase().contains("premium"), player.transcript());
     }
 
     @Test
@@ -304,7 +305,55 @@ class LoginCommandTest {
         assertTrue(command.onCommand(player.player(), null, "login", new String[]{"secret12"}));
 
         assertFalse(state.isAuthenticated(TestUuids.of("premiumguy")));
-        assertTrue(player.transcript().toLowerCase().contains("premium accounts"), player.transcript());
+        // #32: the premium refusal is pre-proof, so it must read exactly like a wrong
+        // password, including recording the failure (first probe: 4 remaining).
+        assertEquals(1, player.messages().size(), player.transcript());
+        assertEquals("Incorrect password. 4 attempts remaining.", player.messages().get(0), player.transcript());
+        assertFalse(player.transcript().toLowerCase().contains("premium"), player.transcript());
+    }
+
+    @Test
+    void premiumRefusalsDecrementBudgetKickAtLimitAndRunDummyVerify() throws Exception {
+        // #32 round 1: a premium refusal records a failure exactly like a wrong password,
+        // so successive probes decrement the remaining budget and lock the name out.
+        // The dummy BCrypt verify still runs before recording on each unlocked probe
+        // (same counting-workers seam as the #13 test); once locked, probes fast-refuse.
+        AtomicInteger bcryptTasks = new AtomicInteger();
+        java.util.concurrent.Executor countingWorkers = task -> {
+            bcryptTasks.incrementAndGet();
+            task.run();
+        };
+        try (Storage countingStorage = new Storage(
+                temporaryDirectory.resolve("premium-dummy.db"), Duration.ofDays(7), countingWorkers)) {
+            countingStorage.setClassification("PremiumGuy", "PREMIUM").get();
+            countingStorage.registerPlayer("PremiumGuy", "secret12").get();
+            bcryptTasks.set(0);
+            AuthState countingState = new AuthState();
+            LoginCommand countingCommand = new LoginCommand(TestPlugin.create(), Runnable::run,
+                countingStorage, countingState, candidate -> true,
+                PasswordCommandTestSupport.permissiveBudget());
+            Recorder player = PasswordCommandTestSupport.player("PremiumGuy", "203.0.113.1");
+            for (int attempt = 0; attempt < 6; attempt++) {
+                assertTrue(countingCommand.onCommand(player.player(), null, "login", new String[]{"secret12"}));
+            }
+
+            assertEquals(java.util.List.of(
+                    "Incorrect password. 4 attempts remaining.",
+                    "Incorrect password. 3 attempts remaining.",
+                    "Incorrect password. 2 attempts remaining.",
+                    "Incorrect password. 1 attempts remaining."),
+                player.messages(), player.transcript());
+            assertEquals(2, player.kicks().size(),
+                "the fifth probe reaches the limit and kicks; the sixth is lockout-refused: "
+                    + player.transcript());
+            assertTrue(player.kicks().stream()
+                    .allMatch(kick -> kick.equals("Too many failed login attempts. Reconnect and try again.")),
+                player.transcript());
+            assertEquals(5, bcryptTasks.get(),
+                "unlocked premium probes each run one dummy verify; the locked sixth must not reach BCrypt");
+            assertFalse(countingState.isAuthenticated(TestUuids.of("premiumguy")),
+                "a premium name never password-authenticates, even with the stored password");
+        }
     }
 
     @Test

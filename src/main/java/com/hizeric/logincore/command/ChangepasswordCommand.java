@@ -1,5 +1,6 @@
 package com.hizeric.logincore.command;
 
+import com.hizeric.logincore.auth.AuthService;
 import com.hizeric.logincore.config.Settings;
 import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
@@ -12,10 +13,11 @@ import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -53,6 +55,8 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
     private final FailureTracker failures;
     private final FailureTracker ipFailures = new FailureTracker();
+    /** One password change per player at a time (#37, mirrors ClaimCommand). */
+    private final Set<UUID> inFlight = ConcurrentHashMap.newKeySet();
 
     /** Test seam: runs main-thread callbacks inline; production wiring passes a scheduling seam. */
     public ChangepasswordCommand(JavaPlugin plugin, Executor workers, Storage storage, AuthState authState,
@@ -105,14 +109,25 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
             message(sender, "<red>Log in first: /login or /register.");
             return true;
         }
-        String ip = remoteIp(player);
+        // Single-flight guard (#37, mirrors ClaimCommand): placed after the cheap
+        // validations above so their messages keep precedence, before any budget burn.
+        UUID playerId = player.getUniqueId();
+        if (playerId != null && !inFlight.add(playerId)) {
+            message(sender, "<yellow>Password change already in progress.");
+            return true;
+        }
+        String ip = AuthService.remoteIp(player);
         if (!rateBudget.tryAcquireBoth(ip)) {
+            if (playerId != null) inFlight.remove(playerId);
             message(sender, LoginCommand.THROTTLED);
             return true;
         }
+        // Capture name/UUID here (command thread); the worker must not read Bukkit player state.
+        String name = player.getName();
         try {
-            workers.execute(() -> changePassword(sender, player, ip, args[0], args[1]));
+            workers.execute(() -> changePassword(sender, player, playerId, name, ip, args[0], args[1]));
         } catch (RejectedExecutionException ex) {
+            if (playerId != null) inFlight.remove(playerId);
             // Pool is shutting down: keep the failure user-facing instead of throwing on the command thread.
             message(sender, LoginCommand.SERVER_BUSY);
         }
@@ -124,15 +139,14 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
         return List.of();
     }
 
-    private void changePassword(CommandSender sender, Player player, String ip,
+    private void changePassword(CommandSender sender, Player player, UUID playerId, String name, String ip,
                                 String oldPassword, String newPassword) {
-        String name = player.getName();
         try {
             if ("PREMIUM".equalsIgnoreCase(await(storage.classification(name)).orElse(null))) {
                 onMain.accept(() -> message(sender, "<red>Premium accounts do not use passwords."));
                 return;
             }
-            if (!authState.isAuthenticated(player.getUniqueId())) {
+            if (!authState.isAuthenticated(playerId)) {
                 onMain.accept(() -> message(sender, "<red>Log in first: /login or /register."));
                 return;
             }
@@ -164,6 +178,10 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
                 plugin.getLogger().log(Level.WARNING, "Password change failed for " + name, ex);
             }
             onMain.accept(() -> message(sender, "<red>Password change failed. Please try again."));
+        } finally {
+            if (playerId != null) {
+                onMain.accept(() -> inFlight.remove(playerId));
+            }
         }
     }
 
@@ -191,15 +209,6 @@ public final class ChangepasswordCommand implements CommandExecutor, TabComplete
         int ipCount = ipFailures.recordFailure(ip);
         int limit = settings().login().maxFailures();
         return nameCount >= limit || ipCount >= limit;
-    }
-
-    private static String remoteIp(Player player) {
-        InetSocketAddress address = player.getAddress();
-        if (address == null) {
-            return RateBudget.GLOBAL_IP_BUCKET;
-        }
-        InetAddress inet = address.getAddress();
-        return RateBudget.normalizeIp(inet == null ? address.getHostString() : inet.getHostAddress());
     }
 
     private static String normalize(String name) {

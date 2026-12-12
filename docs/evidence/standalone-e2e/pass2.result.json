@@ -69,9 +69,9 @@
                      "instance":  "server-9",
                      "bot":  "PwBot1",
                      "action":  "command",
-                     "command":  "/login PwNew456"
+                     "command":  "/login [REDACTED-TEST-PASSWORD]"
                  },
-        "response":  "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"command\\\":\\\"login PwNew456\\\",\\\"success\\\":true,\\\"messages\\\":[{\\\"id\\\":4,\\\"time\\\":1795740272253,\\\"kind\\\":\\\"system\\\",\\\"text\\\":\\\"You are now logged in.\\\"}]}\"}]},\"jsonrpc\":\"2.0\",\"id\":2}",
+        "response":  "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"command\\\":\\\"login [REDACTED-TEST-PASSWORD]\\\",\\\"success\\\":true,\\\"messages\\\":[{\\\"id\\\":4,\\\"time\\\":1795740272253,\\\"kind\\\":\\\"system\\\",\\\"text\\\":\\\"You are now logged in.\\\"}]}\"}]},\"jsonrpc\":\"2.0\",\"id\":2}",
         "isError":  false,
         "exitCode":  0
     },

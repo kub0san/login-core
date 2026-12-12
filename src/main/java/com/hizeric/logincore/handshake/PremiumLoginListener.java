@@ -31,6 +31,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import javax.crypto.spec.SecretKeySpec;
 import java.net.InetSocketAddress;
+import java.sql.SQLException;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Locale;
@@ -165,6 +166,9 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         }
         Channel channel = channel(event.getChannel());
         if (channel == null || !channel.isActive()) {
+            // Cancel before returning, like the invalid-name/encryption paths: an
+            // uncancelled LOGIN_START would be forwarded as a cracked login (#40).
+            event.setCancelled(true);
             return;
         }
         User user = event.getUser();
@@ -191,15 +195,10 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         attempt.timeout = channel.eventLoop().schedule(
             () -> disconnect(attempt, "lookup-unavailable"), timeoutSeconds, TimeUnit.SECONDS);
         try {
-            CompletableFuture<Boolean> registered = storage.isRegistered(name);
-            CompletableFuture<Optional<String>> storedClassification = storage.classification(name);
-            attempt.storageFuture = storage.account(name)
-                .thenCombineAsync(registered, (account, isRegistered) -> new AccountContext(account, isRegistered), workers)
-                .thenCombineAsync(storedClassification, (context, classification) -> {
-                    context.storedClassification = classification.orElse(null);
-                    return context;
-                }, workers)
-                .thenApplyAsync(context -> {
+            // One queued snapshot read (#40): link/registered/classification cannot be torn
+            // by a concurrent rename landing between separate storage futures.
+            attempt.storageFuture = storage.snapshot(name)
+                .thenApplyAsync(snapshot -> {
                     // This isCurrent() gate is the real stale-attempt guard: it skips the blocking
                     // Mojang lookup, and handleLookupCompletion suppresses any disconnect afterwards.
                     // storageFuture is the derived tail stage, so cancel(true) in removeAttempt is
@@ -207,6 +206,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
                     if (!isCurrent(attempt)) {
                         throw new CancellationException("stale login attempt");
                     }
+                    AccountContext context = new AccountContext(snapshot);
                     context.lookupResult = mojang.lookupName(name, remoteIp);
                     return context;
                 }, workers)
@@ -298,7 +298,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         if (!isCurrent(attempt)) {
             return;
         }
-        Optional<Storage.Link> link = context.account().link();
+        Optional<Storage.Link> link = context.snapshot().link();
         UUID linkedUuid = link.map(value -> parseUuid(value.mojangUuid(), attempt)).orElse(null);
         if (link.isPresent() && linkedUuid == null) {
             disconnect(attempt, "account-conflict");
@@ -578,11 +578,33 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         Throwable cause = error instanceof CompletionException && error.getCause() != null
             ? error.getCause() : error;
         plugin.getLogger().warning("Login processing failed for " + attempt.name + ": " + cause.getMessage());
-        if (isShadowMode()) {
+        // SHADOW passes Mojang-origin uncertainty through, but a storage failure is not a
+        // Mojang verdict: admitting the login would let cracked logins claim premium
+        // names during a DB outage, so storage-origin errors fail closed even in SHADOW (#40).
+        if (isShadowMode() && !isStorageFailure(error)) {
             reinjectOriginal(attempt);
             return;
         }
         disconnect(attempt, "verify-failed");
+    }
+
+    /**
+     * Storage's SQL thread wraps failures as
+     * {@code CompletionException(IllegalStateException("login-core storage operation failed", SQLException))}
+     * and its queue surfaces closed/saturated as {@link RejectedExecutionException}; Mojang
+     * lookup/session failures return UNKNOWN results instead of throwing. No new exception
+     * hierarchy needed — walk the actual cause chain.
+     */
+    private static boolean isStorageFailure(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SQLException
+                    || cause instanceof RejectedExecutionException
+                    || (cause instanceof IllegalStateException
+                        && "login-core storage operation failed".equals(cause.getMessage()))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void disconnect(Attempt attempt, String messageKey) {
@@ -780,22 +802,21 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
     }
 
     private static final class AccountContext {
-        private final Storage.AccountState account;
-        private final boolean registered;
+        private final Storage.NameSnapshot snapshot;
         private LookupResult lookupResult;
         private String storedClassification;
 
-        private AccountContext(Storage.AccountState account, boolean registered) {
-            this.account = account;
-            this.registered = registered;
+        private AccountContext(Storage.NameSnapshot snapshot) {
+            this.snapshot = snapshot;
+            this.storedClassification = snapshot.classification().orElse(null);
         }
 
-        private Storage.AccountState account() {
-            return account;
+        private Storage.NameSnapshot snapshot() {
+            return snapshot;
         }
 
         private boolean registered() {
-            return registered;
+            return snapshot.registered();
         }
     }
 

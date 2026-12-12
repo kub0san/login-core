@@ -573,7 +573,7 @@ java.lang.NullPointerException: Cannot invoke "io.netty.channel.ChannelHandlerCo
 	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1090) ~[?:?]
 	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:614) ~[?:?]
 	at java.base/java.lang.Thread.run(Thread.java:1474) ~[?:?]
-[08:44:24] [Server thread/INFO]: PwBot1 issued server command: /changepassword PwTest123 PwHack999
+[08:44:24] [Server thread/INFO]: PwBot1 issued server command: /changepassword [REDACTED-TEST-PASSWORD] [REDACTED-TEST-PASSWORD]
 [08:44:25] [FlectonePulse Thread #1/WARN]: (FlectonePulse) Task execution failed:
 java.lang.NullPointerException: Cannot invoke "io.netty.channel.ChannelHandlerContext.writeAndFlush(Object)" because the return value of "io.netty.channel.ChannelPipeline.context(String)" is null
 	at net.flectone.pulse.library.packetevents.impl.netty.channel.ChannelOperatorModernImpl.writeAndFlushInContext(ChannelOperatorModernImpl.java:80) ~[?:?]
@@ -649,7 +649,7 @@ java.lang.NullPointerException: Cannot invoke "io.netty.channel.ChannelHandlerCo
 	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1090) ~[?:?]
 	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:614) ~[?:?]
 	at java.base/java.lang.Thread.run(Thread.java:1474) ~[?:?]
-[08:44:28] [Server thread/INFO]: PwBot1 issued server command: /register PwTest123 PwTest123
+[08:44:28] [Server thread/INFO]: PwBot1 issued server command: /register [REDACTED-TEST-PASSWORD] [REDACTED-TEST-PASSWORD]
 [08:44:28] [FlectonePulse Thread #0/WARN]: (FlectonePulse) Task execution failed:
 java.lang.NullPointerException: Cannot invoke "io.netty.channel.ChannelHandlerContext.writeAndFlush(Object)" because the return value of "io.netty.channel.ChannelPipeline.context(String)" is null
 	at net.flectone.pulse.library.packetevents.impl.netty.channel.ChannelOperatorModernImpl.writeAndFlushInContext(ChannelOperatorModernImpl.java:80) ~[?:?]
@@ -675,9 +675,9 @@ java.lang.NullPointerException: Cannot invoke "io.netty.channel.ChannelHandlerCo
 	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1090) ~[?:?]
 	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:614) ~[?:?]
 	at java.base/java.lang.Thread.run(Thread.java:1474) ~[?:?]
-[08:44:28] [Server thread/INFO]: PwBot1 issued server command: /register PwTest123 PwTest123
-[08:44:28] [Server thread/INFO]: PwBot1 issued server command: /changepassword PwTest123 PwNew456
-[08:44:29] [Server thread/INFO]: PwBot1 issued server command: /login PwTest123
+[08:44:28] [Server thread/INFO]: PwBot1 issued server command: /register [REDACTED-TEST-PASSWORD] [REDACTED-TEST-PASSWORD]
+[08:44:28] [Server thread/INFO]: PwBot1 issued server command: /changepassword [REDACTED-TEST-PASSWORD] [REDACTED-TEST-PASSWORD]
+[08:44:29] [Server thread/INFO]: PwBot1 issued server command: /login [REDACTED-TEST-PASSWORD]
 [08:44:29] [FlectonePulse Thread #5/WARN]: (FlectonePulse) Task execution failed:
 java.lang.NullPointerException: Cannot invoke "io.netty.channel.ChannelHandlerContext.writeAndFlush(Object)" because the return value of "io.netty.channel.ChannelPipeline.context(String)" is null
 	at net.flectone.pulse.library.packetevents.impl.netty.channel.ChannelOperatorModernImpl.writeAndFlushInContext(ChannelOperatorModernImpl.java:80) ~[?:?]
@@ -703,7 +703,7 @@ java.lang.NullPointerException: Cannot invoke "io.netty.channel.ChannelHandlerCo
 	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1090) ~[?:?]
 	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:614) ~[?:?]
 	at java.base/java.lang.Thread.run(Thread.java:1474) ~[?:?]
-[08:44:29] [Server thread/INFO]: PwBot1 issued server command: /login PwNew456
+[08:44:29] [Server thread/INFO]: PwBot1 issued server command: /login [REDACTED-TEST-PASSWORD]
 [08:44:30] [FlectonePulse Thread #4/WARN]: (FlectonePulse) Task execution failed:
 java.lang.NullPointerException: Cannot invoke "io.netty.channel.ChannelHandlerContext.writeAndFlush(Object)" because the return value of "io.netty.channel.ChannelPipeline.context(String)" is null
 	at net.flectone.pulse.library.packetevents.impl.netty.channel.ChannelOperatorModernImpl.writeAndFlushInContext(ChannelOperatorModernImpl.java:80) ~[?:?]
@@ -762,7 +762,7 @@ java.lang.IllegalStateException: close() must be invoked after all flushed write
 [08:44:31] [Server thread/INFO]: System chat: PwBot1 joined the game
 [08:44:31] [Server thread/INFO]: PwBot1[localhost/127.0.0.1:0] logged in with entity id 4 at ([minecraft:overworld]0.0, 72.0, 0.0)
 [08:44:31] [Server thread/INFO]: PwBot1 issued server command: /spawn
-[08:44:31] [Server thread/INFO]: PwBot1 issued server command: /login PwNew456
+[08:44:31] [Server thread/INFO]: PwBot1 issued server command: /login [REDACTED-TEST-PASSWORD]
 [08:44:32] [Server thread/INFO]: [shenanigans-core] [pack] PwBot1 ACCEPTED
 [08:44:32] [Server thread/INFO]: [shenanigans-core] [pack] PwBot1 DOWNLOADED
 [08:44:32] [Server thread/INFO]: [shenanigans-core] [pack] PwBot1 loaded the resource pack.

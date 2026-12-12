@@ -206,7 +206,7 @@ class CommitBeforeGrantTest {
             sessions.put(squatterSession);
             sessions.put(session("new"));
             List<String> kicks = new ArrayList<>();
-            Player squatter = player("new", squatterAddress, kicks);
+            Player squatter = player("new", squatterAddress, kicks, TestUuids.of("squatter-new"));
             List<String> grants = new ArrayList<>();
             LoginListener listener = listener(storage, sessions, grants);
             listener.onlinePlayerLookup = name -> name.equalsIgnoreCase("new") ? squatter : null;
@@ -256,7 +256,7 @@ class CommitBeforeGrantTest {
             VerifiedSessions sessions = new VerifiedSessions();
             sessions.put(session("new"));
             List<String> kicks = new ArrayList<>();
-            Player squatter = player("new", new InetSocketAddress("10.0.0.2", 25565), kicks);
+            Player squatter = player("new", new InetSocketAddress("10.0.0.2", 25565), kicks, TestUuids.of("squatter-new"));
             List<Runnable> queued = new ArrayList<>();
             List<String> grants = new ArrayList<>();
             LoginListener listener = new LoginListener(plugin(), new AuthState(), storage, sessions,
@@ -281,6 +281,95 @@ class CommitBeforeGrantTest {
             assertEquals(1, lookups.get(), "the lookup runs exactly once, inside onMain");
             assertEquals(1, kicks.size(), kicks.toString());
         }
+    }
+
+    @Test
+    void passwordOnceRenameDoesNotEvictThePremiumCaller() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("password-once-rename-caller.db"))) {
+            storage.putLink("Old", UUID_TEXT, "Old", "AUTO").get();
+            VerifiedSessions sessions = new VerifiedSessions();
+            sessions.put(passwordOnceRenameSession());
+            AuthState authState = new AuthState();
+            List<Runnable> queued = new ArrayList<>();
+            List<String> released = new ArrayList<>();
+            LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
+                released::add, ignored -> { }, name -> true, (name, password) -> true,
+                (name, address) -> false, queued::add);
+            // Caller UUID is the stable/offline UUID of the joining connection, NOT the Mojang
+            // premium UUID (use-premium-uuid:false), so exclusion must compare to the caller.
+            UUID callerUuid = TestUuids.of("new");
+            List<String> callerKicks = new ArrayList<>();
+            Player caller = player("new", new InetSocketAddress("127.0.0.1", 25565), callerKicks, callerUuid);
+            listener.onlinePlayerLookup = name -> name.equalsIgnoreCase("new") ? caller : null;
+
+            listener.onAsyncPreLogin(event("new"));
+            authState.authenticate(callerUuid);
+            assertTrue(listener.onPasswordLogin(caller), "the premium caller must be released");
+
+            for (int i = 0; i < queued.size(); i++) {
+                queued.get(i).run();
+                assertTrue(callerKicks.isEmpty(),
+                    "the caller is the online player and must never be evicted: " + callerKicks);
+                assertTrue(authState.isAuthenticated(callerUuid), "the caller must never be logged out");
+            }
+            assertTrue(TestPlugin.firedEvents().stream()
+                .anyMatch(fired -> fired instanceof LoginEvent login && login.getPlayer() == caller),
+                "authentication must proceed to LoginEvent");
+            assertEquals(List.of("connection"), released);
+            assertTrue(storage.link("old").get().isEmpty());
+            assertEquals(UUID_TEXT, storage.link("new").get().orElseThrow().mojangUuid());
+        }
+    }
+
+    @Test
+    void passwordOnceRenameEvictsDistinctSquatterAndLogsOutBeforeKick() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("password-once-rename-squatter.db"))) {
+            storage.putLink("Old", UUID_TEXT, "Old", "AUTO").get();
+            VerifiedSessions sessions = new VerifiedSessions();
+            sessions.put(passwordOnceRenameSession());
+            AuthState authState = new AuthState();
+            List<Runnable> queued = new ArrayList<>();
+            List<String> released = new ArrayList<>();
+            LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
+                released::add, ignored -> { }, name -> true, (name, password) -> true,
+                (name, address) -> false, queued::add);
+            UUID callerUuid = TestUuids.of("new");
+            UUID squatterUuid = TestUuids.of("squatter-new");
+            List<String> callerKicks = new ArrayList<>();
+            List<String> squatterKicks = new ArrayList<>();
+            Player caller = player("new", new InetSocketAddress("127.0.0.1", 25565), callerKicks, callerUuid);
+            Player squatter = player("new", new InetSocketAddress("10.0.0.2", 25565), squatterKicks,
+                squatterUuid, () -> authState.isAuthenticated(squatterUuid));
+            listener.onlinePlayerLookup = name -> name.equalsIgnoreCase("new") ? squatter : null;
+            authState.authenticate(squatterUuid);
+
+            listener.onAsyncPreLogin(event("new"));
+            assertTrue(listener.onPasswordLogin(caller), "the caller must proceed after evicting the squatter");
+            for (int i = 0; i < queued.size(); i++) {
+                queued.get(i).run();
+            }
+
+            assertEquals(1, squatterKicks.size(), squatterKicks.toString());
+            assertTrue(squatterKicks.get(0).contains("account-conflict"), squatterKicks.toString());
+            assertTrue(squatterKicks.get(0).contains("authenticated=false"),
+                "the squatter must be logged out before the kick: " + squatterKicks);
+            assertFalse(authState.isAuthenticated(squatterUuid), "the squatter's auth state must be cleared");
+            assertTrue(callerKicks.isEmpty(), "the caller must not be kicked: " + callerKicks);
+            assertTrue(authState.isAuthenticated(callerUuid));
+            assertTrue(TestPlugin.firedEvents().stream()
+                .anyMatch(fired -> fired instanceof LoginEvent login && login.getPlayer() == caller),
+                "authentication must proceed to LoginEvent");
+            assertEquals(List.of("connection"), released);
+            assertTrue(storage.link("old").get().isEmpty());
+            assertEquals(UUID_TEXT, storage.link("new").get().orElseThrow().mojangUuid());
+        }
+    }
+
+    private static VerifiedSession passwordOnceRenameSession() {
+        return new VerifiedSession(
+            "connection", "new", "127.0.0.1",
+            MojangClient.SessionResult.verified(UUID.fromString(UUID_TEXT), "new"),
+            Optional.empty(), false, false, true, false, "PASSWORD_ONCE");
     }
 
     @Test
@@ -1026,13 +1115,24 @@ class CommitBeforeGrantTest {
     }
 
     private static Player player(String name, InetSocketAddress address, List<String> kicks) {
+        return player(name, address, kicks, TestUuids.of(name));
+    }
+
+    private static Player player(String name, InetSocketAddress address, List<String> kicks, UUID uuid) {
+        return player(name, address, kicks, uuid, null);
+    }
+
+    private static Player player(String name, InetSocketAddress address, List<String> kicks, UUID uuid,
+                                   java.util.function.Supplier<Boolean> authenticatedAtKick) {
         return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
             (proxy, method, args) -> switch (method.getName()) {
                 case "getName" -> name;
-                case "getUniqueId" -> TestUuids.of(name);
+                case "getUniqueId" -> uuid;
                 case "getAddress" -> address;
                 case "kick" -> {
-                    kicks.add("kick:" + MiniMessage.miniMessage().serialize((Component) args[0]));
+                    String probe = authenticatedAtKick == null ? ""
+                        : ":authenticated=" + Boolean.TRUE.equals(authenticatedAtKick.get());
+                    kicks.add("kick:" + MiniMessage.miniMessage().serialize((Component) args[0]) + probe);
                     yield null;
                 }
                 case "kickPlayer" -> {

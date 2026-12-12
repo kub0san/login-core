@@ -12,6 +12,15 @@ public final class PasswordHasher {
 
     private static final int MAX_ACCEPTED_ROUNDS = 15;
 
+    /** Cost applied to every newly written password hash (#32 rehash-on-login target). */
+    public static final int CURRENT_ROUNDS = 12;
+
+    /** Fixed cost-12 hash verified (and discarded) on missing/unsupported paths, so those
+     *  paths pay the same BCrypt cost as a real verify (#32 timing oracle). The plaintext
+     *  behind it is irrelevant: {@link #dummyVerify} never trusts the outcome. */
+    private static final String DUMMY_HASH =
+        "$2a$12$KRxoeT1oe.GFtPmhp2Tw2.syxKbPt8siFNdCKy2o.Mo5VLP463MEm";
+
     private PasswordHasher() {
     }
 
@@ -59,8 +68,18 @@ public final class PasswordHasher {
         }
     }
 
+    /**
+     * Runs a real BCrypt verification against {@link #DUMMY_HASH} and discards the result.
+     * Used where no usable stored hash exists, so the attempt costs the same as a real
+     * verify. Always returns false.
+     */
+    public static boolean dummyVerify(String plain) {
+        verify(plain == null ? "" : plain, DUMMY_HASH);
+        return false;
+    }
+
     /** Parsed log2 rounds from a BCrypt hash, or -1 if they cannot be parsed. */
-    static int roundsOf(String hash) {
+    public static int roundsOf(String hash) {
         try {
             return Integer.parseInt(hash.substring(4, 6));
         } catch (RuntimeException ex) {

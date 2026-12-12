@@ -4,16 +4,24 @@ import com.hizeric.logincore.TestPlugin;
 import com.hizeric.logincore.handshake.NoOpPremiumSupport;
 import com.hizeric.logincore.handshake.PremiumSupport;
 import com.hizeric.logincore.handshake.VerifiedLoginRelease;
+import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
+import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
+import org.bukkit.plugin.java.JavaPlugin;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockbukkit.mockbukkit.MockBukkit;
+import org.mockbukkit.mockbukkit.scheduler.BukkitSchedulerMock;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletionException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -49,7 +57,7 @@ class AdminCommandTest {
             (proxy, method, args) -> "hasPermission".equals(method.getName()) ? Boolean.TRUE : null);
 
         // The command's own root arg list, as exposed by tab completion, is the registered subcommand set.
-        assertEquals(List.of("status", "sessions", "reload"),
+        assertEquals(List.of("status", "sessions", "reload", "reset"),
             command.onTabComplete(sender, null, "logincore", new String[]{""}));
     }
 
@@ -254,6 +262,195 @@ class AdminCommandTest {
 
             assertTrue(line.contains("Registered: false"), line);
             assertTrue(line.contains("classification: UNCLASSIFIED"), line);
+        }
+    }
+
+    /** MockBukkit-backed TestPlugin, enabled so AdminCommand.onMain schedules real tasks. */
+    private static TestPlugin mockBukkitPlugin() throws Exception {
+        TestPlugin plugin = TestPlugin.create();
+        Field server = JavaPlugin.class.getDeclaredField("server");
+        server.setAccessible(true);
+        server.set(plugin, Bukkit.getServer());
+        Class<?> type = plugin.getClass();
+        while (type != null) {
+            for (String fieldName : List.of("isEnabled", "enabled")) {
+                try {
+                    Field field = type.getDeclaredField(fieldName);
+                    field.setAccessible(true);
+                    field.setBoolean(plugin, true);
+                    return plugin;
+                } catch (NoSuchFieldException ignored) {
+                }
+            }
+            type = type.getSuperclass();
+        }
+        return plugin;
+    }
+
+    private static void performTicks(long ticks) {
+        ((BukkitSchedulerMock) Bukkit.getScheduler()).performTicks(ticks);
+    }
+
+    /** Pumps MockBukkit ticks until a message arrives (storage completes off-thread). */
+    private static void awaitMessage(List<String> messages, String needle) throws Exception {
+        for (int attempt = 0; attempt < 200; attempt++) {
+            performTicks(1);
+            if (messages.stream().anyMatch(m -> m.contains(needle))) {
+                return;
+            }
+            Thread.sleep(10);
+        }
+        performTicks(5);
+    }
+
+    @Test
+    void resetDispatchDeletesAccountAndMessagesSender() throws Exception {
+        MockBukkit.mock();
+        try (Storage storage = new Storage(temporaryDirectory.resolve("reset-dispatch.db"))) {
+            assertTrue(storage.registerOffline("Alice", "password123").get());
+            AdminCommand command = new AdminCommand(mockBukkitPlugin(), storage, null, null, null, null, null,
+                new AuthState());
+            List<String> messages = new ArrayList<>();
+
+            assertTrue(command.onCommand(permittedSender(messages), null, "logincore",
+                new String[]{"reset", "Alice"}));
+            awaitMessage(messages, "reset");
+
+            assertTrue(messages.stream().anyMatch(m -> m.toLowerCase(java.util.Locale.ROOT).contains("reset")
+                && m.contains("Alice")), messages.toString());
+            assertFalse(storage.isRegistered("alice").get(), "the account row must be gone");
+            assertTrue(storage.classification("alice").get().isEmpty());
+        } finally {
+            MockBukkit.unmock();
+        }
+    }
+
+    @Test
+    void resetUnknownNameReportsNotFound() throws Exception {
+        MockBukkit.mock();
+        try (Storage storage = new Storage(temporaryDirectory.resolve("reset-unknown.db"))) {
+            assertTrue(storage.registerOffline("Bob", "password123").get());
+            AdminCommand command = new AdminCommand(mockBukkitPlugin(), storage, null, null, null, null, null,
+                new AuthState());
+            List<String> messages = new ArrayList<>();
+
+            assertTrue(command.onCommand(permittedSender(messages), null, "logincore",
+                new String[]{"reset", "Nobody"}));
+            awaitMessage(messages, "No account");
+
+            assertTrue(messages.stream().anyMatch(m -> m.contains("No account found")), messages.toString());
+            assertTrue(storage.isRegistered("bob").get(), "an unknown reset deletes nothing");
+        } finally {
+            MockBukkit.unmock();
+        }
+    }
+
+    @Test
+    void resetWithoutNameShowsUsage() {
+        AdminCommand command = new AdminCommand(null, null, null, null, null);
+        List<String> messages = new ArrayList<>();
+
+        assertTrue(command.onCommand(permittedSender(messages), null, "logincore", new String[]{"reset"}));
+
+        assertTrue(messages.stream().anyMatch(m -> m.contains("/logincore reset <name>")), messages.toString());
+    }
+
+    @Test
+    void resetKicksOnlineTargetAndLogsOut() throws Exception {
+        MockBukkit.mock();
+        try (Storage storage = new Storage(temporaryDirectory.resolve("reset-kick.db"))) {
+            assertTrue(storage.registerOffline("Alice", "password123").get());
+            Player alice = MockBukkit.getMock().addPlayer("Alice");
+            AuthState authState = new AuthState();
+            authState.authenticate(alice);
+            assertTrue(authState.isAuthenticated(alice));
+            AdminCommand command = new AdminCommand(mockBukkitPlugin(), storage, null, null, null, null, null,
+                authState);
+            List<String> messages = new ArrayList<>();
+
+            assertTrue(command.onCommand(permittedSender(messages), null, "logincore",
+                new String[]{"reset", "alice"}));
+            awaitMessage(messages, "reset");
+            performTicks(5);
+
+            assertFalse(authState.isAuthenticated(alice), "reset must log the target out");
+            assertFalse(alice.isOnline(), "an online target (squatter or owner) is kicked either way");
+            assertFalse(storage.isRegistered("alice").get());
+        } finally {
+            MockBukkit.unmock();
+        }
+    }
+
+    // #10 dialog path: PreAuthRestrictionListener's dialog callback and /register both funnel
+    // into AuthService.submitRegister; the status read must see that account under any case.
+    @Test
+    void dialogRegisterThenStatusReportsRegistered() throws Exception {
+        Path database = temporaryDirectory.resolve("dialog-register-status.db");
+        try (Storage storage = new Storage(database)) {
+            AuthState state = new AuthState();
+            com.hizeric.logincore.auth.AuthService service = new com.hizeric.logincore.auth.AuthService(
+                TestPlugin.create(), Runnable::run, storage, state, candidate -> true,
+                PasswordCommandTestSupport.permissiveBudget(), Runnable::run, new FailureTracker(),
+                "ENFORCE", (name, ip) -> com.hizeric.logincore.mojang.LookupResult.notPremium(),
+                true, uuid -> false);
+            var recorder = PasswordCommandTestSupport.player("AgentView");
+
+            service.submitRegister(recorder.player(), "secret12", "secret12");
+
+            assertTrue(recorder.said("registered"), recorder.transcript());
+            String line = AdminCommand.statusLine(storage.snapshot("AGENTVIEW").get(), Optional.empty());
+            assertTrue(line.contains("Registered: true"), line);
+            assertTrue(line.contains("classification: OFFLINE"), line);
+        }
+    }
+
+    // #10 Bedrock path: Floodgate names carry the "." prefix (tab completion offers the prefixed
+    // player name), so status must accept it and find the account the form registered.
+    @Test
+    void bedrockRegisterThenStatusReportsRegistered() throws Exception {
+        MockBukkit.mock();
+        java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (Storage storage = new Storage(temporaryDirectory.resolve("bedrock-status.db"))) {
+            AuthState state = new AuthState();
+            com.hizeric.logincore.auth.AuthService service = new com.hizeric.logincore.auth.AuthService(
+                TestPlugin.create(), Runnable::run, storage, state, candidate -> true,
+                PasswordCommandTestSupport.permissiveBudget(), Runnable::run, new FailureTracker(),
+                "ENFORCE", (name, ip) -> com.hizeric.logincore.mojang.LookupResult.notPremium(),
+                true, uuid -> true);
+            var recorder = PasswordCommandTestSupport.player(".Steve");
+
+            service.submitRegister(recorder.player(), "secret12", "secret12");
+
+            assertTrue(recorder.said("registered"), recorder.transcript());
+            AdminCommand command = new AdminCommand(mockBukkitPlugin(), storage, null, workers, null);
+            List<String> messages = new ArrayList<>();
+            assertTrue(command.onCommand(permittedSender(messages), null, "logincore",
+                new String[]{"status", ".Steve"}));
+            awaitMessage(messages, "Registered");
+            performTicks(5);
+
+            assertTrue(messages.stream().anyMatch(m -> m.contains("Registered: true")
+                && m.contains("classification: OFFLINE")), messages.toString());
+        } finally {
+            workers.shutdownNow();
+            MockBukkit.unmock();
+        }
+    }
+
+    // #10 premium path: commitPremiumIdentity writes classification+link only (no password
+    // account row), so Registered:false with classification PREMIUM is correct by design and
+    // never matches the reported OFFLINE symptom.
+    @Test
+    void premiumIdentityWithoutAccountRowReportsPremium() throws Exception {
+        Path database = temporaryDirectory.resolve("premium-status.db");
+        try (Storage storage = new Storage(database)) {
+            assertTrue(storage.commitPremiumIdentity("Notch", UUID_TEXT, "Notch", "AUTO").get());
+
+            String line = AdminCommand.statusLine(storage.snapshot("notch").get(), Optional.empty());
+
+            assertTrue(line.contains("Registered: false"), line);
+            assertTrue(line.contains("classification: PREMIUM"), line);
+            assertTrue(line.contains(UUID_TEXT), line);
         }
     }
 

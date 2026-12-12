@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 public final class Storage implements AutoCloseable, Db {
@@ -365,6 +366,17 @@ public final class Storage implements AutoCloseable, Db {
                         connection.setAutoCommit(autoCommit);
                     }
                 }
+                // Additive indexes are created unconditionally, outside the migration block:
+                // a database already at v7 never re-runs it, and existing production
+                // databases are exactly the ones needing them (#29). No version bump.
+                statement.executeUpdate("""
+                    CREATE INDEX IF NOT EXISTS idx_accounts_username_nocase
+                    ON accounts (username COLLATE NOCASE)
+                    """);
+                statement.executeUpdate("""
+                    CREATE INDEX IF NOT EXISTS idx_restore_tokens_name_lower
+                    ON restore_tokens (name_lower)
+                    """);
             }
         } catch (Throwable ex) {
             // Any init failure (checked or runtime) must not leak the open connection/WAL lock.
@@ -386,6 +398,25 @@ public final class Storage implements AutoCloseable, Db {
 
     public CompletableFuture<AccountState> account(String name) {
         return submit(() -> new AccountState(findLink(normalize(name))));
+    }
+
+    /**
+     * One queued read of link + registration + classification for a name (#40). Doing the
+     * three reads in a single SQL-thread operation means a concurrent rename/write can never
+     * land between them, so consumers never see a torn mix of generations. Deliberately no
+     * password hash: admin/premium status readers do not need one.
+     */
+    public CompletableFuture<NameSnapshot> snapshot(String name) {
+        if (name == null || name.isBlank()) {
+            return CompletableFuture.completedFuture(
+                new NameSnapshot(Optional.empty(), false, Optional.empty()));
+        }
+        String normalized = normalize(name);
+        String classKey = classificationKey(name);
+        return submit(() -> new NameSnapshot(
+            findLink(normalized),
+            hasAccount(normalized),
+            Optional.ofNullable(storedClassification(classKey))));
     }
 
     public CompletableFuture<Optional<Link>> link(String name) {
@@ -456,6 +487,17 @@ public final class Storage implements AutoCloseable, Db {
                     }
                 }
             }
+            // Purge this name's dead tokens first (#29): expired, consumed and previously
+            // replaced rows are all rejected by tokenState, so deleting them loses nothing.
+            // The live token survives here and is marked replaced below.
+            try (PreparedStatement statement = connection.prepareStatement("""
+                DELETE FROM restore_tokens
+                WHERE name_lower = ? AND (expires_at <= ? OR consumed_at IS NOT NULL OR replaced_by IS NOT NULL)
+                """)) {
+                statement.setString(1, normalized);
+                statement.setLong(2, now);
+                statement.executeUpdate();
+            }
             try (PreparedStatement statement = connection.prepareStatement("""
                 UPDATE restore_tokens SET replaced_by = ?
                 WHERE name_lower = ? AND consumed_at IS NULL AND replaced_by IS NULL
@@ -485,6 +527,23 @@ public final class Storage implements AutoCloseable, Db {
             connection.commit();
             return Optional.of(rawToken);
         }));
+    }
+
+    /**
+     * Deletes every dead restore token (expired, consumed or replaced, matching the
+     * {@code tokenState} rejection cases); live tokens survive. Run from the periodic
+     * cleanup task so names that never log in again still shed their rows (#29).
+     */
+    public CompletableFuture<Integer> purgeRestoreTokens(long nowMillis) {
+        return submit(() -> {
+            try (PreparedStatement statement = connection.prepareStatement("""
+                DELETE FROM restore_tokens
+                WHERE expires_at <= ? OR consumed_at IS NOT NULL OR replaced_by IS NOT NULL
+                """)) {
+                statement.setLong(1, nowMillis);
+                return statement.executeUpdate();
+            }
+        });
     }
 
     private static String remoteIp(InetSocketAddress address) {
@@ -635,7 +694,8 @@ public final class Storage implements AutoCloseable, Db {
     }
 
     private static String hashPassword(String password) {
-        String salt = com.hizeric.logincore.auth.BCrypt.gensalt(12);
+        String salt = com.hizeric.logincore.auth.BCrypt.gensalt(
+            com.hizeric.logincore.auth.PasswordHasher.CURRENT_ROUNDS);
         return com.hizeric.logincore.auth.BCrypt.hashpw(password, salt);
     }
 
@@ -691,14 +751,22 @@ public final class Storage implements AutoCloseable, Db {
 
     /**
      * Verifies a plain password against the stored BCrypt hash. Returns false if no account or
-     * unsupported hash. Only the hash lookup runs on the SQLite thread; BCrypt runs on workers.
+     * unsupported hash — those paths run a dummy BCrypt verify at the current cost so their
+     * timing matches a real verify (#32). A successful verify against a hash below the current
+     * cost schedules a fire-and-forget rehash that never blocks or fails the login. Only the
+     * hash lookup runs on the SQLite thread; BCrypt runs on workers.
      */
     public CompletableFuture<Boolean> verifyPassword(String name, String password) {
         if (name == null || name.isBlank() || password == null) {
             return CompletableFuture.completedFuture(false);
         }
-        return storedPasswordHash(name).thenApplyAsync(
-            hash -> com.hizeric.logincore.auth.PasswordHasher.verify(password, hash), workers);
+        return storedPasswordHash(name).thenApplyAsync(hash -> {
+            boolean verified = verifyStoredPassword(password, hash);
+            if (verified) {
+                maybeRehash(name, password, hash);
+            }
+            return verified;
+        }, workers);
     }
 
     /**
@@ -707,16 +775,74 @@ public final class Storage implements AutoCloseable, Db {
      * Credential writes that were proofed outside their transaction (e.g. /claim) bind this
      * hash into the write so a hash changed after verification refuses instead of landing.
      * BCrypt runs on {@code workers}; the hash is never exposed without a successful proof.
+     * Missing/unsupported accounts pay the dummy verify too (#32), but a success here does
+     * NOT rehash: the hash-bound writes above would race a concurrent rehash and spuriously
+     * refuse, so the upgrade lands on the next plain {@link #verifyPassword} login (and
+     * /changepassword always writes a fresh current-cost hash itself).
      */
     public CompletableFuture<Optional<String>> verifiedPasswordHash(String name, String password) {
         if (name == null || name.isBlank() || password == null) {
             return CompletableFuture.completedFuture(Optional.empty());
         }
         return storedPasswordHash(name).thenApplyAsync(
-            hash -> hash != null
-                && com.hizeric.logincore.auth.PasswordHasher.verify(password, hash)
-                    ? Optional.of(hash) : Optional.empty(),
+            hash -> verifyStoredPassword(password, hash) ? Optional.of(hash) : Optional.empty(),
             workers);
+    }
+
+    /**
+     * Runs a dummy BCrypt verify on the workers pool and always completes false. Lets callers
+     * that refuse before any password check (e.g. a PREMIUM-classified login, #32) pay the
+     * same BCrypt cost as a real verify attempt, with no state change.
+     */
+    public CompletableFuture<Boolean> dummyVerify(String password) {
+        String plain = password == null ? "" : password;
+        return CompletableFuture.supplyAsync(
+            () -> com.hizeric.logincore.auth.PasswordHasher.dummyVerify(plain), workers);
+    }
+
+    /** Real verify against a supported hash; dummy verify (discarded) when there is none (#32). */
+    private static boolean verifyStoredPassword(String password, String hash) {
+        if (hash == null || !com.hizeric.logincore.auth.PasswordHasher.isSupported(hash)) {
+            com.hizeric.logincore.auth.PasswordHasher.dummyVerify(password);
+            return false;
+        }
+        return com.hizeric.logincore.auth.PasswordHasher.verify(password, hash);
+    }
+
+    /**
+     * Fire-and-forget upgrade of a just-verified legacy hash to the current cost (#32).
+     * The UPDATE is bound to the verified hash, so a concurrent password change that landed
+     * first makes it affect 0 rows and it is skipped silently. Only the password column is
+     * touched. Failures are logged and never fail the login that triggered this.
+     */
+    private void maybeRehash(String name, String password, String verifiedHash) {
+        if (com.hizeric.logincore.auth.PasswordHasher.roundsOf(verifiedHash)
+                >= com.hizeric.logincore.auth.PasswordHasher.CURRENT_ROUNDS) {
+            return;
+        }
+        try {
+            CompletableFuture.supplyAsync(() -> hashPassword(password), workers)
+                .thenCompose(newHash -> submit(() -> {
+                    try (PreparedStatement statement = connection.prepareStatement(
+                            "UPDATE accounts SET password = ? WHERE username = ? COLLATE NOCASE AND password = ?")) {
+                        statement.setString(1, newHash);
+                        statement.setString(2, normalize(name));
+                        statement.setString(3, verifiedHash);
+                        statement.executeUpdate();
+                        return null;
+                    }
+                }))
+                .whenComplete((updated, error) -> {
+                    if (error != null && !closed.get()) {
+                        LOGGER.log(Level.WARNING,
+                            "Rehash-on-login failed for " + normalize(name), error);
+                    }
+                });
+        } catch (Throwable ex) {
+            if (!closed.get()) {
+                LOGGER.log(Level.WARNING, "Rehash-on-login failed for " + normalize(name), ex);
+            }
+        }
     }
 
     /** The stored hash for a name (null when no account row); fetched on the SQLite thread. */
@@ -1783,6 +1909,77 @@ public final class Storage implements AutoCloseable, Db {
         });
     }
 
+    /**
+     * Admin account recovery (#23): in one transaction, deletes every row bound to the
+     * normalized name — account, link, classification, offline identity (by current name
+     * and by bound account id), restore tokens, and evicted archives whose OLD username
+     * is the target (an archive of another name that merely references one of the
+     * target's restore tokens is that other account's recovery path, not the target's,
+     * and stays). Live login sessions are revoked in the same transaction. A name with
+     * no row in any of those tables is {@link ResetResult#NOT_FOUND} and nothing is
+     * deleted; any failure mid-delete rolls the whole reset back.
+     */
+    public CompletableFuture<ResetResult> resetAccount(String name) {
+        String key = classificationKey(name);
+        return submit(() -> inTransaction(() -> {
+            Long accountId = accountIdByName(key);
+            boolean found = accountId != null
+                || rowExists("SELECT 1 FROM links WHERE name_lower = ?", key)
+                || rowExists("SELECT 1 FROM account_classification WHERE name_lower = ?", key)
+                || findIdentityByName(key).isPresent()
+                || rowExists("SELECT 1 FROM restore_tokens WHERE name_lower = ?", key)
+                || rowExists("SELECT 1 FROM evicted_accounts WHERE old_username = ? COLLATE NOCASE", key);
+            if (!found) {
+                connection.rollback();
+                return ResetResult.NOT_FOUND;
+            }
+            long now = Instant.now().toEpochMilli();
+            deleteByNameOrId(key, accountId);
+            deleteRow("DELETE FROM restore_tokens WHERE name_lower = ?", key);
+            revokeLiveSessions(key, "ADMIN_RESET", now);
+            deleteRow("DELETE FROM evicted_accounts WHERE old_username = ? COLLATE NOCASE", key);
+            deleteRow("DELETE FROM links WHERE name_lower = ?", key);
+            deleteRow("DELETE FROM account_classification WHERE name_lower = ?", key);
+            deleteRow("DELETE FROM accounts WHERE username = ? COLLATE NOCASE", key);
+            connection.commit();
+            return ResetResult.RESET;
+        }));
+    }
+
+    /** Deletes the offline identity bound to the reset name and/or its account row (identity first: it references accounts). */
+    private void deleteByNameOrId(String key, Long accountId) throws SQLException {
+        // current_name_lower is the target key by construction of the caller-visible name;
+        // the account_id arm also catches an identity whose current name drifted.
+        try (PreparedStatement statement = connection.prepareStatement(
+            "DELETE FROM offline_player_identities WHERE current_name_lower = ?")) {
+            statement.setString(1, key);
+            statement.executeUpdate();
+        }
+        if (accountId != null) {
+            try (PreparedStatement statement = connection.prepareStatement(
+                "DELETE FROM offline_player_identities WHERE account_id = ?")) {
+            statement.setLong(1, accountId);
+            statement.executeUpdate();
+            }
+        }
+    }
+
+    private boolean rowExists(String sql, String key) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, key);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next();
+            }
+        }
+    }
+
+    private void deleteRow(String sql, String key) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, key);
+            statement.executeUpdate();
+        }
+    }
+
     public CompletableFuture<Summary> summary() {
         return submit(() -> new Summary(countRows("links"), countRows("account_classification")));
     }
@@ -2010,6 +2207,14 @@ public final class Storage implements AutoCloseable, Db {
         return name.toLowerCase(Locale.ROOT);
     }
 
+    /**
+     * Classification/session/restore-token key space: trimmed + lowercased. Deliberately
+     * NOT merged with {@link #normalize} (#37): the accounts/links tables key on the exact
+     * lowercased name while classification and token rows key on the trimmed form, and
+     * existing rows were written under these separate derivations. Real player names never
+     * carry surrounding whitespace, so the derivations agree on production data; unifying
+     * them needs a data migration, not just a code change.
+     */
     private static String classificationKey(String name) {
         return normalize(name).trim();
     }
@@ -2121,6 +2326,15 @@ public final class Storage implements AutoCloseable, Db {
     public record AccountState(Optional<Link> link) {
     }
 
+    /**
+     * Consistent single-read view of a name: {@code link} is the premium identity link,
+     * {@code registered} whether an account row exists, {@code classification} the stored
+     * PREMIUM/OFFLINE value. Exactly the fields the premium-login and admin-status readers
+     * need; never a password hash (#40).
+     */
+    public record NameSnapshot(Optional<Link> link, boolean registered, Optional<String> classification) {
+    }
+
     public record Summary(int links, int classifications) {
     }
 
@@ -2140,6 +2354,8 @@ public final class Storage implements AutoCloseable, Db {
     }
 
     public enum OfflineTransferResult { COMMITTED, CONFLICT, NOT_FOUND }
+
+    public enum ResetResult { RESET, NOT_FOUND }
 
     /** Archived cracked account data, keyed by the stable account token. */
     public record EvictedAccount(String token, String oldUsername, String password,

@@ -213,9 +213,17 @@ public record Settings(
                 throw new IllegalArgumentException("Missing required configuration value: " + url.getKey());
             }
         }
+        if (!com.hizeric.logincore.LoginCore.validSessionUrl(lookupUrl)) {
+            throw new IllegalArgumentException("Invalid mojang.lookup-url value '" + lookupUrl
+                + "'. Expected an https:// URL with exactly one %s placeholder.");
+        }
         if (!com.hizeric.logincore.LoginCore.validLookupTemplate(lookupUrl)) {
             throw new IllegalArgumentException("Invalid mojang.lookup-url value '" + lookupUrl
                 + "'. Expected exactly one %s placeholder and no other % characters.");
+        }
+        if (!com.hizeric.logincore.LoginCore.validSessionUrl(fallbackUrl)) {
+            throw new IllegalArgumentException("Invalid mojang.lookup-fallback-url value '" + fallbackUrl
+                + "'. Expected an https:// URL with exactly one %s placeholder.");
         }
         if (!com.hizeric.logincore.LoginCore.validLookupTemplate(fallbackUrl)) {
             throw new IllegalArgumentException("Invalid mojang.lookup-fallback-url value '" + fallbackUrl
@@ -224,6 +232,37 @@ public record Settings(
         if (!com.hizeric.logincore.LoginCore.validSessionUrl(sessionUrl)) {
             throw new IllegalArgumentException("Invalid mojang.session-url value '" + sessionUrl
                 + "'. Expected an https:// URL.");
+        }
+
+        int handshakeTimeoutSeconds = config.getInt("handshake-timeout-seconds", 10);
+        if (handshakeTimeoutSeconds < 1) {
+            throw new IllegalArgumentException("Invalid handshake-timeout-seconds value '"
+                + handshakeTimeoutSeconds + "'. Expected >= 1.");
+        }
+        int globalLookupsPer10Min = config.getInt("mojang.global-lookups-per-10min", 400);
+        if (globalLookupsPer10Min < 1) {
+            throw new IllegalArgumentException("Invalid mojang.global-lookups-per-10min value '"
+                + globalLookupsPer10Min + "'. Expected >= 1.");
+        }
+        int perIpNewNamesPerMinute = config.getInt("throttle.per-ip-new-names-per-minute", 5);
+        if (perIpNewNamesPerMinute < 1) {
+            throw new IllegalArgumentException("Invalid throttle.per-ip-new-names-per-minute value '"
+                + perIpNewNamesPerMinute + "'. Expected >= 1.");
+        }
+        int maxPendingHandshakesPerIp = config.getInt("throttle.max-pending-handshakes-per-ip", 2);
+        if (maxPendingHandshakesPerIp < 1) {
+            throw new IllegalArgumentException("Invalid throttle.max-pending-handshakes-per-ip value '"
+                + maxPendingHandshakesPerIp + "'. Expected >= 1.");
+        }
+        int ipAttemptsPerMinute = config.getInt("rate-limit.ip-attempts-per-minute", 20);
+        if (ipAttemptsPerMinute < 1) {
+            throw new IllegalArgumentException("Invalid rate-limit.ip-attempts-per-minute value '"
+                + ipAttemptsPerMinute + "'. Expected >= 1.");
+        }
+        long cleanupIntervalSeconds = config.getLong("rate-limit.cleanup-interval-seconds", 300);
+        if (cleanupIntervalSeconds < 1) {
+            throw new IllegalArgumentException("Invalid rate-limit.cleanup-interval-seconds value '"
+                + cleanupIntervalSeconds + "'. Expected >= 1.");
         }
 
         ConfigurationSection bedrockSection = config.getConfigurationSection("bedrock");
@@ -350,25 +389,30 @@ public record Settings(
         Map<String, String> overrides = loadMessageOverrides(dataFolder, language, logger);
 
         ConfigurationSection pearls = config.getConfigurationSection("persistence.ender-pearls");
+        int pearlMaxAgeHours = pearls == null ? 168 : pearls.getInt("max-age-hours", 168);
+        if (pearlMaxAgeHours < 1) {
+            throw new IllegalArgumentException("Invalid persistence.ender-pearls.max-age-hours value '"
+                + pearlMaxAgeHours + "'. Expected >= 1.");
+        }
         return new Settings(
             mode.trim().toUpperCase(Locale.ROOT), policy.trim().toUpperCase(Locale.ROOT),
             config.getBoolean("use-premium-uuid", true),
             config.getBoolean("stable-offline-uuid", true),
             migrationConfigured, cookieEnabled,
             config.getBoolean("debug", false),
-            Math.max(1, config.getInt("handshake-timeout-seconds", 10)),
+            handshakeTimeoutSeconds,
             bcryptThreads,
             SessionSettings.parseDuration(config.getString("security.cookie-ttl"), Duration.ofDays(7), logger),
             lookupUrl, fallbackUrl, sessionUrl,
-            config.getInt("mojang.global-lookups-per-10min", 400),
-            config.getInt("throttle.per-ip-new-names-per-minute", 5),
-            config.getInt("throttle.max-pending-handshakes-per-ip", 2),
-            config.getInt("rate-limit.ip-attempts-per-minute", 20),
-            config.getLong("rate-limit.cleanup-interval-seconds", 300),
+            globalLookupsPer10Min,
+            perIpNewNamesPerMinute,
+            maxPendingHandshakesPerIp,
+            ipAttemptsPerMinute,
+            cleanupIntervalSeconds,
             bedrock, session,
             pearls == null || pearls.getBoolean("enabled", true),
             pearls == null ? "ON_POST_AUTH" : pearls.getString("restore-timing", "ON_POST_AUTH"),
-            pearls == null ? 168 : pearls.getInt("max-age-hours", 168),
+            pearlMaxAgeHours,
             pearls == null || pearls.getBoolean("persist-across-restarts", true),
             registration, passwords, login, restrictionsSettings,
             backupsKeep, language, inline, overrides);

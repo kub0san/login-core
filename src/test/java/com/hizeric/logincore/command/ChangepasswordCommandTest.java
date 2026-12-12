@@ -2,6 +2,7 @@ package com.hizeric.logincore.command;
 
 import com.hizeric.logincore.TestPlugin;
 import com.hizeric.logincore.TestUuids;
+import com.hizeric.logincore.command.PasswordCommandTestSupport.MutablePlayer;
 import com.hizeric.logincore.command.PasswordCommandTestSupport.Recorder;
 import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
@@ -16,6 +17,9 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -138,6 +142,67 @@ class ChangepasswordCommandTest {
 
         assertTrue(player.said("Invalid password"), player.transcript());
         assertTrue(storage.verifyPassword("OfflineGuy", "secret12").get());
+    }
+
+    @Test
+    void concurrentSecondChangeIsRefusedBusyBeforeVerifyAndFirstCompletes() throws Exception {
+        // #37: mirror /claim's guard — a second submit while the first change is queued
+        // must be refused busy before reaching storage BCrypt verify/write.
+        AtomicInteger bcryptTasks = new AtomicInteger();
+        Executor countingWorkers = task -> {
+            bcryptTasks.incrementAndGet();
+            task.run();
+        };
+        try (Storage countingStorage = new Storage(
+                temporaryDirectory.resolve("changepassword-concurrent.db"), Duration.ofDays(7), countingWorkers)) {
+            countingStorage.registerPlayer("OfflineGuy", "secret12").get();
+            bcryptTasks.set(0);
+            java.util.List<Runnable> queued = new CopyOnWriteArrayList<>();
+            Executor queueingWorkers = queued::add;
+            ChangepasswordCommand queuedCommand = new ChangepasswordCommand(TestPlugin.create(),
+                queueingWorkers, countingStorage, state, PasswordCommandTestSupport.permissiveBudget());
+            state.authenticate(TestUuids.of("OfflineGuy"));
+            Recorder player = PasswordCommandTestSupport.player("OfflineGuy", "203.0.113.1");
+
+            assertTrue(queuedCommand.onCommand(player.player(), null, "changepassword",
+                new String[]{"secret12", "newsecret"}));
+            assertEquals(1, queued.size(), "the first change must be queued exactly once");
+
+            assertTrue(queuedCommand.onCommand(player.player(), null, "changepassword",
+                new String[]{"secret12", "secondsecret"}));
+            assertEquals(1, queued.size(), "the concurrent second change must not queue a second worker path");
+            assertEquals(0, bcryptTasks.get(),
+                "the busy refusal must happen before any BCrypt verify/write is submitted");
+            assertTrue(player.said("already in progress"), player.transcript());
+
+            queued.get(0).run();
+            assertTrue(countingStorage.verifyPassword("OFFLINEGUY", "newsecret").get(),
+                "the first change completes with its own new password");
+            assertFalse(countingStorage.verifyPassword("OfflineGuy", "secondsecret").get(),
+                "the refused second change must never land");
+            assertTrue(player.said("password changed"), player.transcript());
+        }
+    }
+
+    @Test
+    void passwordChangeUsesNameSnapshotCapturedAtSubmit() throws Exception {
+        // #37: the worker must not re-read the live Player name after submit.
+        java.util.List<Runnable> queued = new CopyOnWriteArrayList<>();
+        Executor queueingWorkers = queued::add;
+        ChangepasswordCommand queuedCommand = new ChangepasswordCommand(TestPlugin.create(),
+            queueingWorkers, storage, state, PasswordCommandTestSupport.permissiveBudget());
+        state.authenticate(TestUuids.of("OfflineGuy"));
+        MutablePlayer player = PasswordCommandTestSupport.mutablePlayer("OfflineGuy", "203.0.113.1");
+
+        assertTrue(queuedCommand.onCommand(player.recorder().player(), null, "changepassword",
+            new String[]{"secret12", "newsecret"}));
+        player.name().set("MutatedGuy");
+        queued.get(0).run();
+
+        assertTrue(storage.verifyPassword("OfflineGuy", "newsecret").get(),
+            "the change must apply to the submit-time name snapshot");
+        assertFalse(storage.verifyPassword("MutatedGuy", "newsecret").get());
+        assertTrue(player.recorder().said("password changed"), player.recorder().transcript());
     }
 
     @Test

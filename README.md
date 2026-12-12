@@ -39,7 +39,7 @@ login-core is for a direct Paper server, not a proxy network. An offline-mode se
 
 ### Upgrading to 1.0.0
 
-1.0.0 is the first production release (see [CHANGELOG.md](./CHANGELOG.md) for the full migration notes). In short: `config.yml` moves to config version 2 — your existing file gains the new `registration`/`passwords`/`login`/`restrictions`/`backups` keys at startup with every value kept, and the shipped defaults preserve the previous behaviour. Two things to know before upgrading: the shipped `on-lookup-failure` key is gone (unknown lookups are always denied; a legacy `ALLOW` is ignored with a deprecation warning), and the new `passwords.forbidden` list refuses passwords like `123456` on register/password change. The database moves to schema v7 (`login_sessions` added after a backup, kept to `backups.keep: 5`). Back up `plugins/LoginCore` before upgrading.
+1.0.0 is the first production release (see [CHANGELOG.md](./CHANGELOG.md) for the full migration notes). In short: `config.yml` moves to config version 2 — your existing file gains the new `registration`/`passwords`/`login`/`restrictions`/`backups` keys at startup with every value kept, and the shipped defaults preserve the previous behaviour. Two things to know before upgrading: the shipped `on-lookup-failure` key is gone (unknown lookups are always denied; a legacy `ALLOW` key is pruned by ConfigUpdater at startup — deprecated and ignored if ever read), and the new `passwords.forbidden` list refuses passwords like `123456` on register/password change. The database moves to schema v7 (`login_sessions` added after a backup, kept to `backups.keep: 5`). Back up `plugins/LoginCore` before upgrading.
 
 ### Upgrading from the AuthMe-named build
 
@@ -61,7 +61,7 @@ The generated `plugins/LoginCore/config.yml` controls Mojang lookup endpoints, e
 
 The shipped `config.yml` sets `mode: ENFORCE` — that is the first-run default on a fresh install, so enforcement starts as soon as the plugin first enables. `SHADOW` is an opt-in config value: it performs name lookups and logs decisions but does not start the premium handshake or block the login, so an operator can set `mode: SHADOW` to observe decisions before switching back to `ENFORCE`.
 
-Notable shipped defaults include `existing-account-policy: REQUIRE_PASSWORD_ONCE`, `use-premium-uuid: true`, `stable-offline-uuid: true`, `migration-enabled: true`, and `cookie-enabled: true`; see `src/main/resources/config.yml` for the full set, including the `rate-limit:`, `throttle:`, `security:` and `persistence.ender-pearls:` sections. Lookup failures (`UNKNOWN` with no stored link) are always denied — there is no allow option; a legacy `on-lookup-failure: ALLOW` key in an old config is ignored and logged as deprecated for one release. A login whose name is already held by an online player is refused at pre-login (always on; the premium-rename migration still evicts its squatter first).
+Notable shipped defaults include `existing-account-policy: REQUIRE_PASSWORD_ONCE`, `use-premium-uuid: true`, `stable-offline-uuid: true`, `migration-enabled: true`, and `cookie-enabled: true`; see `src/main/resources/config.yml` for the full set, including the `rate-limit:`, `throttle:`, `security:` and `persistence.ender-pearls:` sections. Lookup failures (`UNKNOWN` with no stored link) are always denied — there is no allow option; a legacy `on-lookup-failure: ALLOW` key in an old config is pruned by ConfigUpdater at startup (and, if ever read, is deprecated and ignored — lookups are still denied). A login whose name is already held by an online player is refused at pre-login (always on; the premium-rename migration still evicts its squatter first).
 
 ### AuthMe-style settings, reload, and messages (`registration:`, `passwords:`, `login:`, `restrictions:`)
 
@@ -120,7 +120,7 @@ Safety rules: PREMIUM-classified accounts and Bedrock players never get sessions
 - `REQUIRE_PASSWORD_ONCE` (default): the owner must complete one `/login` with their existing password; login-core saves the link only after that succeeds.
 - `DENY`: reject the verified premium login until an administrator resolves the account.
 
-Newly encountered premium identities are registered locally in `plugins/LoginCore/logincore.db` and auto-logged-in using an automatically generated password the player does not know. If Mojang verification is unavailable they have no password fallback, and administrators must resolve the account locally — for example, by editing the database only with a backup, or by removing the account row and letting the player re-register through the supported flow where applicable.
+Newly encountered premium identities are registered locally in `plugins/LoginCore/logincore.db` and auto-logged-in using an automatically generated password the player does not know. If Mojang verification is unavailable they have no password fallback, and administrators must resolve the account locally — use `/logincore reset <name>` (permission `logincore.admin`): it deletes every row bound to that name in one transaction, revokes live sessions, logs out and kicks an online target, and writes an audit entry, so the player can reconnect and register again. Reset each known name: evicted archives recorded under a different old name survive a single-name reset (they are that other account's recovery path) and expire on their TTL, so repeat the reset for each name the account is known under. Manual database editing (only with a backup) remains a last resort.
 
 ## Commands & Permissions
 
@@ -132,6 +132,7 @@ Only `/logincore` is gated by `logincore.admin` (default: operators); `/login`, 
 | `/logincore sessions <name>` | `logincore.admin` (default: op) | List live persistent sessions for an account (no tokens) |
 | `/logincore sessions revoke <name>` | `logincore.admin` (default: op) | Revoke all persistent sessions for an account |
 | `/logincore reload` | `logincore.admin` (default: op) | Re-read config.yml and swap reloadable settings (refuses restart-only changes) |
+| `/logincore reset <name>` | `logincore.admin` (default: op) | Delete every row bound to `<name>` (account, link, classification, identity, restore tokens, same-name evicted archives; live sessions revoked) so the player can register again — reset each known name separately |
 | `/logincore status json` | `logincore.admin` (default: op) | Single-line JSON status with counts only (no names/IPs/tokens) |
 | `/login <password>` | — | Log in to an offline account |
 | `/register <password> <password>` | — | Register an offline account |
@@ -139,7 +140,7 @@ Only `/logincore` is gated by `logincore.admin` (default: operators); `/login`, 
 | `/claim <old-username> <password>` | — | Move your offline account and data to your current (new) username |
 | `/logout` | — | Log out; revokes your persistent sessions |
 
-Tab completion for `/logincore` offers `status`, `sessions` and `reload` as the first argument and, after them, online player names (`status` also offers `json`). Admin actions (session revoke, reload success/refusals) are appended to `plugins/LoginCore/admin-audit.log` (actor, action, target name, outcome, timestamp — no IPs or tokens); the file is unbounded and is the operator's to rotate. Audit failures only log a warning and never break the command.
+Tab completion for `/logincore` offers `status`, `sessions`, `reload` and `reset` as the first argument and, after them, online player names (`status` also offers `json`). Admin actions (session revoke, reload success/refusals, account reset) are appended to `plugins/LoginCore/admin-audit.log` (actor, action, target name, outcome, timestamp — no IPs or tokens); the file is unbounded and is the operator's to rotate. Audit failures only log a warning and never break the command.
 
 login-core stores links, classifications and account state in `plugins/LoginCore/logincore.db`. Exemptions and the grandfather bypass are gone: there is no exemption command, table, or report field.
 
@@ -149,7 +150,7 @@ Requires JDK 25 (locally under `C:\Tools\Java`, Zulu 25 on Windows; CI installs 
 
 ```powershell
 .\gradlew.bat build        # check (encoding + tests) plus the shaded plugin jar
-.\gradlew.bat test         # JUnit 5 tests only
+.\gradlew.bat test         # JUnit 6.1.3 tests only
 .\gradlew.bat check        # includes the checkSourceEncoding UTF-8 guard
 .\gradlew.bat runServer    # local Paper 26.3 test server (not CI)
 .\gradlew.bat runServer264 # local Paper 26.4 test server (not CI)
@@ -163,9 +164,9 @@ Project documentation lives in place under [`docs/`](docs/): [DEVIATIONS.md](doc
 
 Project layout:
 
-- `src/main/java/com/hizeric/logincore/` — `LoginCore` plus the `auth`, `command`, `config`, `decision`, `events`, `handshake`, `mojang`, `pearls`, `session` and `storage` packages.
+- `src/main/java/com/hizeric/logincore/` — `LoginCore` plus the `auth`, `bedrock`, `command`, `config`, `decision`, `events`, `handshake`, `logging`, `mojang`, `pearls`, `session` and `storage` packages.
 - `src/main/resources/` — `plugin.yml` and `config.yml`.
-- `src/test/java/` — JUnit 5 tests for the decision engine, Mojang lookup/session parsing, cache/rate-budget behaviour and SQLite persistence.
+- `src/test/java/` — JUnit 6.1.3 tests (MockBukkit v26.3) for the decision engine, Mojang lookup/session parsing, cache/rate-budget behaviour and SQLite persistence.
 - `docs/` — project notes and the `adr/`, `issues/`, `plans/` and `reports/` subdirectories.
 - `gradle/` — Gradle wrapper; root build files (`build.gradle.kts`, `settings.gradle.kts`, `gradle.properties`, `gradlew` / `gradlew.bat`), `LICENSE`, `NOTICE`, `CREDITS.md` and the historical `PLAN.md`.
 
@@ -173,12 +174,12 @@ Project layout:
 
 - **Minecraft / Paper:** Paper 1.21.11+ (`api-version: '1.21.11'` in `plugin.yml`). The shipped plugin compiles against the Paper 1.21.11 floor; the test lane compiles and runs against Paper 26.3 with MockBukkit v26.3.
 - **Java:** a Java 25 runtime is required (JDK 25 toolchain, no release flag, so the jar emits Java 25 bytecode).
-- **PacketEvents:** genuinely optional (`softdepend: [packetevents]`). It is used only for the reflective premium handshake; password login/registration works without it.
+- **PacketEvents:** genuinely optional (`softdepend: [packetevents]`). It is used only for the reflective premium handshake; password login/registration works without it. PacketEvents 2.15.0 is the tested version; the descriptor enforces no version floor (`softdepend` carries no version constraint), so pin PacketEvents yourself.
 - **SQLite:** storage is SQLite via the `plugin.yml` `libraries:` entry (`org.xerial:sqlite-jdbc:3.54.1.0` as committed); the driver is not shaded or relocated, and Paper downloads it (and its natives) at runtime.
 
 ### Known limitations
 
-Automated verification for the hardening pass is recorded in [docs/reports/2026-11-27-hardening-verification.md](./docs/reports/2026-11-27-hardening-verification.md). A **live premium-client handshake is unverified** (no premium account available), and **live Paper 1.21.11 end-to-end testing is unverified** (no local 1.21.11 server; the pinned 26.3 `runServer` / 26.4 `runServer264` lanes are local/dev test servers only). Paper profile propagation and compatibility with UUID-keyed plugins are likewise not covered by automated tests. See [docs/SPIKE_RESULTS.md](./docs/SPIKE_RESULTS.md) and [docs/DEVIATIONS.md](./docs/DEVIATIONS.md).
+Automated verification for the hardening pass is recorded in [docs/reports/2026-11-27-hardening-verification.md](./docs/reports/2026-11-27-hardening-verification.md). The **premium-client handshake was verified live on the Leaf 26.3 dev lane** (see [docs/DEVIATIONS.md](./docs/DEVIATIONS.md)); **live Paper 1.21.11 end-to-end testing remains unverified** (no local 1.21.11 server; the pinned 26.3 `runServer` / 26.4 `runServer264` lanes are local/dev test servers only). PacketEvents **2.15.0 is the tested version; `plugin.yml` enforces no version floor** (`softdepend` has no version mechanism) — pin PacketEvents 2.15.0 yourself. Paper profile propagation and compatibility with UUID-keyed plugins are likewise not covered by automated tests. See [docs/SPIKE_RESULTS.md](./docs/SPIKE_RESULTS.md) and [docs/DEVIATIONS.md](./docs/DEVIATIONS.md).
 
 ## Contributing
 

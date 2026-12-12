@@ -89,7 +89,6 @@ class ConfigUpdaterTest {
         Files.writeString(config, """
             config-version: 1
             mode: SHADOW
-            on-lookup-failure: DENY
             custom:
               admin-note: keep-me
             """, StandardCharsets.UTF_8);
@@ -98,7 +97,27 @@ class ConfigUpdaterTest {
 
         YamlConfiguration yaml = parse(config);
         assertEquals("SHADOW", yaml.getString("mode"));
-        assertEquals("DENY", yaml.getString("on-lookup-failure"));
+        assertEquals("keep-me", yaml.getString("custom.admin-note"));
+    }
+
+    @Test
+    void obsoleteOnLookupFailureIsRemoved() throws Exception {
+        Path config = temporaryDirectory.resolve("config.yml");
+        Files.writeString(config, """
+            config-version: 1
+            mode: SHADOW
+            on-lookup-failure: ALLOW
+            custom:
+              admin-note: keep-me
+            """, StandardCharsets.UTF_8);
+
+        ConfigUpdater.UpdateResult result = reconcile(config);
+
+        assertTrue(result.removed() >= 1, "on-lookup-failure must be pruned as obsolete");
+        YamlConfiguration yaml = parse(config);
+        assertFalse(yaml.contains("on-lookup-failure"),
+            "dead ALLOW/DENY key is pruned; UNKNOWN lookups are always denied");
+        assertEquals("SHADOW", yaml.getString("mode"));
         assertEquals("keep-me", yaml.getString("custom.admin-note"));
     }
 
