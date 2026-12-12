@@ -37,3 +37,9 @@ AuthMeReloaded-ref/
 .classpath
 .project
 src/src.zip
+
+# E2E evidence logs/batches may contain typed command arguments (incl. passwords);
+# never track new ones by default (already-tracked files stay tracked until redacted/removed)
+docs/evidence/**/*.log
+docs/evidence/**/*.batch.json
+docs/evidence/**/*.result.json

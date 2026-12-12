@@ -54,7 +54,7 @@
                      "instance":  "server-9",
                      "bot":  "PwBot1",
                      "action":  "command",
-                     "command":  "/changepassword PwTest123 PwHack999"
+                     "command":  "/changepassword [REDACTED-TEST-PASSWORD] [REDACTED-TEST-PASSWORD]"
                  }
     },
     {
@@ -91,7 +91,7 @@
                      "instance":  "server-9",
                      "bot":  "PwBot1",
                      "action":  "command",
-                     "command":  "/register PwTest123 PwTest123"
+                     "command":  "/register [REDACTED-TEST-PASSWORD] [REDACTED-TEST-PASSWORD]"
                  }
     },
     {
@@ -100,7 +100,7 @@
                      "instance":  "server-9",
                      "bot":  "PwBot1",
                      "action":  "command",
-                     "command":  "/register PwTest123 PwTest123"
+                     "command":  "/register [REDACTED-TEST-PASSWORD] [REDACTED-TEST-PASSWORD]"
                  }
     },
     {
@@ -109,7 +109,7 @@
                      "instance":  "server-9",
                      "bot":  "PwBot1",
                      "action":  "command",
-                     "command":  "/changepassword PwTest123 PwNew456"
+                     "command":  "/changepassword [REDACTED-TEST-PASSWORD] [REDACTED-TEST-PASSWORD]"
                  }
     },
     {
@@ -118,7 +118,7 @@
                      "instance":  "server-9",
                      "bot":  "PwBot1",
                      "action":  "command",
-                     "command":  "/login PwTest123"
+                     "command":  "/login [REDACTED-TEST-PASSWORD]"
                  }
     },
     {
@@ -127,7 +127,7 @@
                      "instance":  "server-9",
                      "bot":  "PwBot1",
                      "action":  "command",
-                     "command":  "/login PwNew456"
+                     "command":  "/login [REDACTED-TEST-PASSWORD]"
                  }
     },
     {

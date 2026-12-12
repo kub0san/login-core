@@ -70,7 +70,7 @@ is compiled into, shaded into, or redistributed with the login-core (plugin name
 
 ### Test-only
 
-JUnit 5 (EPL-2.0), Netty (Apache-2.0), Gson (Apache-2.0), SQLite JDBC (Apache-2.0).
+JUnit Jupiter 6.1.3 via the JUnit BOM 6.1.3 (`org.junit:junit-bom:6.1.3`, EPL-2.0), MockBukkit v26.3 4.124.0 (`org.mockbukkit.mockbukkit:mockbukkit-v26.3:4.124.0`), Netty (Apache-2.0), Gson (Apache-2.0), SQLite JDBC (Apache-2.0). Test-only dependencies are pinned in `build.gradle.kts`; none is shipped in the plugin jar.
 
 ---
 

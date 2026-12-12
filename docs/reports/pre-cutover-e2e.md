@@ -139,12 +139,12 @@ Assertions 1–11 below are backed by retained `bot_spawn`/`bot_action`/`bot_lis
 | 2 | Non-allowlisted command cancelled | `bot_action {bot:"PwBot1",action:"command",command:"/spawn"}` | `success:false, cancelled:true`, message `Log in first: /login or /register.` |
 | 3 | `/logincore` reaches login-core | `bot_action {bot:"PwBot1",action:"command",command:"/logincore status"}` | `success:true`, message `You do not have permission to use this command.` (plugin's own permission check, not the pre-auth denial) |
 | 4 | Movement cancelled | `bot_action {bot:"PwBot1",action:"move_to",x:8,y:69,z:8,timeoutMs:3000}` then `state` | `reached:false, reason:"timeout"`, x/y/z stayed `0/69/0` |
-| 5 | Offline register | `/register PwTest123 PwTest123` | `Account registered. You are now logged in.` |
-| 6 | Repeat registration denied | `/register PwTest123 PwTest123` | `That account is already registered. Use /login.` |
-| 7 | Changepassword | `/changepassword PwTest123 PwNew456` | `Your password changed.` |
-| 8 | Old password fails | `/login PwTest123` | `Incorrect password. 4 attempts remaining.` |
-| 9 | New password works | `/login PwNew456` | `You are now logged in.` |
-| 10 | Fresh-session offline login | `bot_remove PwBot1` → `bot_spawn names:["PwBot1"]` → `/login PwNew456` | `{"removed":1}`, `{"spawned":1}`, `You are now logged in.` — proves the password persisted and auth state resets per join |
+| 5 | Offline register | `/register [REDACTED-TEST-PASSWORD] [REDACTED-TEST-PASSWORD]` | `Account registered. You are now logged in.` |
+| 6 | Repeat registration denied | `/register [REDACTED-TEST-PASSWORD] [REDACTED-TEST-PASSWORD]` | `That account is already registered. Use /login.` |
+| 7 | Changepassword | `/changepassword [REDACTED-TEST-PASSWORD] [REDACTED-TEST-PASSWORD]` | `Your password changed.` |
+| 8 | Old password fails | `/login [REDACTED-TEST-PASSWORD]` | `Incorrect password. 4 attempts remaining.` |
+| 9 | New password works | `/login [REDACTED-TEST-PASSWORD]` | `You are now logged in.` |
+| 10 | Fresh-session offline login | `bot_remove PwBot1` → `bot_spawn names:["PwBot1"]` → `/login [REDACTED-TEST-PASSWORD]` | `{"removed":1}`, `{"spawned":1}`, `You are now logged in.` — proves the password persisted and auth state resets per join |
 | 11 | Brute-force counter + kick | `bot_spawn names:["BruteBot"]`, then 5× `/login WrongPass111` | attempts remaining `4,3,2,1` then 5th returned `BOT_NOT_FOUND`; log: `BruteBot lost connection: Too many failed login attempts. Reconnect and try again.` |
 | 12 | Timeout kick | `bot_spawn names:["TimeoutBot"]`, real wait via `wait_for {condition:"log_match",pattern:"Login timed out",timeoutMs:75000}`; `bot_list`, `logs` | log: `TimeoutBot lost connection: Login timed out. Reconnect and log in.`; `bot_list` count 1 (only authenticated `PwBot1`). Report-only: the raw result transcript was not retained (see Limitations). |
 | 13 | Exceptions | `exceptions {instance:"server-1",limit:20}` | `{"total":0,"exceptions":[]}` (twice, before and after timeout). Report-only: no retained result transcript — `cw-batch3.json` holds only the request, so this is not independently reproducible (see Limitations). |
