@@ -1,5 +1,6 @@
 package com.hizeric.logincore;
 
+import com.hizeric.logincore.auth.BCrypt;
 import com.hizeric.logincore.session.AccountCookie;
 import com.hizeric.logincore.storage.Storage;
 import org.junit.jupiter.api.Test;
@@ -31,17 +32,23 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -360,6 +367,53 @@ class StorageTest {
             storage.putLink("Alpha", UUID, "Alpha", "AUTO").get();
             assertThrows(Exception.class, () -> storage.putLink("Beta", UUID, "Beta", "AUTO").get());
             assertEquals(1, storage.summary().get().links());
+        }
+    }
+
+    @Test
+    void failedMigrationLeavesDatabaseUnstampedAndWithoutHalfAppliedDdl() throws Exception {
+        Path legacyDatabase = temporaryDirectory.resolve("half-migration.db");
+        try (Connection connection = open(legacyDatabase); Statement statement = connection.createStatement()) {
+            statement.executeUpdate("""
+                CREATE TABLE links (
+                    name_lower TEXT PRIMARY KEY,
+                    mojang_uuid TEXT NOT NULL,
+                    canonical_name TEXT,
+                    linked_at INTEGER NOT NULL,
+                    last_verified_at INTEGER NOT NULL,
+                    source TEXT NOT NULL
+                )
+                """);
+            for (String name : new String[]{"alpha", "beta"}) {
+                statement.executeUpdate("INSERT INTO links (name_lower, mojang_uuid, canonical_name, linked_at, last_verified_at, source) "
+                    + "VALUES ('" + name + "', '" + UUID + "', 'x', 0, 0, 'AUTO')");
+            }
+        }
+
+        // Duplicate premium UUIDs fail the migration after DDL has run; the whole migration
+        // (renames, CREATEs, version stamp) must roll back together, not half-commit.
+        assertThrows(SQLException.class, () -> new Storage(legacyDatabase));
+
+        try (Connection connection = open(legacyDatabase);
+             Statement statement = connection.createStatement();
+             ResultSet links = statement.executeQuery("SELECT COUNT(*) FROM links")) {
+            assertEquals(0, userVersion(legacyDatabase), "a failed migration must not claim the new schema");
+            assertFalse(hasTable(legacyDatabase, "accounts"),
+                "accounts CREATE from the failed migration must be rolled back");
+            assertFalse(hasTable(legacyDatabase, "offline_player_identities"),
+                "identity CREATE from the failed migration must be rolled back");
+            assertFalse(hasTable(legacyDatabase, "account_classification"));
+            assertTrue(links.next());
+            assertEquals(2, links.getInt(1), "the pre-migration links rows must survive intact");
+        }
+
+        // Fixing the duplicates lets the same database migrate cleanly on the next start.
+        try (Connection connection = open(legacyDatabase); Statement statement = connection.createStatement()) {
+            statement.executeUpdate("DELETE FROM links WHERE name_lower = 'beta'");
+        }
+        try (Storage storage = new Storage(legacyDatabase)) {
+            assertEquals(7, userVersion(legacyDatabase));
+            assertTrue(hasTable(legacyDatabase, "accounts"));
         }
     }
 
@@ -936,6 +990,31 @@ class StorageTest {
     }
 
     @Test
+    void verifiedPasswordHashReturnsHashOnlyOnMatchAndVerifiesOffSqliteThread() throws Exception {
+        List<String> threads = Collections.synchronizedList(new ArrayList<>());
+        Executor recording = runnable -> ForkJoinPool.commonPool().execute(() -> {
+            threads.add(Thread.currentThread().getName());
+            runnable.run();
+        });
+        try (Storage storage = new Storage(temporaryDirectory.resolve("verified-hash.db"),
+             Duration.ofDays(7), recording)) {
+            assertTrue(storage.registerPlayer("HashGuy", "hunter2").get());
+            String stored = storage.authmePassword("HashGuy").get().orElseThrow();
+
+            assertEquals(java.util.Optional.of(stored), storage.verifiedPasswordHash("HashGuy", "hunter2").get(),
+                "a correct password yields the exact stored hash it was verified against");
+            assertTrue(storage.verifiedPasswordHash("HashGuy", "wrongpass").get().isEmpty());
+            assertTrue(storage.verifiedPasswordHash("NoSuchGuy", "hunter2").get().isEmpty());
+            assertTrue(storage.verifiedPasswordHash("HashGuy", null).get().isEmpty());
+            assertTrue(storage.verifiedPasswordHash(null, "hunter2").get().isEmpty());
+
+            assertFalse(threads.isEmpty(), "BCrypt must run on the injected workers executor");
+            assertTrue(threads.stream().noneMatch("login-core-SQLite"::equals),
+                "BCrypt must not run on the SQLite thread: " + threads);
+        }
+    }
+
+    @Test
     void concurrentBlockingPasswordChecksCompleteWithoutDeadlock() throws Exception {
         // Regression: command handlers occupy the worker pool's core threads and block on Storage
         // futures. Storage BCrypt must not run on that same pool, or both BCrypt tasks queue behind
@@ -1128,6 +1207,92 @@ class StorageTest {
     }
 
     @Test
+    void closeFailsQueuedWorkInsteadOfLeavingItHanging() throws Exception {
+        Path database = temporaryDirectory.resolve("close-dropped-queue.db");
+        Storage storage = new Storage(database);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CompletableFuture<Object> blocker = storage.run(connection -> {
+            started.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new SQLException("blocked SQL work interrupted", ex);
+            }
+            return null;
+        });
+        assertTrue(started.await(5, TimeUnit.SECONDS), "blocking SQL work should be running");
+        // Queued behind the blocker on the single SQL thread; it cannot start before shutdownNow drains it.
+        CompletableFuture<Boolean> queued = storage.isRegistered("QueuedGuy");
+        assertFalse(queued.isDone(), "queued work waits behind the blocker");
+
+        storage.close();
+
+        assertTrue(blocker.isCompletedExceptionally(), "interrupted blocker must not complete normally");
+        assertTrue(queued.isCompletedExceptionally(),
+            "work dropped by shutdownNow must complete exceptionally, not hang forever");
+        ExecutionException ex = assertThrows(ExecutionException.class,
+            () -> queued.get(1, TimeUnit.SECONDS));
+        assertTrue(ex.getCause() instanceof RejectedExecutionException,
+            "dropped-queue cause must be RejectedExecutionException, was " + ex.getCause());
+    }
+
+    @Test
+    void autoCommitRestoreFailureAfterSuccessSurfacesAndIsLogged() throws Exception {
+        Path database = temporaryDirectory.resolve("autocommit-restore-success.db");
+        Storage storage = new Storage(database);
+        Connection real = storageConnection(storage);
+        installAutoCommitRestoreFailure(storage, real);
+        Logger logger = Logger.getLogger(Storage.class.getName());
+        List<LogRecord> records = Collections.synchronizedList(new ArrayList<>());
+        Handler handler = new Handler() {
+            @Override public void publish(LogRecord record) { records.add(record); }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        logger.addHandler(handler);
+        try {
+            ExecutionException ex = assertThrows(ExecutionException.class,
+                () -> storage.runInTransaction(connection -> {
+                    connection.commit();
+                    return "ok";
+                }).get(5, TimeUnit.SECONDS));
+            assertNotNull(findCause(ex, "restore boom"),
+                "a failed auto-commit restore after success must surface, not be swallowed: " + ex);
+        } finally {
+            logger.removeHandler(handler);
+            restoreRealConnection(storage, real);
+            storage.close();
+        }
+        assertTrue(records.stream().anyMatch(record -> record.getMessage() != null
+                && record.getMessage().contains("auto-commit")),
+            "the restore failure must be logged loudly: " + records);
+    }
+
+    @Test
+    void autoCommitRestoreFailureIsSuppressedOntoPrimaryFailure() throws Exception {
+        Path database = temporaryDirectory.resolve("autocommit-restore-primary.db");
+        Storage storage = new Storage(database);
+        Connection real = storageConnection(storage);
+        installAutoCommitRestoreFailure(storage, real);
+        try {
+            ExecutionException ex = assertThrows(ExecutionException.class,
+                () -> storage.runInTransaction(connection -> {
+                    throw new SQLException("primary boom");
+                }).get(5, TimeUnit.SECONDS));
+            Throwable primary = findCause(ex, "primary boom");
+            assertNotNull(primary, "the primary failure must remain the reported cause: " + ex);
+            assertTrue(java.util.Arrays.stream(primary.getSuppressed())
+                    .anyMatch(suppressed -> String.valueOf(suppressed.getMessage()).contains("restore boom")),
+                "the restore failure must be suppressed onto the primary failure");
+        } finally {
+            restoreRealConnection(storage, real);
+            storage.close();
+        }
+    }
+
+    @Test
     void changePasswordClearsAccountTokenAndConsumesLiveTokens() throws Exception {
         Path database = temporaryDirectory.resolve("change-password-atomic.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {
@@ -1187,6 +1352,179 @@ class StorageTest {
             assertFalse(tokenConsumed(connection, tokenHash),
                 "the rolled-back change must not consume the restore token");
             assertTrue(real.getAutoCommit(), "the wrapper must restore the prior auto-commit state");
+        }
+    }
+
+    /** Freezes each workers task in submission order so tests can interleave a concurrent write deterministically. */
+    private static final class GatedWorkers implements Executor, AutoCloseable {
+        private static final int MAX_TASKS = 16;
+        private final ExecutorService backing = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "gated-workers");
+            thread.setDaemon(true);
+            return thread;
+        });
+        private final AtomicInteger submitted = new AtomicInteger();
+        private volatile boolean armed;
+        private CountDownLatch[] started = new CountDownLatch[MAX_TASKS];
+        private CountDownLatch[] release = new CountDownLatch[MAX_TASKS];
+        private CountDownLatch[] submission = new CountDownLatch[MAX_TASKS];
+
+        void arm() {
+            for (int i = 0; i < MAX_TASKS; i++) {
+                started[i] = new CountDownLatch(1);
+                release[i] = new CountDownLatch(1);
+                submission[i] = new CountDownLatch(1);
+            }
+            submitted.set(0);
+            armed = true;
+        }
+
+        void releaseTask(int index) {
+            release[index].countDown();
+        }
+
+        void releaseAll() {
+            armed = false;
+            for (CountDownLatch latch : release) {
+                if (latch != null) {
+                    latch.countDown();
+                }
+            }
+        }
+
+        boolean awaitStarted(int index) throws InterruptedException {
+            return started[index].await(10, TimeUnit.SECONDS);
+        }
+
+        boolean awaitSubmitted(int count) throws InterruptedException {
+            return submission[count - 1].await(10, TimeUnit.SECONDS);
+        }
+
+        @Override
+        public void execute(Runnable task) {
+            if (!armed) {
+                backing.execute(task);
+                return;
+            }
+            int index = submitted.getAndIncrement();
+            submission[index].countDown();
+            backing.execute(() -> {
+                started[index].countDown();
+                try {
+                    release[index].await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+                task.run();
+            });
+        }
+
+        @Override
+        public void close() {
+            releaseAll();
+            backing.shutdownNow();
+        }
+    }
+
+    @Test
+    void changePasswordRefusesWhenHashChangedAfterVerification() throws Exception {
+        Path database = temporaryDirectory.resolve("change-password-stale-hash.db");
+        try (GatedWorkers workers = new GatedWorkers();
+             Storage storage = new Storage(database, Duration.ofDays(7), workers);
+             Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("Changer", "secret12").get());
+            workers.arm();
+
+            CompletableFuture<Boolean> attempt = storage.changePassword("Changer", "secret12", "newsecret");
+            assertTrue(workers.awaitStarted(0), "old-password verification must be running");
+            workers.releaseTask(0);
+            assertTrue(workers.awaitStarted(1), "new-password hashing must be running before the write");
+
+            // A concurrent changepassword lands a new hash after verification but before the write.
+            String winnerHash = BCrypt.hashpw("winnerpass", BCrypt.gensalt(4));
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE accounts SET password = ? WHERE username = 'changer' COLLATE NOCASE")) {
+                update.setString(1, winnerHash);
+                assertEquals(1, update.executeUpdate());
+            }
+            workers.releaseTask(1);
+
+            assertFalse(attempt.get(10, TimeUnit.SECONDS),
+                "a write bound to a superseded hash must be refused");
+            workers.releaseAll();
+            assertTrue(storage.verifyPassword("Changer", "winnerpass").get(),
+                "the newer password remains the valid one");
+            assertFalse(storage.verifyPassword("Changer", "newsecret").get());
+            assertFalse(storage.verifyPassword("Changer", "secret12").get());
+        }
+    }
+
+    @Test
+    void concurrentChangePasswordsWithSameOldPasswordExactlyOneSucceeds() throws Exception {
+        Path database = temporaryDirectory.resolve("change-password-concurrent.db");
+        try (GatedWorkers workers = new GatedWorkers();
+             Storage storage = new Storage(database, Duration.ofDays(7), workers)) {
+            assertTrue(storage.registerPlayer("Racer", "secret12").get());
+            workers.arm();
+
+            CompletableFuture<Boolean> first = storage.changePassword("Racer", "secret12", "newpass-a");
+            CompletableFuture<Boolean> second = storage.changePassword("Racer", "secret12", "newpass-b");
+
+            assertTrue(workers.awaitStarted(0), "first verification must be running");
+            assertTrue(workers.awaitSubmitted(2), "second verification must queue while the first is frozen");
+            workers.releaseTask(0);
+            assertTrue(workers.awaitStarted(1), "second verification must run next");
+            assertTrue(workers.awaitSubmitted(3), "first new-password hash must queue behind the second verification");
+            workers.releaseTask(1);
+            assertTrue(workers.awaitStarted(2), "first hash must run next");
+            assertTrue(workers.awaitSubmitted(4), "second hash must queue behind the first");
+            workers.releaseTask(2);
+            assertTrue(first.get(10, TimeUnit.SECONDS), "the first verified write wins");
+            workers.releaseTask(3);
+            assertFalse(second.get(10, TimeUnit.SECONDS),
+                "the second write, verified against the superseded hash, must be refused");
+            workers.releaseAll();
+
+            assertTrue(storage.verifyPassword("Racer", "newpass-a").get());
+            assertFalse(storage.verifyPassword("Racer", "newpass-b").get());
+            assertFalse(storage.verifyPassword("Racer", "secret12").get());
+        }
+    }
+
+    @Test
+    void changePasswordRefusesWhenClassificationBecamePremiumBeforeWrite() throws Exception {
+        Path database = temporaryDirectory.resolve("change-password-premium-race.db");
+        try (GatedWorkers workers = new GatedWorkers();
+             Storage storage = new Storage(database, Duration.ofDays(7), workers);
+             Connection connection = open(database)) {
+            assertTrue(storage.registerPlayer("Changer", "secret12").get());
+            workers.arm();
+
+            CompletableFuture<Boolean> attempt = storage.changePassword("Changer", "secret12", "newsecret");
+            assertTrue(workers.awaitStarted(0), "old-password verification must be running");
+            workers.releaseTask(0);
+            assertTrue(workers.awaitStarted(1), "new-password hashing must be running before the write");
+
+            // The account becomes PREMIUM after the command-layer pre-check, before the write tx.
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE account_classification SET classification = 'PREMIUM' WHERE name_lower = 'changer'")) {
+                if (update.executeUpdate() == 0) {
+                    try (PreparedStatement insert = connection.prepareStatement("""
+                        INSERT INTO account_classification (name_lower, classification, set_at)
+                        VALUES ('changer', 'PREMIUM', 0)
+                        """)) {
+                        assertEquals(1, insert.executeUpdate());
+                    }
+                }
+            }
+            workers.releaseTask(1);
+
+            assertFalse(attempt.get(10, TimeUnit.SECONDS),
+                "the in-transaction classification re-check must refuse a now-PREMIUM account");
+            workers.releaseAll();
+            assertTrue(storage.verifyPassword("Changer", "secret12").get(),
+                "the refused change keeps the old password");
+            assertFalse(storage.verifyPassword("Changer", "newsecret").get());
         }
     }
 
@@ -1439,6 +1777,40 @@ class StorageTest {
             }
         }
         return false;
+    }
+
+    /** Proxy connection that delegates everything except restoring auto-commit, which fails. */
+    private static void installAutoCommitRestoreFailure(Storage storage, Connection real) throws Exception {
+        Connection failing = (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+            new Class<?>[]{Connection.class}, (proxy, method, args) -> {
+                if ("setAutoCommit".equals(method.getName()) && Boolean.TRUE.equals(args[0])) {
+                    throw new SQLException("restore boom");
+                }
+                try {
+                    return method.invoke(real, args);
+                } catch (InvocationTargetException ex) {
+                    throw ex.getCause();
+                }
+            });
+        Field field = Storage.class.getDeclaredField("connection");
+        field.setAccessible(true);
+        field.set(storage, failing);
+    }
+
+    private static void restoreRealConnection(Storage storage, Connection real) throws Exception {
+        Field field = Storage.class.getDeclaredField("connection");
+        field.setAccessible(true);
+        field.set(storage, real);
+        real.setAutoCommit(true);
+    }
+
+    private static Throwable findCause(Throwable start, String messagePart) {
+        for (Throwable cause = start; cause != null; cause = cause.getCause()) {
+            if (String.valueOf(cause.getMessage()).contains(messagePart)) {
+                return cause;
+            }
+        }
+        return null;
     }
 
     private static Connection storageConnection(Storage storage) throws Exception {

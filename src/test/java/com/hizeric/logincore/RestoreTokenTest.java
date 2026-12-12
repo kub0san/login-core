@@ -187,6 +187,96 @@ class RestoreTokenTest {
             "no consumed-marker row is written for a rejected legacy token");
     }
 
+    private static final String LEGACY_UUID = "123e4567-e89b-12d3-a456-426614174000";
+
+    /** Seeds a pre-restore_tokens archive row keyed by the raw UUID account_token (#22). */
+    private void seedLegacyEvicted(String oldName, Object evictedAt) throws Exception {
+        try (PreparedStatement statement = connection.prepareStatement("""
+            INSERT INTO evicted_accounts (token, old_username, password, regdate, realname, evicted_at, reason)
+            VALUES (?, ?, 'legacy-hash', 42, 'LegacyOwner', ?, 'premium-rename')
+            """)) {
+            statement.setString(1, LEGACY_UUID);
+            statement.setString(2, oldName);
+            if (evictedAt == null) {
+                statement.setObject(3, null);
+            } else {
+                statement.setLong(3, (Long) evictedAt);
+            }
+            statement.executeUpdate();
+        }
+    }
+
+    @Test
+    void legacyUuidTokenRestoresAtArchivedNameWithinTtl() throws Exception {
+        seedLegacyEvicted("legacyowner", System.currentTimeMillis());
+
+        assertTrue(storage.findEvicted(LEGACY_UUID, "legacyowner", ADDRESS).get().isPresent(),
+            "grandfathered UUID-keyed archive stays discoverable at its archived name within TTL");
+        assertEquals(Storage.RestoreResult.RESTORED,
+            storage.restoreEvicted(LEGACY_UUID, "legacyowner", "legacyowner", ADDRESS).get());
+        assertEquals("legacy-hash", scalar("SELECT password FROM accounts WHERE username = 'legacyowner'"));
+        assertEquals(0, count("SELECT COUNT(*) FROM evicted_accounts WHERE token = '" + LEGACY_UUID + "'"),
+            "the archive row is consumed by the restore");
+    }
+
+    @Test
+    void legacyUuidTokenRejectedAtWrongNameArchiveIntact() throws Exception {
+        seedLegacyEvicted("legacyowner", System.currentTimeMillis());
+
+        assertTrue(storage.findEvicted(LEGACY_UUID, "attacker", ADDRESS).get().isEmpty());
+        assertEquals(Storage.RestoreResult.NOT_FOUND,
+            storage.restoreEvicted(LEGACY_UUID, "attacker", "attacker", ADDRESS).get());
+        assertEquals(1, count("SELECT COUNT(*) FROM evicted_accounts WHERE token = '" + LEGACY_UUID + "'"),
+            "a wrong-name attempt must not consume the archive");
+        assertFalse(storage.isRegistered("attacker").get());
+    }
+
+    @Test
+    void legacyUuidTokenPastTtlRejectedArchiveIntact() throws Exception {
+        // Storage under test uses a 7-day restore TTL; 8 days ago is past it.
+        seedLegacyEvicted("legacyowner", System.currentTimeMillis() - Duration.ofDays(8).toMillis());
+
+        assertTrue(storage.findEvicted(LEGACY_UUID, "legacyowner", ADDRESS).get().isEmpty());
+        assertEquals(Storage.RestoreResult.NOT_FOUND,
+            storage.restoreEvicted(LEGACY_UUID, "legacyowner", "legacyowner", ADDRESS).get());
+        assertEquals(1, count("SELECT COUNT(*) FROM evicted_accounts WHERE token = '" + LEGACY_UUID + "'"),
+            "an expired attempt must not consume the archive");
+    }
+
+    @Test
+    void legacyUuidTokenWithNullEvictedAtRejectedArchiveIntact() throws Exception {
+        // Production DDL declares evicted_at NOT NULL, so a NULL can only come from a foreign
+        // table shape; recreate without the constraint to pin the fail-closed semantics.
+        try (Statement statement = connection.createStatement()) {
+            statement.executeUpdate("DROP TABLE evicted_accounts");
+            statement.executeUpdate("""
+                CREATE TABLE evicted_accounts (
+                    token TEXT PRIMARY KEY, old_username TEXT NOT NULL, password TEXT NOT NULL,
+                    regdate INTEGER NOT NULL, realname TEXT, evicted_at INTEGER, reason TEXT)
+                """);
+        }
+        seedLegacyEvicted("legacyowner", null);
+
+        assertTrue(storage.findEvicted(LEGACY_UUID, "legacyowner", ADDRESS).get().isEmpty(),
+            "NULL evicted_at is treated as expired (fail closed)");
+        assertEquals(Storage.RestoreResult.NOT_FOUND,
+            storage.restoreEvicted(LEGACY_UUID, "legacyowner", "legacyowner", ADDRESS).get());
+        assertEquals(1, count("SELECT COUNT(*) FROM evicted_accounts WHERE token = '" + LEGACY_UUID + "'"),
+            "the archive row is untouched");
+    }
+
+    @Test
+    void legacyUuidTokenRestoresUnderDifferentNameWhenArchivedNamePremiumTaken() throws Exception {
+        seedLegacyEvicted("legacyowner", System.currentTimeMillis());
+        storage.setClassification("legacyowner", "PREMIUM").get();
+
+        assertTrue(storage.findEvicted(LEGACY_UUID, "returning", ADDRESS).get().isPresent(),
+            "mirrors the managed premium-takeover exception");
+        assertEquals(Storage.RestoreResult.RESTORED,
+            storage.restoreEvicted(LEGACY_UUID, "returning", "returning", ADDRESS).get());
+        assertEquals("legacy-hash", scalar("SELECT password FROM accounts WHERE username = 'returning'"));
+    }
+
     private String issueAndArchive(String name, InetSocketAddress address) throws Exception {
         String raw = storage.issueRestoreToken(name, address).get().orElseThrow();
         String hash = AccountCookie.hash(raw);

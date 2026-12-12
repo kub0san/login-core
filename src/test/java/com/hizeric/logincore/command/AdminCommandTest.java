@@ -1,6 +1,9 @@
 package com.hizeric.logincore.command;
 
 import com.hizeric.logincore.TestPlugin;
+import com.hizeric.logincore.handshake.NoOpPremiumSupport;
+import com.hizeric.logincore.handshake.PremiumSupport;
+import com.hizeric.logincore.handshake.VerifiedLoginRelease;
 import com.hizeric.logincore.storage.Storage;
 import org.bukkit.command.CommandSender;
 import org.junit.jupiter.api.Test;
@@ -65,6 +68,51 @@ class AdminCommandTest {
         assertTrue(json.contains("\"online_players\":10"), json);
         assertTrue(json.contains("\"unauthenticated\":4"), json);
         assertFalse(json.contains("127.0.0.1"), "no IPs in status json: " + json);
+    }
+
+    private static PremiumSupport premiumSupport(boolean available) {
+        return new PremiumSupport() {
+            @Override public boolean available() { return available; }
+            @Override public void registerBukkitEvents() { }
+            @Override public VerifiedLoginRelease release() { return null; }
+            @Override public void shutdown() { }
+        };
+    }
+
+    @Test
+    void statusJsonReportsPacketEventsAvailability() {
+        String available = AdminCommand.statusJson("1.0.0",
+            com.hizeric.logincore.config.Settings.defaults(), 0, 0, 0, 0, true);
+        assertTrue(available.contains("\"packetevents_available\":true"), available);
+        String unavailable = AdminCommand.statusJson("1.0.0",
+            com.hizeric.logincore.config.Settings.defaults(), 0, 0, 0, 0, false);
+        assertTrue(unavailable.contains("\"packetevents_available\":false"), unavailable);
+    }
+
+    @Test
+    void summaryReportsPacketEventsAvailableTrue() {
+        AdminCommand command = new AdminCommand(TestPlugin.create(), null, null, null, null, null,
+            premiumSupport(true));
+        List<String> messages = new ArrayList<>();
+        assertTrue(command.onCommand(permittedSender(messages), null, "logincore", new String[0]));
+        assertTrue(messages.stream().anyMatch(m -> m.contains("PacketEvents") && m.contains("true")),
+            messages.toString());
+    }
+
+    @Test
+    void summaryReportsPacketEventsAvailableFalseAndNullSeamIsSafe() {
+        AdminCommand unavailable = new AdminCommand(TestPlugin.create(), null, null, null, null, null,
+            new NoOpPremiumSupport());
+        List<String> messages = new ArrayList<>();
+        assertTrue(unavailable.onCommand(permittedSender(messages), null, "logincore", new String[0]));
+        assertTrue(messages.stream().anyMatch(m -> m.contains("PacketEvents") && m.contains("false")),
+            messages.toString());
+
+        AdminCommand nullSeam = new AdminCommand(TestPlugin.create(), null, null, null, null, null, null);
+        List<String> nullMessages = new ArrayList<>();
+        assertTrue(nullSeam.onCommand(permittedSender(nullMessages), null, "logincore", new String[0]));
+        assertTrue(nullMessages.stream().anyMatch(m -> m.contains("PacketEvents") && m.contains("false")),
+            nullMessages.toString());
     }
 
     @Test

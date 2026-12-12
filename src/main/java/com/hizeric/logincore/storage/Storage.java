@@ -125,6 +125,9 @@ public final class Storage implements AutoCloseable, Db {
                 boolean needsMigration = schemaVersion < CURRENT_SCHEMA_VERSION;
 
                 // Durability pragmas stay idempotent across restarts; they precede all DDL.
+                // journal_mode/busy_timeout/synchronous are connection settings SQLite does
+                // not apply transactionally (journal_mode cannot change inside a transaction),
+                // so they intentionally stay outside the migration transaction below.
                 statement.execute("PRAGMA journal_mode=WAL");
                 statement.execute("PRAGMA busy_timeout=5000");
                 statement.execute("PRAGMA synchronous=NORMAL");
@@ -133,65 +136,66 @@ public final class Storage implements AutoCloseable, Db {
                     backupDatabase();
                 }
 
-                // v5: rename the legacy authme table before any CREATE; the backup above
-                // (taken for every existing database needing migration) covers this DDL.
-                if (tableExists(statement, "authme") && !tableExists(statement, "accounts")) {
-                    statement.executeUpdate("ALTER TABLE authme RENAME TO accounts");
-                }
-
-                statement.executeUpdate("""
-                    CREATE TABLE IF NOT EXISTS links (
-                        name_lower TEXT PRIMARY KEY,
-                        mojang_uuid TEXT NOT NULL,
-                        canonical_name TEXT,
-                        linked_at INTEGER NOT NULL,
-                        last_verified_at INTEGER NOT NULL,
-                        source TEXT NOT NULL
-                    )
-                    """);
-                // Account columns keep the legacy AuthMe layout so imported rows slot in unchanged.
-                statement.executeUpdate("""
-                    CREATE TABLE IF NOT EXISTS accounts (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        username VARCHAR(255) NOT NULL UNIQUE,
-                        password VARCHAR(255) NOT NULL,
-                        totp VARCHAR(16),
-                        ip VARCHAR(40),
-                        lastlogin BIGINT,
-                        regdate BIGINT NOT NULL,
-                        regip VARCHAR(40),
-                        x DOUBLE NOT NULL DEFAULT '0.0',
-                        y DOUBLE NOT NULL DEFAULT '0.0',
-                        z DOUBLE NOT NULL DEFAULT '0.0',
-                        world VARCHAR(255) NOT NULL DEFAULT 'world',
-                        yaw FLOAT,
-                        pitch FLOAT,
-                        email VARCHAR(255),
-                        isLogged INT DEFAULT '0',
-                        realname VARCHAR(255) NOT NULL DEFAULT 'Player',
-                        salt varchar(255),
-                        hasSession INT NOT NULL DEFAULT '0',
-                        premiumUUID VARCHAR(36),
-                        playerUUID VARCHAR(36)
-                    )
-                    """);
-
-                // v6: stable offline identities. Created unconditionally (fresh installs never
-                // enter the migration block below with user_version 0 already handled there).
-                statement.executeUpdate("""
-                    CREATE TABLE IF NOT EXISTS offline_player_identities (
-                        stable_uuid TEXT PRIMARY KEY,
-                        current_name_lower TEXT NOT NULL UNIQUE,
-                        account_id INTEGER UNIQUE REFERENCES accounts(id) ON DELETE SET NULL,
-                        created_at INTEGER NOT NULL,
-                        updated_at INTEGER NOT NULL
-                    )
-                    """);
-
                 if (needsMigration) {
                     boolean autoCommit = connection.getAutoCommit();
                     connection.setAutoCommit(false);
                     try {
+                        // All migration DDL runs inside this transaction (the pragmas and the
+                        // backup above are the only pre-transaction steps, and neither is
+                        // transactional), so a crash or failure mid-migration rolls the rename,
+                        // CREATEs and the version stamp back together instead of half-applying.
+                        // v5: rename the legacy authme table before any CREATE.
+                        if (tableExists(statement, "authme") && !tableExists(statement, "accounts")) {
+                            statement.executeUpdate("ALTER TABLE authme RENAME TO accounts");
+                        }
+
+                        statement.executeUpdate("""
+                            CREATE TABLE IF NOT EXISTS links (
+                                name_lower TEXT PRIMARY KEY,
+                                mojang_uuid TEXT NOT NULL,
+                                canonical_name TEXT,
+                                linked_at INTEGER NOT NULL,
+                                last_verified_at INTEGER NOT NULL,
+                                source TEXT NOT NULL
+                            )
+                            """);
+                        // Account columns keep the legacy AuthMe layout so imported rows slot in unchanged.
+                        statement.executeUpdate("""
+                            CREATE TABLE IF NOT EXISTS accounts (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                username VARCHAR(255) NOT NULL UNIQUE,
+                                password VARCHAR(255) NOT NULL,
+                                totp VARCHAR(16),
+                                ip VARCHAR(40),
+                                lastlogin BIGINT,
+                                regdate BIGINT NOT NULL,
+                                regip VARCHAR(40),
+                                x DOUBLE NOT NULL DEFAULT '0.0',
+                                y DOUBLE NOT NULL DEFAULT '0.0',
+                                z DOUBLE NOT NULL DEFAULT '0.0',
+                                world VARCHAR(255) NOT NULL DEFAULT 'world',
+                                yaw FLOAT,
+                                pitch FLOAT,
+                                email VARCHAR(255),
+                                isLogged INT DEFAULT '0',
+                                realname VARCHAR(255) NOT NULL DEFAULT 'Player',
+                                salt varchar(255),
+                                hasSession INT NOT NULL DEFAULT '0',
+                                premiumUUID VARCHAR(36),
+                                playerUUID VARCHAR(36)
+                            )
+                            """);
+
+                        // v6: stable offline identities.
+                        statement.executeUpdate("""
+                            CREATE TABLE IF NOT EXISTS offline_player_identities (
+                                stable_uuid TEXT PRIMARY KEY,
+                                current_name_lower TEXT NOT NULL UNIQUE,
+                                account_id INTEGER UNIQUE REFERENCES accounts(id) ON DELETE SET NULL,
+                                created_at INTEGER NOT NULL,
+                                updated_at INTEGER NOT NULL
+                            )
+                            """);
                         // links.mojang_uuid is NOT NULL, so OFFLINE accounts cannot live in links.
                         // Retire the old column (and its trigger) in favour of account_classification.
                         statement.executeUpdate("DROP TRIGGER IF EXISTS links_classification_immutable");
@@ -351,21 +355,31 @@ public final class Storage implements AutoCloseable, Db {
                         statement.execute("PRAGMA user_version = " + CURRENT_SCHEMA_VERSION);
                         connection.commit();
                     } catch (SQLException ex) {
-                        connection.rollback();
+                        try {
+                            connection.rollback();
+                        } catch (SQLException rollbackFailure) {
+                            ex.addSuppressed(rollbackFailure);
+                        }
                         throw ex;
                     } finally {
                         connection.setAutoCommit(autoCommit);
                     }
                 }
             }
-        } catch (SQLException ex) {
+        } catch (Throwable ex) {
+            // Any init failure (checked or runtime) must not leak the open connection/WAL lock.
             if (connection != null) {
                 try {
                     connection.close();
-                } catch (SQLException closeFailure) {
+                } catch (Throwable closeFailure) {
                     ex.addSuppressed(closeFailure);
                 }
             }
+            if (ex instanceof SQLException) {
+                throw new SQLException("Unable to initialize login-core SQLite storage", ex);
+            }
+            if (ex instanceof RuntimeException re) throw re;
+            if (ex instanceof Error error) throw error;
             throw new SQLException("Unable to initialize login-core SQLite storage", ex);
         }
     }
@@ -683,6 +697,30 @@ public final class Storage implements AutoCloseable, Db {
         if (name == null || name.isBlank() || password == null) {
             return CompletableFuture.completedFuture(false);
         }
+        return storedPasswordHash(name).thenApplyAsync(
+            hash -> com.hizeric.logincore.auth.PasswordHasher.verify(password, hash), workers);
+    }
+
+    /**
+     * Like {@link #verifyPassword}, but completes with the stored hash itself — only when the
+     * password verifies against that exact fetched hash, empty otherwise ({@code #19} round 1).
+     * Credential writes that were proofed outside their transaction (e.g. /claim) bind this
+     * hash into the write so a hash changed after verification refuses instead of landing.
+     * BCrypt runs on {@code workers}; the hash is never exposed without a successful proof.
+     */
+    public CompletableFuture<Optional<String>> verifiedPasswordHash(String name, String password) {
+        if (name == null || name.isBlank() || password == null) {
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
+        return storedPasswordHash(name).thenApplyAsync(
+            hash -> hash != null
+                && com.hizeric.logincore.auth.PasswordHasher.verify(password, hash)
+                    ? Optional.of(hash) : Optional.empty(),
+            workers);
+    }
+
+    /** The stored hash for a name (null when no account row); fetched on the SQLite thread. */
+    private CompletableFuture<String> storedPasswordHash(String name) {
         return submit(() -> {
             try (PreparedStatement statement = connection.prepareStatement(
                     "SELECT password FROM accounts WHERE username = ? COLLATE NOCASE")) {
@@ -691,8 +729,7 @@ public final class Storage implements AutoCloseable, Db {
                     return result.next() ? result.getString(1) : null;
                 }
             }
-        }).thenApplyAsync(
-            hash -> com.hizeric.logincore.auth.PasswordHasher.verify(password, hash), workers);
+        });
     }
 
     /** Marks an account as logged in. */
@@ -721,28 +758,42 @@ public final class Storage implements AutoCloseable, Db {
     }
 
     /**
-     * Changes password after verifying the old one. Returns false if old password is wrong or
-     * account missing. The password update, account-token clear and live restore-token
-     * consumption commit together or not at all.
+     * Changes password after verifying the old one. Returns false if the old password is wrong,
+     * the account is missing, the stored hash changed after verification (#19), or the account
+     * became PREMIUM-classified before the write. The password update, account-token clear and
+     * live restore-token consumption commit together or not at all.
      */
     public CompletableFuture<Boolean> changePassword(String name, String oldPassword, String newPassword) {
         if (name == null || name.isBlank() || oldPassword == null || newPassword == null
                 || newPassword.isBlank()) {
             return CompletableFuture.completedFuture(false);
         }
-        return chain(verifyPassword(name, oldPassword), ok -> {
-            if (!ok) {
+        // Bind the verified hash into the write (#19): the UPDATE only lands while the row
+        // still carries the exact hash the old password was proofed against, so a concurrent
+        // change that landed first makes this attempt affect 0 rows and refuse (false, the
+        // same outcome as a wrong old password). The PREMIUM classification is likewise
+        // re-read inside the transaction, not just by the command-layer pre-check.
+        String key = classificationKey(name);
+        CompletableFuture<String> verifiedHash =
+            verifiedPasswordHash(name, oldPassword).thenApply(hash -> hash.orElse(null));
+        return chain(verifiedHash, hash -> {
+            if (hash == null) {
                 return CompletableFuture.completedFuture(false);
             }
             return chain(CompletableFuture.supplyAsync(() -> hashPassword(newPassword), workers),
                 hashed -> submit(() -> inTransaction(() -> {
+                    if ("PREMIUM".equalsIgnoreCase(storedClassification(key))) {
+                        connection.rollback();
+                        return false;
+                    }
                     long now = Instant.now().toEpochMilli();
                     int updated;
                     try (PreparedStatement statement = connection.prepareStatement(
                             "UPDATE accounts SET password = ?, account_token = NULL "
-                                + "WHERE username = ? COLLATE NOCASE")) {
+                                + "WHERE username = ? COLLATE NOCASE AND password = ?")) {
                         statement.setString(1, hashed);
                         statement.setString(2, normalize(name));
+                        statement.setString(3, hash);
                         updated = statement.executeUpdate();
                     }
                     if (updated == 0) {
@@ -886,13 +937,18 @@ public final class Storage implements AutoCloseable, Db {
 
     /**
      * Transfers an offline account + its stable identity to a new name in one transaction.
-     * Callers must verify the old account password before invoking this. A temporary identity
+     * Callers must verify the old account password before invoking this and pass the stored
+     * hash that verification ran against as {@code expectedPasswordHash} (#19): the row is
+     * re-read inside the transaction and a mismatch (the hash changed after verification)
+     * refuses with {@code CONFLICT} before anything is written. A temporary identity
      * created for the new name during this session's pre-login (unbound to any account) is
      * deleted; a new name owned by any account/identity is a conflict. On commit the caller
      * must disconnect the player so Paper reconstructs them with the stable UUID.
      */
-    public CompletableFuture<OfflineTransferResult> transferOfflineIdentity(String oldName, String newName) {
-        if (oldName == null || oldName.isBlank() || newName == null || newName.isBlank()) {
+    public CompletableFuture<OfflineTransferResult> transferOfflineIdentity(String oldName, String newName,
+                                                                            String expectedPasswordHash) {
+        if (oldName == null || oldName.isBlank() || newName == null || newName.isBlank()
+                || expectedPasswordHash == null || expectedPasswordHash.isBlank()) {
             return CompletableFuture.completedFuture(OfflineTransferResult.CONFLICT);
         }
         String oldKey = classificationKey(oldName);
@@ -907,6 +963,20 @@ public final class Storage implements AutoCloseable, Db {
             if (accountId == null) {
                 connection.rollback();
                 return OfflineTransferResult.NOT_FOUND;
+            }
+            // #19: the password proof was verified against expectedPasswordHash outside this
+            // transaction; refuse if the row no longer carries that exact hash.
+            String storedHash;
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT password FROM accounts WHERE id = ?")) {
+                statement.setLong(1, accountId);
+                try (ResultSet result = statement.executeQuery()) {
+                    storedHash = result.next() ? result.getString(1) : null;
+                }
+            }
+            if (!expectedPasswordHash.equals(storedHash)) {
+                connection.rollback();
+                return OfflineTransferResult.CONFLICT;
             }
             Optional<OfflineIdentity> found = findIdentityByName(oldKey);
             // Accounts created outside pre-login (legacy rows the v6 backfill missed, restored
@@ -1436,7 +1506,10 @@ public final class Storage implements AutoCloseable, Db {
     /**
      * Hashes the cookie token and verifies its restore_tokens record before reading the archive:
      * the record must be unconsumed, unexpired, unreplaced and bound to this name and IP. Tokens
-     * without a record are rejected; only tokens issued into restore_tokens can restore.
+     * without a record may still restore via the hardened legacy fallback (see
+     * {@link #legacyEvictedRow}): a UUID-shaped token archived before restore_tokens existed,
+     * bound to the archived name and to {@code evicted_at + restoreTokenTtl}. evicted_accounts
+     * has no IP column, so the legacy path cannot mirror the managed IP binding.
      */
     public CompletableFuture<Optional<EvictedAccount>> findEvicted(
         String token, String name, InetSocketAddress address) {
@@ -1447,17 +1520,23 @@ public final class Storage implements AutoCloseable, Db {
         throws SQLException {
         String hash = AccountCookie.hash(rawToken);
         if (tokenState(hash, rawToken, name, remoteIp) == TokenState.REJECTED) {
-            return legacyEvictedRow(rawToken);
+            return legacyEvictedRow(rawToken, name);
         }
         return findEvictedByKey(hash);
     }
 
     /**
-     * Legacy fallback: pre-restore_tokens accounts were archived under their raw UUID
-     * account_token, which never got a restore_tokens record. Accept only a UUID-shaped
-     * presented token that constant-time matches the archived token.
+     * Legacy fallback (#22): pre-restore_tokens accounts were archived under their raw UUID
+     * account_token, which never got a restore_tokens record. Hardened to mirror the managed
+     * path as far as the evicted_accounts schema allows: the presented token must be
+     * UUID-shaped and constant-time match the archived token, must be within the same TTL the
+     * managed tokens use ({@code evicted_at + restoreTokenTtl}; a NULL evicted_at — impossible
+     * under the NOT NULL DDL, so only a foreign table shape can produce one — fails closed as
+     * expired), and the joining name must match the archived old_username, or differ only when
+     * a premium identity now holds that archived name (the tokenState premium-takeover
+     * exception). There is no IP binding: evicted_accounts has no IP column.
      */
-    private Optional<EvictedAccount> legacyEvictedRow(String rawToken) throws SQLException {
+    private Optional<EvictedAccount> legacyEvictedRow(String rawToken, String name) throws SQLException {
         if (rawToken == null || rawToken.isBlank()) {
             return Optional.empty();
         }
@@ -1466,13 +1545,36 @@ public final class Storage implements AutoCloseable, Db {
         } catch (IllegalArgumentException ex) {
             return Optional.empty();
         }
-        Optional<EvictedAccount> row = findEvictedByKey(rawToken);
-        if (row.isPresent() && row.get().token() != null && MessageDigest.isEqual(
-                rawToken.getBytes(StandardCharsets.UTF_8),
-                row.get().token().getBytes(StandardCharsets.UTF_8))) {
-            return row;
+        String oldUsername;
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT token, old_username, evicted_at FROM evicted_accounts WHERE token = ?")) {
+            statement.setString(1, rawToken);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()
+                    || result.getString("token") == null
+                    || !MessageDigest.isEqual(
+                        rawToken.getBytes(StandardCharsets.UTF_8),
+                        result.getString("token").getBytes(StandardCharsets.UTF_8))) {
+                    return Optional.empty();
+                }
+                Object evictedAt = result.getObject("evicted_at");
+                if (evictedAt == null
+                    || ((Number) evictedAt).longValue()
+                        <= Instant.now().toEpochMilli() - restoreTokenTtl.toMillis()) {
+                    return Optional.empty();
+                }
+                oldUsername = result.getString("old_username");
+            }
         }
-        return Optional.empty();
+        if (name == null || oldUsername == null) {
+            return Optional.empty();
+        }
+        String archivedKey = classificationKey(oldUsername);
+        if (!classificationKey(name).equals(archivedKey)
+            && !"PREMIUM".equals(storedClassification(archivedKey))) {
+            return Optional.empty();
+        }
+        return findEvictedByKey(rawToken);
     }
 
     private Optional<EvictedAccount> findEvictedByKey(String token) throws SQLException {
@@ -1559,7 +1661,7 @@ public final class Storage implements AutoCloseable, Db {
         return submit(() -> inTransaction(() -> {
             TokenState state = tokenState(hash, rawToken, joiningName, remoteIp);
             Optional<EvictedAccount> archived = state == TokenState.REJECTED
-                ? legacyEvictedRow(rawToken)
+                ? legacyEvictedRow(rawToken, joiningName)
                 : findEvictedByKey(hash);
             if (archived.isEmpty()) {
                 connection.rollback();
@@ -1803,23 +1905,38 @@ public final class Storage implements AutoCloseable, Db {
     private <T> T inTransaction(SqlOperation<T> operation) throws SQLException {
         boolean autoCommit = connection.getAutoCommit();
         connection.setAutoCommit(false);
+        T result = null;
+        Throwable primary = null;
         try {
-            return operation.run();
+            result = operation.run();
         } catch (Throwable t) {
+            primary = t;
             try {
                 connection.rollback();
             } catch (SQLException rb) {
                 t.addSuppressed(rb);
             }
-            if (t instanceof SQLException se) throw se;
-            if (t instanceof RuntimeException re) throw re;
-            if (t instanceof Error e) throw e;
-            throw new IllegalStateException(t);
-        } finally {
-            try {
-                connection.setAutoCommit(autoCommit);
-            } catch (SQLException ignored) { }
         }
+        try {
+            connection.setAutoCommit(autoCommit);
+        } catch (SQLException restore) {
+            // Never swallow this: a failed restore leaves the connection in a phantom
+            // transaction that would silently enlist later writes.
+            LOGGER.warning("Failed to restore auto-commit state on login-core SQLite storage: "
+                + restore.getMessage());
+            if (primary != null) {
+                primary.addSuppressed(restore);
+            } else {
+                throw restore;
+            }
+        }
+        if (primary != null) {
+            if (primary instanceof SQLException se) throw se;
+            if (primary instanceof RuntimeException re) throw re;
+            if (primary instanceof Error e) throw e;
+            throw new IllegalStateException(primary);
+        }
+        return result;
     }
 
     private <T> CompletableFuture<T> submit(SqlOperation<T> operation) {
@@ -1829,21 +1946,7 @@ public final class Storage implements AutoCloseable, Db {
             return future;
         }
         try {
-            executor.execute(() -> {
-                // Cancellation check at execution time: a future cancelled while queued
-                // must skip its write entirely, not merely discard the result (#12).
-                if (future.isCancelled()) {
-                    return;
-                }
-                try {
-                    future.complete(operation.run());
-                } catch (SQLException ex) {
-                    future.completeExceptionally(new CompletionException(
-                        new IllegalStateException("login-core storage operation failed", ex)));
-                } catch (Throwable ex) {
-                    future.completeExceptionally(ex);
-                }
-            });
+            executor.execute(new QueuedSql<>(future, operation));
         } catch (RejectedExecutionException ex) {
             // Queue saturated (AbortPolicy): fail the future, never run on the caller thread.
             future.completeExceptionally(ex);
@@ -1911,16 +2014,36 @@ public final class Storage implements AutoCloseable, Db {
         return normalize(name).trim();
     }
 
+    /** Completes futures of queued SQL work drained by {@code shutdownNow} so they never hang. */
+    private static void failDroppedQueued(List<Runnable> dropped) {
+        for (Runnable task : dropped) {
+            if (task instanceof QueuedSql<?> queued) {
+                queued.failDropped();
+            }
+        }
+    }
+
     @Override
     public void close() {
         closed.set(true);
         executor.shutdown();
         try {
             if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                executor.shutdownNow();
+                failDroppedQueued(executor.shutdownNow());
+                // Bounded second wait: do not touch the connection while the interrupted
+                // task may still be running against it.
+                if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                    LOGGER.warning("login-core SQLite executor still running after shutdown; "
+                        + "closing the storage connection anyway");
+                }
             }
         } catch (InterruptedException ex) {
-            executor.shutdownNow();
+            failDroppedQueued(executor.shutdownNow());
+            try {
+                executor.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                // The interrupt flag is restored below.
+            }
             Thread.currentThread().interrupt();
         }
         if (connection != null) {
@@ -1952,6 +2075,40 @@ public final class Storage implements AutoCloseable, Db {
     @FunctionalInterface
     private interface SqlOperation<T> {
         T run() throws SQLException;
+    }
+
+    /** SQL work queued on the single SQLite thread; {@link #failDropped} completes its future on shutdown. */
+    private static final class QueuedSql<T> implements Runnable {
+
+        private final CompletableFuture<T> future;
+        private final SqlOperation<T> operation;
+
+        private QueuedSql(CompletableFuture<T> future, SqlOperation<T> operation) {
+            this.future = future;
+            this.operation = operation;
+        }
+
+        @Override
+        public void run() {
+            // Cancellation check at execution time: a future cancelled while queued
+            // must skip its write entirely, not merely discard the result (#12).
+            if (future.isCancelled()) {
+                return;
+            }
+            try {
+                future.complete(operation.run());
+            } catch (SQLException ex) {
+                future.completeExceptionally(new CompletionException(
+                    new IllegalStateException("login-core storage operation failed", ex)));
+            } catch (Throwable ex) {
+                future.completeExceptionally(ex);
+            }
+        }
+
+        private void failDropped() {
+            future.completeExceptionally(
+                new RejectedExecutionException("login-core storage is closed"));
+        }
     }
 
     public record Link(String name, String mojangUuid, String canonicalName, String source) {

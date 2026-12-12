@@ -144,7 +144,10 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
                 onMain.accept(() -> message(sender, "<red>Premium accounts do not use /claim."));
                 return;
             }
-            if (!await(storage.verifyPassword(oldName, password))) {
+            // One Storage call fetches the hash and verifies on its BCrypt pool (#19 round 1),
+            // returning the hash only on proof — the value bound into the transfer below.
+            String expectedPasswordHash = await(storage.verifiedPasswordHash(oldName, password)).orElse(null);
+            if (expectedPasswordHash == null) {
                 failures.recordFailure(oldKey);
                 // One generic reply for wrong password and no such account: no enumeration.
                 onMain.accept(() -> message(sender, "<red>" + CLAIM_FAILED));
@@ -163,7 +166,7 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
                 return;
             }
             Storage.OfflineTransferResult result =
-                await(storage.transferOfflineIdentity(oldName, currentName));
+                await(storage.transferOfflineIdentity(oldName, currentName, expectedPasswordHash));
             switch (result) {
                 case COMMITTED -> {
                     failures.reset(oldKey);

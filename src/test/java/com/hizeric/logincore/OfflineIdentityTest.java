@@ -64,7 +64,7 @@ class OfflineIdentityTest {
             assertTrue(storage.verifyPassword("OldName", "password123").get());
 
             Storage.OfflineTransferResult transfer =
-                storage.transferOfflineIdentity("OldName", "NewName").get();
+                storage.transferOfflineIdentity("OldName", "NewName", storedHash(storage, "OldName")).get();
             assertEquals(Storage.OfflineTransferResult.COMMITTED, transfer, "transfer result");
 
             assertTrue(storage.isRegistered("NewName").get());
@@ -88,7 +88,7 @@ class OfflineIdentityTest {
             assertTrue(storage.registerOffline("Bob", "password456").get());
 
             assertEquals(Storage.OfflineTransferResult.CONFLICT,
-                storage.transferOfflineIdentity("Alice", "Bob").get());
+                storage.transferOfflineIdentity("Alice", "Bob", storedHash(storage, "Alice")).get());
 
             assertTrue(storage.verifyPassword("Alice", "password123").get());
             assertEquals(FIRST,
@@ -100,7 +100,7 @@ class OfflineIdentityTest {
     void transferWithoutAccountOrIdentityIsNotFound() throws Exception {
         try (Storage storage = new Storage(temporaryDirectory.resolve("notfound.db"))) {
             assertEquals(Storage.OfflineTransferResult.NOT_FOUND,
-                storage.transferOfflineIdentity("Ghost", "NewName").get());
+                storage.transferOfflineIdentity("Ghost", "NewName", "missing-hash").get());
         }
     }
 
@@ -113,7 +113,7 @@ class OfflineIdentityTest {
             storage.resolveOfflineIdentity("NewName", OTHER).get();
             assertTrue(storage.verifyPassword("OldName", "password123").get());
             assertEquals(Storage.OfflineTransferResult.COMMITTED,
-                storage.transferOfflineIdentity("OldName", "NewName").get());
+                storage.transferOfflineIdentity("OldName", "NewName", storedHash(storage, "OldName")).get());
         }
         assertEquals(List.of("11111111-1111-1111-1111-111111111111:newname"),
             identityRows(database), "only the offline account is backfilled/transferred; premium gets none");
@@ -134,9 +134,48 @@ class OfflineIdentityTest {
         try (Storage storage = new Storage(database)) {
             storage.resolveOfflineIdentity("NewName", OTHER).get();
             assertEquals(Storage.OfflineTransferResult.COMMITTED,
-                storage.transferOfflineIdentity("OldName", "NewName").get());
+                storage.transferOfflineIdentity("OldName", "NewName", storedHash(storage, "OldName")).get());
             assertEquals(FIRST,
                 storage.resolveOfflineIdentity("NewName", THIRD).get().stableUuid().orElseThrow());
+        }
+    }
+
+    private static String storedHash(Storage storage, String name) throws Exception {
+        return storage.authmePassword(name).get().orElseThrow();
+    }
+
+    @Test
+    void transferWithStaleExpectedHashRefusesAndLeavesRowsUntouched() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("transfer-stale-hash.db"))) {
+            storage.resolveOfflineIdentity("OldName", FIRST).get();
+            assertTrue(storage.registerOffline("OldName", "password123").get());
+            String verifiedHash = storedHash(storage, "OldName");
+
+            // A concurrent changepassword lands after the caller's verification, before the transfer.
+            assertTrue(storage.changePassword("OldName", "password123", "newpass999").get());
+
+            assertEquals(Storage.OfflineTransferResult.CONFLICT,
+                storage.transferOfflineIdentity("OldName", "NewName", verifiedHash).get(),
+                "a hash superseded after verification must refuse the transfer");
+            assertTrue(storage.isRegistered("OldName").get());
+            assertFalse(storage.isRegistered("NewName").get());
+            assertTrue(storage.verifyPassword("OldName", "newpass999").get(),
+                "the account keeps the newer password");
+            assertEquals(FIRST,
+                storage.resolveOfflineIdentity("OldName", OTHER).get().stableUuid().orElseThrow(),
+                "the identity row still belongs to the old name");
+
+            assertEquals(Storage.OfflineTransferResult.CONFLICT,
+                storage.transferOfflineIdentity("OldName", "NewName", null).get(),
+                "a missing expected hash fails closed");
+            assertEquals(Storage.OfflineTransferResult.CONFLICT,
+                storage.transferOfflineIdentity("OldName", "NewName", "  ").get(),
+                "a blank expected hash fails closed");
+
+            // The currently stored hash proceeds.
+            assertEquals(Storage.OfflineTransferResult.COMMITTED,
+                storage.transferOfflineIdentity("OldName", "NewName", storedHash(storage, "OldName")).get());
+            assertTrue(storage.verifyPassword("NewName", "newpass999").get());
         }
     }
 
