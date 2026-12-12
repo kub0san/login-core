@@ -98,6 +98,50 @@ class ClaimCommandTest {
     }
 
     @Test
+    void premiumClaimAttemptsCountTowardLockout() throws Exception {
+        // #32 round 1: a stored-PREMIUM old-name claim records a failure on the shared
+        // tracker (after its dummy verify), so five probes lock the name; the sixth
+        // fast-refuses with the same generic message and never reaches BCrypt.
+        AtomicInteger bcryptTasks = new AtomicInteger();
+        java.util.concurrent.Executor countingWorkers = task -> {
+            bcryptTasks.incrementAndGet();
+            task.run();
+        };
+        FailureTracker sharedFailures = new FailureTracker();
+        try (Storage countingStorage = new Storage(
+                temporaryDirectory.resolve("claim-premium-dummy.db"),
+                java.time.Duration.ofDays(7), countingWorkers)) {
+            countingStorage.setClassification("PremiumGuy", "PREMIUM").get();
+            countingStorage.registerPlayer("PremiumGuy", "secret12").get();
+            bcryptTasks.set(0);
+            ClaimCommand premiumClaim = new ClaimCommand(TestPlugin.create(), Runnable::run,
+                countingStorage, new AuthState(), PasswordCommandTestSupport.permissiveBudget(),
+                Runnable::run, sharedFailures, "ENFORCE",
+                (name, ip) -> LookupResult.notPremium());
+            Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+            for (int attempt = 0; attempt < 5; attempt++) {
+                assertTrue(premiumClaim.onCommand(player.player(), null, "claim",
+                    new String[]{"PremiumGuy", "secret12"}));
+            }
+            assertTrue(sharedFailures.isLocked("premiumguy"),
+                "five premium claim probes must exhaust the shared failure budget");
+            assertEquals(5, bcryptTasks.get(),
+                "each unlocked premium claim probe must run one dummy verify");
+
+            Recorder freshIp = PasswordCommandTestSupport.player("NewGuy", "198.51.100.7");
+            assertTrue(premiumClaim.onCommand(freshIp.player(), null, "claim",
+                new String[]{"PremiumGuy", "secret12"}));
+            assertEquals(5, bcryptTasks.get(),
+                "the locked sixth probe must fast-refuse without reaching BCrypt");
+            assertEquals(1, freshIp.messages().size(), freshIp.transcript());
+            assertEquals("Claim failed. Check the old name and password.", freshIp.messages().get(0),
+                "the locked premium claim keeps the generic claim message");
+            assertTrue(countingStorage.isRegistered("PremiumGuy").get(), "a refused claim must not transfer");
+            assertFalse(countingStorage.isRegistered("NewGuy").get());
+        }
+    }
+
+    @Test
     void sixthAttemptFromFreshIpIsRefusedEvenWithTheCorrectPassword() throws Exception {
         Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
         for (int attempt = 0; attempt < 5; attempt++) {

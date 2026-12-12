@@ -61,15 +61,6 @@ public final class FailureTracker {
         }).count();
     }
 
-    /** Failures recorded for {@code key} in the current window (0 when none/expired); records nothing. */
-    public int currentFailures(String key) {
-        Failures entry = failures.get(key);
-        if (entry == null || !entry.firstAt().plus(currentWindow()).isAfter(clock.get())) {
-            return 0;
-        }
-        return entry.count();
-    }
-
     /** True when {@code key} already reached the failure budget in the current window. */
     public boolean isLocked(String key) {
         Failures entry = failures.get(key);

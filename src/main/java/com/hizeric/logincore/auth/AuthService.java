@@ -242,24 +242,30 @@ public final class AuthService {
     private void login(Player player, UUID playerId, String name, String password) {
         try {
             String classification = await(storage.classification(name)).orElse(null);
-            if ("PREMIUM".equalsIgnoreCase(classification)) {
-                // #32: this refusal is pre-proof, so pay a dummy BCrypt verify and answer with
-                // the wrong-password copy (no failure recorded, budget shown unspent) instead
-                // of leaking the PREMIUM classification by message or timing.
-                await(storage.dummyVerify(password));
-                int recorded = failures == null ? 0 : failures.currentFailures(name);
-                int remaining = Math.max(0, settings().login().maxFailures() - recorded);
-                onMain.accept(() -> message(player,
-                    "<red>Incorrect password. " + remaining + " attempts remaining."));
-                return;
-            }
             // A name that exhausted its failure budget stays refused — even with the correct
             // password, from a fresh IP/reconnect — until the window lapses; checking before
-            // verifyPassword keeps every reconnect from restarting BCrypt guessing (#13). The
-            // PREMIUM refusal above stays first, so a locked premium-stored name still gets it.
-            // Keyed by the same normalized name recordFailure/reset use below.
+            // verifyPassword keeps every reconnect from restarting BCrypt guessing (#13).
+            // This runs before the PREMIUM branch too, so a locked premium-stored name takes
+            // the same fast lockout refusal as a locked cracked name. Keyed by the same
+            // normalized name recordFailure/reset use below.
             if (failures.isLocked(name)) {
                 onMain.accept(() -> player.kick(miniMessage.deserialize(TOO_MANY_ATTEMPTS_KICK)));
+                return;
+            }
+            if ("PREMIUM".equalsIgnoreCase(classification)) {
+                // #32: this refusal is pre-proof, so pay a dummy BCrypt verify, then record
+                // and answer exactly like a wrong password (#32 round 1) — otherwise the
+                // frozen remaining count would itself classify the name as premium.
+                await(storage.dummyVerify(password));
+                int failureCount = failures.recordFailure(name);
+                int maxFailures = settings().login().maxFailures();
+                if (failureCount >= maxFailures) {
+                    onMain.accept(() -> player.kick(miniMessage.deserialize(TOO_MANY_ATTEMPTS_KICK)));
+                } else {
+                    int remaining = Math.max(0, maxFailures - failureCount);
+                    onMain.accept(() -> message(player,
+                        "<red>Incorrect password. " + remaining + " attempts remaining."));
+                }
                 return;
             }
             if (await(storage.verifyPassword(name, password))) {

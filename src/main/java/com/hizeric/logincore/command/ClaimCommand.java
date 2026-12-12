@@ -142,7 +142,11 @@ public final class ClaimCommand implements CommandExecutor, TabCompleter {
             }
             if ("PREMIUM".equalsIgnoreCase(await(storage.classification(oldName)).orElse(null))) {
                 // #32: pre-proof refusal — dummy verify for timing parity, generic claim copy.
+                // Record the failure after the dummy verify (#32 round 1), so successive
+                // premium probes lock the old name out exactly like wrong-password probes;
+                // the reply stays the generic claim message either way.
                 await(storage.dummyVerify(password));
+                failures.recordFailure(oldKey);
                 onMain.accept(() -> message(sender, "<red>" + CLAIM_FAILED));
                 return;
             }
