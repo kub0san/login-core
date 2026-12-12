@@ -36,8 +36,8 @@ class PlatformBaselineTest {
                 "gradle.properties must carry packeteventsVersion=2.15.0");
         assertTrue(props.contains("junitVersion=6.1.3"),
                 "gradle.properties must carry junitVersion=6.1.3");
-        assertTrue(props.contains("mockbukkitVersion=4.124.0"),
-                "gradle.properties must carry mockbukkitVersion=4.124.0");
+        assertTrue(props.contains("mockbukkitVersion=4.134.0"),
+                "gradle.properties must carry mockbukkitVersion=4.134.0");
         assertTrue(props.contains("sqliteVersion=3.54.1.0"),
                 "gradle.properties must carry sqliteVersion=3.54.1.0");
         assertTrue(props.contains("group=com.hizeric.logincore"),

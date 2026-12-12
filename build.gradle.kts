@@ -62,8 +62,8 @@ dependencies {
     testImplementation("com.github.retrooper:packetevents-spigot:$packeteventsVersion")
     testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v26.3:$mockbukkitVersion")
     testImplementation("org.apache.logging.log4j:log4j-core:2.24.1")
-    testImplementation("io.netty:netty-transport:4.1.142.Final")
-    testImplementation("io.netty:netty-codec:4.1.142.Final")
+    testImplementation("io.netty:netty-transport:4.2.21.Final")
+    testImplementation("io.netty:netty-codec:4.2.21.Final")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:$junitVersion")
     testRuntimeOnly("com.google.code.gson:gson:2.15.0")
     testRuntimeOnly("org.xerial:sqlite-jdbc:$sqliteVersion")
@@ -132,7 +132,7 @@ tasks {
     // Server baselines (exact, as pinned here): compile floor is the timestamped
     // paperApiVersion in gradle.properties (1.21.11-R0.1-20260511.115010-91);
     // the test lane compiles/runs against paperTestApiVersion
-    // (26.3.build.200-stable). The runServer/runServer264 lanes below FLOAT:
+    // (26.3.build.273-stable). The runServer/runServer264 lanes below FLOAT:
     // minecraftVersion("26.3"/"26.4") resolves the latest patch build of that
     // Minecraft version at download time, so the exact server jar depends on
     // when it was fetched -- "which build is deployed" is answered by the jar
