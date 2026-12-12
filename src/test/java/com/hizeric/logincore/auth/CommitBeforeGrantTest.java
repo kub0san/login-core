@@ -434,7 +434,10 @@ class CommitBeforeGrantTest {
         try (Storage storage = new Storage(temporaryDirectory.resolve("join-cookie.db"))) {
             assertTrue(storage.registerPlayer("Notch", "secret12").get());
             String token = storage.authmeToken("Notch").get().orElseThrow();
-            LoginListener listener = listener(storage, new VerifiedSessions(), new ArrayList<>());
+            AuthState authState = new AuthState();
+            authState.authenticate(TestUuids.of("Notch"));
+            LoginListener listener = listener(authState, storage, new VerifiedSessions(),
+                ignored -> { }, ignored -> { });
             pendingRegistrations(listener).put("notch@127.0.0.1", token);
             List<String> cookies = new ArrayList<>();
             Player player = player("Notch", new InetSocketAddress("127.0.0.1", 25565),
@@ -456,6 +459,95 @@ class CommitBeforeGrantTest {
                 Thread.sleep(20);
             }
             assertEquals(1, cookies.size(), "the account cookie must be stored at join");
+        }
+    }
+
+    /**
+     * Round-1 pin: a marker left by a premium auto-register attempt that disconnected
+     * during configuration (validate-allowed, never joined) must NOT be consumed as a
+     * successful registration by a later UNAUTHENTICATED same-name@IP retry join — no
+     * Register/Login events, no cookie, and the orphan row is deleted. A fresh premium
+     * auto-register attempt afterwards still works end to end.
+     */
+    @Test
+    void staleMarkerJoinUnauthenticatedFiresNothingAndDeletesOrphan() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("stale-marker.db"))) {
+            assertTrue(storage.registerPlayer("Notch", "secret12").get());
+            String token = storage.authmeToken("Notch").get().orElseThrow();
+            VerifiedSessions sessions = new VerifiedSessions();
+            AuthState authState = new AuthState();
+            List<String> grants = new ArrayList<>();
+            List<String> registrations = new ArrayList<>();
+            LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
+                ignored -> { }, grants::add,
+                name -> storage.isRegistered(name).join(),
+                (name, password) -> {
+                    registrations.add(name);
+                    boolean created = storage.registerPlayer(name, password).join();
+                    if (created) {
+                        storage.setLoggedIn(name).join();
+                    }
+                    return created;
+                }, (name, address) -> false, Runnable::run);
+            pendingRegistrations(listener).put("notch@127.0.0.1", token);
+            List<String> cookies = new ArrayList<>();
+            Player retry = player("Notch", new InetSocketAddress("127.0.0.1", 25565),
+                new ArrayList<>(), TestUuids.of("Notch"), null, cookies);
+
+            listener.onPlayerJoin(joinEvent(retry));
+
+            assertTrue(TestPlugin.firedEvents().isEmpty(),
+                "a stale marker must not fire Register/Login for an unauthenticated join");
+            assertTrue(pendingRegistrations(listener).isEmpty(), "the stale marker must be consumed");
+            boolean deleted = false;
+            for (int attempt = 0; attempt < 50 && !deleted; attempt++) {
+                deleted = !storage.isRegistered("Notch").get();
+                if (!deleted) {
+                    Thread.sleep(20);
+                }
+            }
+            assertTrue(deleted, "the stale marker's orphan account must be deleted");
+            Thread.sleep(200);
+            assertTrue(cookies.isEmpty(), "no cookie may be stored for an unauthenticated stale-marker join");
+
+            // Legit retry-after: a fresh premium auto-register attempt still works.
+            assertTrue(sessions.put(session(true, false)));
+            AsyncPlayerPreLoginEvent fresh = event();
+            listener.onAsyncPreLogin(fresh);
+            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, fresh.getLoginResult());
+            assertEquals(List.of("Notch"), registrations);
+            assertTrue(authState.isAuthenticated(TestUuids.of("Notch")));
+
+            listener.onPlayerJoin(joinEvent(retry));
+
+            assertEquals(2, TestPlugin.firedEvents().size());
+            assertTrue(TestPlugin.firedEvents().get(0) instanceof RegisterEvent);
+            assertTrue(TestPlugin.firedEvents().get(1) instanceof LoginEvent);
+            for (int attempt = 0; attempt < 50 && cookies.isEmpty(); attempt++) {
+                Thread.sleep(20);
+            }
+            assertEquals(1, cookies.size(), "the fresh authenticated join stores its cookie");
+        }
+    }
+
+    @Test
+    void rejectedLoginPhaseValidateLogsOutBothProfileUuids() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("validate-logout.db"))) {
+            AuthState authState = new AuthState();
+            UUID authenticatedUuid = UUID.fromString(UUID_TEXT);
+            UUID unsafeUuid = TestUuids.of("Notch");
+            authState.authenticate(authenticatedUuid);
+            authState.authenticate(unsafeUuid);
+            LoginListener listener = listener(authState, storage, new VerifiedSessions(),
+                ignored -> { }, ignored -> { });
+
+            listener.onConnectionValidateLogin(
+                loginPhaseValidateEvent("Notch", authenticatedUuid, unsafeUuid));
+
+            assertFalse(authState.isAuthenticated(authenticatedUuid),
+                "the authenticated-profile UUID must be logged out");
+            assertFalse(authState.isAuthenticated(unsafeUuid),
+                "the unsafe-profile UUID (the pre-login authState key under a replaced profile) must be logged out");
         }
     }
 
@@ -1146,6 +1238,35 @@ class CommitBeforeGrantTest {
                     default -> null;
                 });
         return new PlayerConnectionValidateLoginEvent(connection, allowed ? null : Component.text("no"));
+    }
+
+    /** Rejected login-phase validate event whose authenticated and unsafe profiles carry different UUIDs. */
+    private static PlayerConnectionValidateLoginEvent loginPhaseValidateEvent(String name,
+                                                                                  UUID authenticatedUuid,
+                                                                                  UUID unsafeUuid) {
+        java.net.SocketAddress address = new InetSocketAddress("127.0.0.1", 25565);
+        PlayerLoginConnection connection = (PlayerLoginConnection) Proxy.newProxyInstance(
+            PlayerLoginConnection.class.getClassLoader(), new Class<?>[]{PlayerLoginConnection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getAuthenticatedProfile" -> profileProxy(name, authenticatedUuid);
+                case "getUnsafeProfile" -> profileProxy(name, unsafeUuid);
+                case "getAddress", "getClientAddress" -> address;
+                case "isConnected" -> true;
+                case "retrieveCookie" -> java.util.concurrent.CompletableFuture.completedFuture(null);
+                default -> null;
+            });
+        return new PlayerConnectionValidateLoginEvent(connection, Component.text("no"));
+    }
+
+    private static com.destroystokyo.paper.profile.PlayerProfile profileProxy(String name, UUID uuid) {
+        return (com.destroystokyo.paper.profile.PlayerProfile) Proxy.newProxyInstance(
+            com.destroystokyo.paper.profile.PlayerProfile.class.getClassLoader(),
+            new Class<?>[]{com.destroystokyo.paper.profile.PlayerProfile.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getName" -> name;
+                case "getId" -> uuid;
+                default -> null;
+            });
     }
 
     private static LoginListener listener(Storage storage, VerifiedSessions sessions, List<String> grants) {

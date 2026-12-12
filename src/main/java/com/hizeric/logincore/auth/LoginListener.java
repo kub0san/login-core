@@ -712,6 +712,9 @@ public final class LoginListener implements Listener {
      * cookie store works. HIGHEST preserves the old handler's late position: after
      * {@code PreAuthRestrictionListener}'s LOWEST join handler has recorded the join and scheduled
      * its (next-tick, unauthenticated-only) restore prompt, and before MONITOR join handlers.
+     * The marker branch is gated on authentication: a marker whose creating attempt never joined
+     * is stale by the time a different unauthenticated connection arrives, and must be discarded
+     * (and its orphan row deleted), never honoured as a registration.
      */
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onPlayerJoin(PlayerJoinEvent event) {
@@ -725,6 +728,17 @@ public final class LoginListener implements Listener {
         String createdToken = pendingRegistrations.remove(key);
         pendingRegistrationCreatedAt.remove(key);
         if (createdToken != null) {
+            if (!authState.isAuthenticated(player.getUniqueId())) {
+                // Stale marker: the attempt that created it disconnected before join (e.g.
+                // during configuration) and THIS join is a different, unauthenticated
+                // connection. It must not inherit the registration: no cookie (which would
+                // mint a token and replace the victim's live one) and no Register/Login
+                // events (downstream treats LoginEvent as the authenticated signal). The
+                // marker is already removed, so the sweep will never see it — delete the
+                // token-matched orphan row explicitly.
+                deleteTokenMatchedOrphan(name, createdToken);
+                return;
+            }
             storeAccountCookie(player);
             plugin.getServer().getPluginManager().callEvent(new RegisterEvent(player));
             plugin.getServer().getPluginManager().callEvent(new LoginEvent(player));
@@ -762,11 +776,21 @@ public final class LoginListener implements Listener {
         String name = null;
         UUID uuid = null;
         if (connection instanceof PlayerLoginConnection loginConnection) {
-            com.destroystokyo.paper.profile.PlayerProfile profile = loginConnection.getAuthenticatedProfile() != null
-                ? loginConnection.getAuthenticatedProfile() : loginConnection.getUnsafeProfile();
+            com.destroystokyo.paper.profile.PlayerProfile authenticated = loginConnection.getAuthenticatedProfile();
+            com.destroystokyo.paper.profile.PlayerProfile unsafe = loginConnection.getUnsafeProfile();
+            com.destroystokyo.paper.profile.PlayerProfile profile = authenticated != null ? authenticated : unsafe;
             if (profile != null) {
                 name = profile.getName();
-                uuid = profile.getId();
+            }
+            // Log out BOTH profile UUIDs this connection presented: under
+            // use-premium-uuid:false the pre-login grant is keyed by the stable UUID of the
+            // replaced profile, which may match either one rather than the authenticated
+            // (Mojang) UUID alone. Both belong to this attempt's connection, so both are safe.
+            if (authenticated != null && authenticated.getId() != null) {
+                authState.logout(authenticated.getId());
+            }
+            if (unsafe != null && unsafe.getId() != null) {
+                authState.logout(unsafe.getId());
             }
         } else if (connection instanceof PlayerConfigurationConnection configurationConnection) {
             com.destroystokyo.paper.profile.PlayerProfile profile = configurationConnection.getProfile();
@@ -795,11 +819,18 @@ public final class LoginListener implements Listener {
         }
         // This attempt created the row at pre-login; the join was rejected, so delete exactly
         // that row (token-matched) instead of orphaning the account.
-        final String rejectedName = name;
-        storage.deleteAccountIfToken(name, createdToken).whenComplete((deleted, error) -> {
+        deleteTokenMatchedOrphan(name, createdToken);
+    }
+
+    /** Deletes exactly the account row minted with {@code token}; a blank token deletes nothing. */
+    private void deleteTokenMatchedOrphan(String name, String token) {
+        if (token == null || token.isBlank()) {
+            return;
+        }
+        storage.deleteAccountIfToken(name, token).whenComplete((deleted, error) -> {
             if (error != null) {
-                plugin.getLogger().log(Level.WARNING, "Could not delete orphaned account for rejected join "
-                    + logName(rejectedName), error);
+                plugin.getLogger().log(Level.WARNING, "Could not delete orphaned account for "
+                    + logName(name), error);
             }
         });
     }
