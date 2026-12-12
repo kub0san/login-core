@@ -1,6 +1,8 @@
 package com.hizeric.logincore;
 
+import io.papermc.paper.event.connection.PlayerConnectionValidateLoginEvent;
 import org.bukkit.command.PluginCommand;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.plugin.PluginDescriptionFile;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -12,6 +14,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -58,6 +61,10 @@ class LoginCoreBootTest {
                 assertNotNull(command.getExecutor(), "executor for /" + name);
                 assertNotNull(command.getTabCompleter(), "tab completer for /" + name);
             }
+
+            LoginCore enabled = plugin;
+            assertTrue(Arrays.stream(PlayerJoinEvent.getHandlerList().getRegisteredListeners()).anyMatch(h -> h.getPlugin() == enabled), "PlayerJoinEvent handler from LoginCore");
+            assertTrue(Arrays.stream(PlayerConnectionValidateLoginEvent.getHandlerList().getRegisteredListeners()).anyMatch(h -> h.getPlugin() == enabled), "PlayerConnectionValidateLoginEvent handler from LoginCore");
 
             assertTrue(Files.isRegularFile(
                     plugin.getDataFolder().toPath().resolve("logincore.db")),

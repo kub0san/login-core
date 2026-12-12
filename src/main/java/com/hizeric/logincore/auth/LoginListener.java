@@ -762,7 +762,10 @@ public final class LoginListener implements Listener {
      * is where the profile name comes from — the marker key is built from the pre-login name and
      * address, and the connection supplies the equivalents. If neither phase type (or no name) is
      * available the marker cannot be derived and is left to
-     * {@link #sweepStalePendingRegistrations()}. A second fire is a no-op: the marker is gone.
+     * {@link #sweepStalePendingRegistrations()}. When address resolution yields no usable IP
+     * (a non-INET address with a null client address), the computed registration key cannot match
+     * the marker and orphan cleanup likewise falls back to that sweep. A second fire is a no-op:
+     * the marker is gone.
      */
     @EventHandler(priority = EventPriority.MONITOR)
     public void onConnectionValidateLogin(PlayerConnectionValidateLoginEvent event) {
