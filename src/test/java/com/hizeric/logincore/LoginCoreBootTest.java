@@ -23,10 +23,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>Why not {@code MockBukkit.load(Class)}: it ByteBuddy-subclasses the plugin class to
  * satisfy Paper's constructor classloader check, and {@code LoginCore} is {@code final}.
- * So the instance is allocation-only (the suite's {@code TestPlugin} pattern) and wired
- * through Paper's own {@code JavaPlugin.init(...)} — the same field initialization a real
- * server performs — with a temp data folder. Everything after that (config preparation,
- * storage open, command/listener registration, shutdown drain) is production code.
+ * The faithful alternative exists — drop {@code final} from {@code LoginCore} and call
+ * {@code MockBukkit.loadWith(LoginCore.class, pluginYmlStream)} (plain {@code load()} only
+ * looks for {@code paper-plugin.yml}, yielding a command-less descriptor) — but this cluster
+ * is test-only with no production changes, so that path was not taken. Instead the instance
+ * is allocation-only (the suite's {@code TestPlugin} pattern) and wired through Paper's own
+ * {@code JavaPlugin.init(...)} — the same field initialization a real server performs — with
+ * a temp data folder. Everything after that (config preparation, storage open,
+ * command/listener registration, shutdown drain) is production code.
  *
  * <p>Hermetic by the plugin's own optionality: PacketEvents and Floodgate are absent as
  * plugins, so premium/bedrock support degrade to no-ops, and {@code MojangClient}
@@ -80,8 +84,10 @@ class LoginCoreBootTest {
         }
         Path dataFolder = tempDir.resolve("LoginCore");
         Files.createDirectories(dataFolder);
-        plugin.init(null, server, description, tempDir.resolve("LoginCore.jar").toFile(),
-            dataFolder.toFile(), LoginCore.class.getClassLoader());
+        // init(loader, server, desc, dataFolder, file, classLoader): dataFolder before file,
+        // matching MockBukkit's own MockBukkitConfiguredPluginClassLoader.init call order.
+        plugin.init(null, server, description, dataFolder.toFile(),
+            tempDir.resolve("LoginCore.jar").toFile(), LoginCore.class.getClassLoader());
         server.getPluginManager().registerLoadedPlugin(plugin);
         server.getPluginManager().enablePlugin(plugin);
         return plugin;
