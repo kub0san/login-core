@@ -420,12 +420,11 @@ public final class Storage implements AutoCloseable, Db {
             return CompletableFuture.completedFuture(
                 new NameSnapshot(Optional.empty(), false, Optional.empty()));
         }
-        String normalized = normalize(name);
-        String classKey = classificationKey(name);
+        String key = classificationKey(name);
         return submit(() -> new NameSnapshot(
-            findLink(normalized),
-            hasAccount(normalized),
-            Optional.ofNullable(storedClassification(classKey))));
+            findLink(key),
+            hasAccount(key),
+            Optional.ofNullable(storedClassification(key))));
     }
 
     /** Test-only: direct link lookup for tests; production reads links via {@link #account}/{@link #nameSnapshot}. Never wire to commands, logs, or player-visible output. */
@@ -682,13 +681,22 @@ public final class Storage implements AutoCloseable, Db {
         if (name == null || name.isBlank() || token == null || token.isBlank()) {
             return CompletableFuture.completedFuture(false);
         }
+        String classKey = classificationKey(name);
         return submit(() -> {
+            boolean deleted;
             try (PreparedStatement statement = connection.prepareStatement(
                     "DELETE FROM accounts WHERE username = ? COLLATE NOCASE AND account_token = ?")) {
                 statement.setString(1, normalize(name));
                 statement.setString(2, token);
-                return statement.executeUpdate() > 0;
+                deleted = statement.executeUpdate() > 0;
             }
+            if (deleted) {
+                // Drop the now-orphaned OFFLINE classification so status of the
+                // deleted name does not keep reporting a stale classification (#10).
+                // Helper is a no-op for PREMIUM rows and for names still holding an account.
+                deleteAccountlessOfflineClassification(classKey);
+            }
+            return deleted;
         });
     }
 

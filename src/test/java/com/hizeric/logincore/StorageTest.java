@@ -1646,6 +1646,37 @@ class StorageTest {
     }
 
     @Test
+    void deletingAccountClearsStaleOfflineClassificationFromSnapshot() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("delete-token-classification.db"))) {
+            assertTrue(storage.registerOffline("Victim", "secret12").get());
+            assertTrue(storage.registerOffline("Bystander", "secret12").get());
+
+            Storage.NameSnapshot before = storage.snapshot(" Victim ").get();
+            assertTrue(before.registered(), "padded snapshot key must agree across reads (#10)");
+            assertEquals(Optional.of("OFFLINE"), before.classification());
+
+            String token = storage.authmeToken("Victim").get().orElseThrow();
+
+            assertFalse(storage.deleteAccountIfToken("Victim", "wrong-token").get());
+            assertTrue(storage.snapshot("Victim").get().registered());
+            assertEquals(Optional.of("OFFLINE"), storage.snapshot("Victim").get().classification(),
+                "a failed delete must not clear the classification");
+
+            assertTrue(storage.deleteAccountIfToken("Victim", token).get());
+
+            Storage.NameSnapshot after = storage.snapshot("Victim").get();
+            assertFalse(after.registered());
+            assertTrue(after.classification().isEmpty(),
+                "snapshot must not report a stale OFFLINE classification for a deleted account (#10)");
+            assertTrue(after.link().isEmpty());
+
+            Storage.NameSnapshot bystander = storage.snapshot("Bystander").get();
+            assertTrue(bystander.registered(), "another account's classification must stay");
+            assertEquals(Optional.of("OFFLINE"), bystander.classification());
+        }
+    }
+
+    @Test
     void bcryptExecutorUsesBoundedNamedDaemonThreads() throws Exception {
         java.util.concurrent.ThreadPoolExecutor pool = Storage.newBcryptExecutor(2);
         try {
