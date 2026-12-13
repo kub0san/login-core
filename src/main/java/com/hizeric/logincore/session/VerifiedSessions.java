@@ -25,7 +25,7 @@ public final class VerifiedSessions {
     private final ReentrantLock lock = new ReentrantLock();
 
     public boolean put(VerifiedSession session) {
-        String sessionKey = key(session.name(), session.remoteIp());
+        String sessionKey = key(session.name(), session.remoteIp(), sessionUuid(session));
         lock.lock();
         try {
             String existing = connectionByNameAndIp.get(sessionKey);
@@ -65,10 +65,61 @@ public final class VerifiedSessions {
     private Optional<VerifiedSession> find(String name, String remoteIp) {
         lock.lock();
         try {
-            return findLocked(key(name, remoteIp));
+            return findByNameAndIpLocked(name, remoteIp);
         } finally {
             lock.unlock();
         }
+    }
+
+    /** Final-profile-UUID lookup (#40): only the session verified for exactly this UUID matches. */
+    public Optional<VerifiedSession> find(String name, InetSocketAddress remoteAddress, UUID profileUuid) {
+        if (remoteAddress == null || profileUuid == null) {
+            return Optional.empty();
+        }
+        InetAddress inet = remoteAddress.getAddress();
+        String remoteIp = inet == null ? remoteAddress.getHostString() : inet.getHostAddress();
+        lock.lock();
+        try {
+            return findLocked(key(name, remoteIp, profileUuid.toString()));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public Optional<VerifiedSession> find(String name, InetAddress remoteAddress, UUID profileUuid) {
+        if (remoteAddress == null || profileUuid == null) {
+            return Optional.empty();
+        }
+        lock.lock();
+        try {
+            return findLocked(key(name, remoteAddress.getHostAddress(), profileUuid.toString()));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Legacy name@IP lookup: with the UUID now in the key, several live sessions can share
+     * name@IP (different Mojang UUIDs). Returning any of them would be a guess, so ambiguity
+     * fails closed (empty); exactly one live candidate still resolves.
+     */
+    private Optional<VerifiedSession> findByNameAndIpLocked(String name, String remoteIp) {
+        String prefix = key(name, remoteIp, "");
+        VerifiedSession found = null;
+        for (Map.Entry<String, String> alias : connectionByNameAndIp.entrySet()) {
+            if (!alias.getKey().startsWith(prefix)) {
+                continue;
+            }
+            Optional<VerifiedSession> candidate = findLocked(alias.getKey());
+            if (candidate.isEmpty()) {
+                continue;
+            }
+            if (found != null && !found.connectionId().equals(candidate.get().connectionId())) {
+                return Optional.empty();
+            }
+            found = candidate.get();
+        }
+        return Optional.ofNullable(found);
     }
 
     private Optional<VerifiedSession> findLocked(String sessionKey) {
@@ -91,7 +142,19 @@ public final class VerifiedSessions {
     public boolean hasLiveAlias(String name, String remoteIp) {
         lock.lock();
         try {
-            return findLocked(key(name, remoteIp)).isPresent();
+            return findByNameAndIpLocked(name, remoteIp).isPresent();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public boolean hasLiveAlias(String name, String remoteIp, UUID profileUuid) {
+        if (profileUuid == null) {
+            return false;
+        }
+        lock.lock();
+        try {
+            return findLocked(key(name, remoteIp, profileUuid.toString())).isPresent();
         } finally {
             lock.unlock();
         }
@@ -112,10 +175,37 @@ public final class VerifiedSessions {
         return consume(name, remoteAddress.getHostAddress());
     }
 
+    public Optional<VerifiedSession> consume(String name, InetSocketAddress remoteAddress, UUID profileUuid) {
+        if (remoteAddress == null || profileUuid == null) {
+            return Optional.empty();
+        }
+        InetAddress inet = remoteAddress.getAddress();
+        return consume(name, inet == null ? remoteAddress.getHostString() : inet.getHostAddress(),
+            profileUuid.toString());
+    }
+
+    public Optional<VerifiedSession> consume(String name, InetAddress remoteAddress, UUID profileUuid) {
+        if (remoteAddress == null || profileUuid == null) {
+            return Optional.empty();
+        }
+        return consume(name, remoteAddress.getHostAddress(), profileUuid.toString());
+    }
+
     private Optional<VerifiedSession> consume(String name, String remoteIp) {
         lock.lock();
         try {
-            Optional<VerifiedSession> session = findLocked(key(name, remoteIp));
+            Optional<VerifiedSession> session = findByNameAndIpLocked(name, remoteIp);
+            session.ifPresent(verifiedSession -> removeLocked(verifiedSession.connectionId()));
+            return session;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private Optional<VerifiedSession> consume(String name, String remoteIp, String profileUuid) {
+        lock.lock();
+        try {
+            Optional<VerifiedSession> session = findLocked(key(name, remoteIp, profileUuid));
             session.ifPresent(verifiedSession -> removeLocked(verifiedSession.connectionId()));
             return session;
         } finally {
@@ -135,7 +225,9 @@ public final class VerifiedSessions {
     private void removeLocked(String connectionId) {
         Entry removed = byConnection.remove(connectionId);
         if (removed != null) {
-            connectionByNameAndIp.remove(key(removed.session().name(), removed.session().remoteIp()), connectionId);
+            connectionByNameAndIp.remove(
+                key(removed.session().name(), removed.session().remoteIp(), sessionUuid(removed.session())),
+                connectionId);
         }
     }
 
@@ -171,14 +263,27 @@ public final class VerifiedSessions {
             if (entry.getValue().expiresAt().isBefore(now)) {
                 entries.remove();
                 VerifiedSession session = entry.getValue().session();
-                connectionByNameAndIp.remove(key(session.name(), session.remoteIp()), entry.getKey());
+                connectionByNameAndIp.remove(
+                    key(session.name(), session.remoteIp(), sessionUuid(session)), entry.getKey());
             }
         }
     }
 
-    // shortcut: name@ip cannot distinguish two simultaneous connections from the same IP; fail closed instead. Upgrade to a channel-keyed handoff if Bukkit ever exposes one.
-    private static String key(String name, String remoteIp) {
-        return name.toLowerCase(Locale.ROOT) + "@" + RateBudget.normalizeIp(remoteIp);
+    // shortcut: name@ip@uuid distinguishes simultaneous same-IP connections by their verified
+    // Mojang UUID (#40); two connections claiming the same UUID still collide fail-closed in
+    // put(). A channel-keyed handoff would be stronger if Bukkit ever exposes one.
+    private static String key(String name, String remoteIp, String profileUuid) {
+        return name.toLowerCase(Locale.ROOT) + "@" + RateBudget.normalizeIp(remoteIp)
+            + "@" + (profileUuid == null ? "" : profileUuid);
+    }
+
+    private static String sessionUuid(VerifiedSession session) {
+        if (session == null || session.mojangSession() == null
+                || session.mojangSession().status() != MojangClient.SessionStatus.VERIFIED
+                || session.mojangSession().uuid() == null) {
+            return "";
+        }
+        return session.mojangSession().uuid().toString();
     }
 
     private record Entry(VerifiedSession session, Instant expiresAt) {

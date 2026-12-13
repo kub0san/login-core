@@ -70,8 +70,9 @@ public final class LoginListener implements Listener {
     private static final long PENDING_REGISTRATION_TTL_MILLIS = 60_000L;
 
     // Registration is committed at pre-login; only an event marker survives to join/validate.
-    // Key (name@ip) -> account_token minted at row creation ("" when the seam created no row),
-    // so a rejected join can delete exactly the row this attempt created.
+    // Key (name@ip@finalProfileUuid) -> account_token minted at row creation ("" when the seam
+    // created no row), so a rejected join can delete exactly the row this attempt created and
+    // a simultaneous same-name@IP connection with a different final UUID cannot claim it (#40).
     private final Map<String, String> pendingRegistrations = new ConcurrentHashMap<>();
     private final Map<String, Long> pendingRegistrationCreatedAt = new ConcurrentHashMap<>();
     // Pre-login events whose profile UUID the LOWEST handler actually changed; consumed by the
@@ -334,6 +335,29 @@ public final class LoginListener implements Listener {
     }
 
     /**
+     * Verified-session lookup for the HIGHEST handler (#40). When the LOWEST handler switched
+     * this connection's profile to the premium UUID (use-premium-uuid on), the final profile
+     * UUID identifies the session exactly, so a same-name@IP connection that presents a
+     * different final UUID cannot find/consume it. Every other case (offline/stable-UUID
+     * modes, where the final UUID is not the Mojang UUID) keeps the name@IP lookup, which
+     * itself now fails closed when several live sessions share name@IP.
+     */
+    private Optional<VerifiedSession> findPendingSession(AsyncPlayerPreLoginEvent event, boolean profileSwitched) {
+        if (profileSwitched && usePremiumUuid && event.getUniqueId() != null) {
+            return verifiedSessions.find(event.getName(), event.getAddress(), event.getUniqueId());
+        }
+        return verifiedSessions.find(event.getName(), event.getAddress());
+    }
+
+    private void consumePendingSession(AsyncPlayerPreLoginEvent event, boolean profileSwitched) {
+        if (profileSwitched && usePremiumUuid && event.getUniqueId() != null) {
+            verifiedSessions.consume(event.getName(), event.getAddress(), event.getUniqueId());
+            return;
+        }
+        verifiedSessions.consume(event.getName(), event.getAddress());
+    }
+
+    /**
      * Auto-login paths prove identity with the handshake, so classification + link are committed
      * here before the grant. REQUIRE_PASSWORD_ONCE does not commit: the account password must be
      * verified first, and {@link #onPasswordLogin(Player)} commits only after that succeeds.
@@ -341,7 +365,7 @@ public final class LoginListener implements Listener {
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onAsyncPreLogin(AsyncPlayerPreLoginEvent event) {
         boolean profileSwitched = switchedProfiles.remove(event) != null;
-        Optional<VerifiedSession> pending = verifiedSessions.find(event.getName(), event.getAddress());
+        Optional<VerifiedSession> pending = findPendingSession(event, profileSwitched);
         if (pending.isEmpty()) {
             // Defense-in-depth (#24): Paper may evaluate its ban list against the pre-switch
             // (name-derived) UUID before the LOWEST handler replaced the profile; whether Paper
@@ -376,12 +400,12 @@ public final class LoginListener implements Listener {
         }
         VerifiedSession session = pending.get();
         if (event.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED) {
-            verifiedSessions.consume(event.getName(), event.getAddress());
+            consumePendingSession(event, profileSwitched);
             authState.logout(event.getUniqueId());
             return;
         }
         if (isBanned.test(event.getName(), event.getAddress()) || isUuidBanned(event.getUniqueId())) {
-            verifiedSessions.consume(event.getName(), event.getAddress());
+            consumePendingSession(event, profileSwitched);
             authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, "You are banned from this server.");
             return;
@@ -391,7 +415,7 @@ public final class LoginListener implements Listener {
         // squatter instead of refusing the premium newcomer, so the migration check (which
         // short-circuits the online lookup) runs first.
         if (!migrationApplies(session) && isDuplicateOnline(event)) {
-            verifiedSessions.consume(event.getName(), event.getAddress());
+            consumePendingSession(event, profileSwitched);
             authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
                 "Another player with this name is already online. Please reconnect.");
@@ -403,7 +427,7 @@ public final class LoginListener implements Listener {
             // The existing account must still exist, but no identity write is allowed before the
             // password; the session survives to the password login for the commit.
             if (!isRegistered.test(event.getName())) {
-                verifiedSessions.consume(event.getName(), event.getAddress());
+                consumePendingSession(event, profileSwitched);
                 event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
                     "Your account changed during login. Please reconnect.");
             }
@@ -411,12 +435,12 @@ public final class LoginListener implements Listener {
         }
         if (!session.autoLogin()) {
             // Fail closed: no other policy may be granted before a password is proven.
-            verifiedSessions.consume(event.getName(), event.getAddress());
+            consumePendingSession(event, profileSwitched);
             authState.logout(event.getUniqueId());
             return;
         }
         // One-shot consume on auto-login paths, before any commit or grant.
-        verifiedSessions.consume(event.getName(), event.getAddress());
+        consumePendingSession(event, profileSwitched);
 
         try {
             // Reject an already-registered name BEFORE committing identity, unless a premium
@@ -440,12 +464,11 @@ public final class LoginListener implements Listener {
             // the premium as "name already exists". All other auto-login paths keep the guard.
             boolean needsRegistration = session.shouldRegister() && result != CommitResult.MIGRATED;
             if (needsRegistration) {
-                if (isRegistered.test(event.getName())) {
-                    authState.logout(event.getUniqueId());
-                    event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
-                        "An account with this name already exists. Please reconnect or contact an administrator.");
-                    return;
-                }
+                // No isRegistered re-check after commitIdentity (#40): the pre-commit check above
+                // is the gate, and registerPlayer's unique-constrained insert is the atomic
+                // backstop. A re-check here raced the persisted identity commit — kicking on a
+                // name registered in between left the premium link committed against an account
+                // this attempt did not create.
                 if (!register.test(event.getName(), randomPassword())) {
                     plugin.getLogger().severe("Could not prepare the account for " + logName(event.getName()));
                     authState.logout(event.getUniqueId());
@@ -459,7 +482,7 @@ public final class LoginListener implements Listener {
             // Mark for events only after every step succeeded, so a failure caught below cannot
             // leave a marker that later disallows a retry as an existing account.
             if (needsRegistration) {
-                String key = registrationKey(event.getName(), event.getAddress());
+                String key = registrationKey(event.getName(), event.getAddress(), event.getUniqueId());
                 String token = "";
                 try {
                     token = await(storage.authmeToken(event.getName())).orElse("");
@@ -685,7 +708,8 @@ public final class LoginListener implements Listener {
             }
             try {
                 InetSocketAddress address = squatter.getAddress();
-                String key = registrationKey(name, address == null ? null : address.getAddress());
+                String key = registrationKey(name, address == null ? null : address.getAddress(),
+                    squatter.getUniqueId());
                 pendingRegistrations.remove(key);
                 pendingRegistrationCreatedAt.remove(key);
                 verifiedSessions.consume(name, address);
@@ -749,7 +773,8 @@ public final class LoginListener implements Listener {
         }
         String name = player.getName();
         InetSocketAddress address = player.getAddress();
-        String key = registrationKey(name, address == null ? null : address.getAddress());
+        String key = registrationKey(name, address == null ? null : address.getAddress(),
+            player.getUniqueId());
         String createdToken = pendingRegistrations.remove(key);
         pendingRegistrationCreatedAt.remove(key);
         if (createdToken != null) {
@@ -809,6 +834,8 @@ public final class LoginListener implements Listener {
             com.destroystokyo.paper.profile.PlayerProfile profile = authenticated != null ? authenticated : unsafe;
             if (profile != null) {
                 name = profile.getName();
+                // Marker key UUID (#40): the final profile this connection was switched to.
+                uuid = profile.getId();
             }
             // Log out BOTH profile UUIDs this connection presented: under
             // use-premium-uuid:false the pre-login grant is keyed by the stable UUID of the
@@ -839,7 +866,7 @@ public final class LoginListener implements Listener {
         if (ip == null && connection.getClientAddress() != null) {
             ip = connection.getClientAddress().getAddress();
         }
-        String key = registrationKey(name, ip);
+        String key = registrationKey(name, ip, uuid);
         String createdToken = pendingRegistrations.remove(key);
         pendingRegistrationCreatedAt.remove(key);
         if (createdToken == null || createdToken.isBlank()) {
@@ -941,8 +968,9 @@ public final class LoginListener implements Listener {
 
     private enum CommitResult { COMMITTED, MIGRATED, CONFLICT }
 
-    private static String registrationKey(String name, InetAddress address) {
-        return name.toLowerCase(Locale.ROOT) + "@" + (address == null ? "" : address.getHostAddress());
+    private static String registrationKey(String name, InetAddress address, UUID profileUuid) {
+        return name.toLowerCase(Locale.ROOT) + "@" + (address == null ? "" : address.getHostAddress())
+            + "@" + (profileUuid == null ? "" : profileUuid);
     }
 
     private Component message(String key) {

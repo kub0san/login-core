@@ -53,6 +53,28 @@ class VerifiedSessionTest {
     }
 
     @Test
+    void sameNameAndIpWithDifferentUuidsCoexistAndLegacyLookupFailsClosed() {
+        VerifiedSessions sessions = new VerifiedSessions();
+        UUID otherUuid = UUID.fromString("11111111-2222-3333-4444-555555555555");
+        VerifiedSession first = session("connection-a", verified());
+        VerifiedSession second = session("connection-b",
+            MojangClient.SessionResult.verified(otherUuid, "Notch"));
+
+        assertTrue(sessions.put(first));
+        assertTrue(sessions.put(second),
+            "a different Mojang UUID at the same name@IP must not collide with the live session (#40)");
+        assertEquals("connection-a", sessions.find("Notch", LOOPBACK, PREMIUM_UUID).orElseThrow().connectionId());
+        assertEquals("connection-b", sessions.find("Notch", LOOPBACK, otherUuid).orElseThrow().connectionId());
+        assertTrue(sessions.find("Notch", LOOPBACK, UUID.randomUUID()).isEmpty(),
+            "an unknown final profile UUID must not match any session");
+        assertTrue(sessions.find("Notch", LOOPBACK).isEmpty(),
+            "legacy name@IP lookup must fail closed when several live sessions are ambiguous");
+        assertEquals("connection-b", sessions.consume("Notch", LOOPBACK, otherUuid).orElseThrow().connectionId());
+        assertEquals("connection-a", sessions.find("Notch", LOOPBACK).orElseThrow().connectionId(),
+            "once the ambiguity is consumed away, the single remaining session resolves again");
+    }
+
+    @Test
     void nullRemoteIpUsesSentinelInsteadOfThrowing() {
         VerifiedSessions sessions = new VerifiedSessions();
         VerifiedSession nullIp = new VerifiedSession("connection-null", "Notch", null,
