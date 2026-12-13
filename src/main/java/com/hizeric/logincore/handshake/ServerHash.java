@@ -11,6 +11,7 @@ public final class ServerHash {
     private ServerHash() {
     }
 
+    /** Test-only: signed-hex SHA-1 of a bare username (known-vector oracle); production uses the (serverId, secret, key) overload. */
     public static String compute(String username) {
         if (username == null || username.isBlank()) {
             throw new IllegalArgumentException("username must not be blank");

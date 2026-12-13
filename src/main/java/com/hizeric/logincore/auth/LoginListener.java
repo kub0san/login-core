@@ -713,7 +713,7 @@ public final class LoginListener implements Listener {
                 pendingRegistrations.remove(key);
                 pendingRegistrationCreatedAt.remove(key);
                 verifiedSessions.consume(name, address);
-                authState.logout(squatter);
+                authState.logout(squatter.getUniqueId());
                 squatter.kick(message("account-conflict"));
                 plugin.getLogger().info("Evicted online squatter holding the name " + logName(name));
             } catch (RuntimeException ex) {

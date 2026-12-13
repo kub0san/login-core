@@ -125,7 +125,7 @@ class VerifiedSessionTest {
         assertEquals(Optional.of(first), sessions.consume("Notch", LOOPBACK));
         assertTrue(sessions.consume("Notch", LOOPBACK).isEmpty());
         assertFalse(sessions.hasLiveAlias("Notch", first.remoteIp()));
-        assertEquals(0, sessions.pendingCount());
+        assertEquals(0, sessions.size());
     }
 
     @Test

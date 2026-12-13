@@ -231,6 +231,7 @@ public final class VerifiedSessions {
         }
     }
 
+    /** Test-only: live session count, for test assertions. */
     public int size() {
         lock.lock();
         try {
@@ -239,10 +240,6 @@ public final class VerifiedSessions {
         } finally {
             lock.unlock();
         }
-    }
-
-    public int pendingCount() {
-        return size();
     }
 
     /** Periodic eviction hook; the lock keeps the two indexes consistent (see field note). */
