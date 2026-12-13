@@ -35,10 +35,12 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -72,6 +74,10 @@ public final class LoginListener implements Listener {
     // so a rejected join can delete exactly the row this attempt created.
     private final Map<String, String> pendingRegistrations = new ConcurrentHashMap<>();
     private final Map<String, Long> pendingRegistrationCreatedAt = new ConcurrentHashMap<>();
+    // Pre-login events whose profile UUID the LOWEST handler actually changed; consumed by the
+    // HIGHEST handler (entry removed there; weak keys so an event that never reaches it cannot leak).
+    private final Map<AsyncPlayerPreLoginEvent, Boolean> switchedProfiles =
+        Collections.synchronizedMap(new WeakHashMap<>());
     /** Seam for tests: resolves an online squatter; production uses Bukkit#getPlayerExact. */
     Function<String, Player> onlinePlayerLookup;
     /** Seam for tests: exact-profile creation needs a live server; production uses Paper's API. */
@@ -248,7 +254,12 @@ public final class LoginListener implements Listener {
         // Fail closed on ANY failure here: an exception escaping an event handler is logged by
         // Bukkit and login continues with Paper's original profile — the wrong UUID, silently.
         try {
+            UUID beforeSwitch = event.getUniqueId();
             resolveLoginProfile(event);
+            UUID afterSwitch = event.getUniqueId();
+            if (afterSwitch != null && !afterSwitch.equals(beforeSwitch)) {
+                switchedProfiles.put(event, Boolean.TRUE);
+            }
         } catch (RuntimeException ex) {
             plugin.getLogger().log(Level.SEVERE, "Could not resolve the login profile for "
                 + logName(event.getName()) + "; refusing login", ex);
@@ -329,8 +340,22 @@ public final class LoginListener implements Listener {
      */
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onAsyncPreLogin(AsyncPlayerPreLoginEvent event) {
+        boolean profileSwitched = switchedProfiles.remove(event) != null;
         Optional<VerifiedSession> pending = verifiedSessions.find(event.getName(), event.getAddress());
         if (pending.isEmpty()) {
+            // Defense-in-depth (#24): Paper may evaluate its ban list against the pre-switch
+            // (name-derived) UUID before the LOWEST handler replaced the profile; whether Paper
+            // re-checks the final UUID on 1.21.11 is unverified live (no local 1.21.11 server),
+            // and the verified path below already relies on this same premise. When the profile
+            // UUID was switched, re-check the final UUID here; no switch, no change (Paper's own
+            // check against the unchanged UUID stands).
+            if (profileSwitched
+                    && event.getLoginResult() == AsyncPlayerPreLoginEvent.Result.ALLOWED
+                    && isUuidBanned(event.getUniqueId())) {
+                authState.logout(event.getUniqueId());
+                event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, "You are banned from this server.");
+                return;
+            }
             // Duplicate-name refusal (always on): a different connection already holds this
             // name online. Checked before any session grant so a live holder is never doubled.
             if (isDuplicateOnline(event)) {

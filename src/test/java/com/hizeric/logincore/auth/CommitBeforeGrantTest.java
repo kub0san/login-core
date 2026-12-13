@@ -844,6 +844,96 @@ class CommitBeforeGrantTest {
         }
     }
 
+    // #24: cracked/claimed-name login (no verified session) whose stable UUID is banned must be
+    // denied after the LOWEST profile switch, not only on the verified path.
+    @Test
+    void bannedStableUuidDeniedAfterProfileSwitchWithoutVerifiedSession() throws Exception {
+        MockBukkit.mock();
+        try (Storage storage = new Storage(temporaryDirectory.resolve("switched-uuid-ban.db"))) {
+            UUID bannedStable = UUID.fromString("22222222-2222-2222-2222-222222222222");
+            storage.resolveOfflineIdentity("ClaimedName", bannedStable).get();
+            TestPlugin plugin = mockBukkitPlugin();
+            plugin.getServer().getBanList(BanList.Type.NAME)
+                .addBan(bannedStable.toString(), "test", (Date) null, "test");
+            AuthState authState = new AuthState();
+            LoginListener listener = new LoginListener(plugin, authState, storage, new VerifiedSessions(),
+                ignored -> { }, ignored -> { }, name -> false, (name, password) -> true,
+                (name, address) -> false, Runnable::run);
+            listener.profileFactory = (uuid, name) -> profileProxy(name, uuid);
+            AsyncPlayerPreLoginEvent event = event("ClaimedName", paperOfflineUuid("ClaimedName"));
+
+            listener.onAsyncPreLoginProfile(event);
+            assertEquals(bannedStable, event.getUniqueId(), "LOWEST must switch to the banned stable UUID");
+            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult(),
+                "the switch alone must not deny; the HIGHEST recheck does");
+
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, event.getLoginResult(),
+                "the final (post-switch) UUID must be ban-checked without a verified session");
+            assertFalse(authState.isAuthenticated(bannedStable));
+        } finally {
+            MockBukkit.unmock();
+        }
+    }
+
+    @Test
+    void unbannedStableUuidAllowedAfterProfileSwitchWithoutVerifiedSession() throws Exception {
+        MockBukkit.mock();
+        try (Storage storage = new Storage(temporaryDirectory.resolve("switched-uuid-ok.db"))) {
+            UUID stable = UUID.fromString("33333333-3333-3333-3333-333333333333");
+            storage.resolveOfflineIdentity("ClaimedName", stable).get();
+            TestPlugin plugin = mockBukkitPlugin();
+            AuthState authState = new AuthState();
+            LoginListener listener = new LoginListener(plugin, authState, storage, new VerifiedSessions(),
+                ignored -> { }, ignored -> { }, name -> false, (name, password) -> true,
+                (name, address) -> false, Runnable::run);
+            listener.profileFactory = (uuid, name) -> profileProxy(name, uuid);
+            AsyncPlayerPreLoginEvent event = event("ClaimedName", paperOfflineUuid("ClaimedName"));
+
+            listener.onAsyncPreLoginProfile(event);
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(stable, event.getUniqueId());
+            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult(),
+                "an unbanned switched UUID must still be allowed");
+        } finally {
+            MockBukkit.unmock();
+        }
+    }
+
+    @Test
+    void bannedUuidWithoutProfileSwitchIsLeftToPaper() throws Exception {
+        MockBukkit.mock();
+        try (Storage storage = new Storage(temporaryDirectory.resolve("unswitched-uuid-ban.db"))) {
+            UUID original = paperOfflineUuid("ClaimedName");
+            storage.resolveOfflineIdentity("ClaimedName", original).get();
+            TestPlugin plugin = mockBukkitPlugin();
+            plugin.getServer().getBanList(BanList.Type.NAME)
+                .addBan(original.toString(), "test", (Date) null, "test");
+            LoginListener listener = new LoginListener(plugin, new AuthState(), storage, new VerifiedSessions(),
+                ignored -> { }, ignored -> { }, name -> false, (name, password) -> true,
+                (name, address) -> false, Runnable::run);
+            listener.profileFactory = (uuid, name) -> profileProxy(name, uuid);
+            AsyncPlayerPreLoginEvent event = event("ClaimedName", original);
+
+            listener.onAsyncPreLoginProfile(event);
+            assertEquals(original, event.getUniqueId(), "no switch: stable UUID equals the Paper UUID");
+
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult(),
+                "without a switch the plugin must not pre-empt Paper's own ban check");
+        } finally {
+            MockBukkit.unmock();
+        }
+    }
+
+    private static UUID paperOfflineUuid(String name) {
+        return UUID.nameUUIDFromBytes(
+            ("OfflinePlayer:" + name).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
     @Test
     void failedGrantAfterRegistrationLeavesNoEventMarker() throws Exception {
         try (Storage storage = new Storage(temporaryDirectory.resolve("grant-throws-registration.db"))) {
