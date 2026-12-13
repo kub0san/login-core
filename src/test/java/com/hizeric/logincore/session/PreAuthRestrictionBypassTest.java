@@ -98,6 +98,11 @@ class PreAuthRestrictionBypassTest {
     }
 
     @Test
+    void practiceBotCanUseEveryActionWithoutAuthenticating() {
+        assertAllHandlersCancelled(player("PracticeBot", true), false);
+    }
+
+    @Test
     void onlyAllowlistedCommandsPassPreAuth() {
         Player restricted = player("RestrictedGuy");
         for (String message : List.of("/login secret", "/register secret secret",
@@ -231,10 +236,15 @@ class PreAuthRestrictionBypassTest {
     }
 
     private static Player player(String name) {
+        return player(name, false);
+    }
+
+    private static Player player(String name, boolean practiceBot) {
         return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
             (self, method, args) -> switch (method.getName()) {
                 case "getName" -> name;
                 case "getUniqueId" -> TestUuids.of(name);
+                case "hasMetadata" -> practiceBot && "pvpcore_practice_bot".equals(args[0]);
                 case "isOnline" -> Boolean.TRUE;
                 case "getServer" -> server();
                 case "sendMessage", "kick", "kickPlayer" -> null;
