@@ -43,6 +43,7 @@ public final class MojangClient {
     private final RateBudget rateBudget;
     private final RateBudget sessionBudget;
     private final Duration leaderTimeout;
+    private final Duration requestTimeout;
     private final LongAdder lookupCalls = new LongAdder();
     private final LongAdder cacheHits = new LongAdder();
     private final LongAdder httpRequests = new LongAdder();
@@ -93,6 +94,14 @@ public final class MojangClient {
     public MojangClient(HttpClient httpClient, String primaryLookupUrl, String fallbackLookupUrl, String sessionUrl,
                         LookupCache lookupCache, RateBudget rateBudget, RateBudget sessionBudget,
                         Duration leaderTimeout) {
+        this(httpClient, primaryLookupUrl, fallbackLookupUrl, sessionUrl, lookupCache, rateBudget, sessionBudget,
+            leaderTimeout, DEFAULT_REQUEST_TIMEOUT);
+    }
+
+    /** Full constructor; {@code requestTimeout} is a test seam so timeout paths need no multi-second sleeps. */
+    public MojangClient(HttpClient httpClient, String primaryLookupUrl, String fallbackLookupUrl, String sessionUrl,
+                        LookupCache lookupCache, RateBudget rateBudget, RateBudget sessionBudget,
+                        Duration leaderTimeout, Duration requestTimeout) {
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient");
         this.primaryLookupUrl = Objects.requireNonNull(primaryLookupUrl, "primaryLookupUrl");
         this.fallbackLookupUrl = fallbackLookupUrl;
@@ -101,6 +110,7 @@ public final class MojangClient {
         this.rateBudget = Objects.requireNonNull(rateBudget, "rateBudget");
         this.sessionBudget = Objects.requireNonNull(sessionBudget, "sessionBudget");
         this.leaderTimeout = leaderTimeout == null ? DEFAULT_LEADER_TIMEOUT : leaderTimeout;
+        this.requestTimeout = requestTimeout == null ? DEFAULT_REQUEST_TIMEOUT : requestTimeout;
     }
 
     public LookupResult lookupName(String inputName) {
@@ -255,7 +265,7 @@ public final class MojangClient {
         HttpRequest request;
         try {
             request = HttpRequest.newBuilder(URI.create(url))
-                .timeout(DEFAULT_REQUEST_TIMEOUT)
+                .timeout(requestTimeout)
                 .GET()
                 .build();
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
@@ -301,7 +311,7 @@ public final class MojangClient {
         String resolvedUrl = template.formatted(encodePath(normalizedName));
         try {
             HttpRequest request = HttpRequest.newBuilder(URI.create(resolvedUrl))
-                .timeout(DEFAULT_REQUEST_TIMEOUT)
+                .timeout(requestTimeout)
                 .GET()
                 .build();
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());

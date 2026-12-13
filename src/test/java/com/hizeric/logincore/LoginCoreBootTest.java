@@ -76,6 +76,14 @@ class LoginCoreBootTest {
             if (plugin != null && plugin.isEnabled()) {
                 // Runs the real onDisable drain (pools, pearl persistence, storage close).
                 server.getPluginManager().disablePlugin(plugin);
+                // The drain is observable, not just exercised: listeners are unregistered
+                // and both worker pools have terminated (onDisable awaits them) by return.
+                LoginCore disabled = plugin;
+                assertTrue(Arrays.stream(PlayerJoinEvent.getHandlerList().getRegisteredListeners())
+                        .noneMatch(h -> h.getPlugin() == disabled),
+                    "disablePlugin must unregister the plugin's listeners");
+                assertTrue(poolTerminated(disabled, "workers"), "onDisable must drain the workers pool");
+                assertTrue(poolTerminated(disabled, "bcryptWorkers"), "onDisable must drain the bcrypt pool");
             }
             MockBukkit.unmock();
         }
@@ -98,6 +106,13 @@ class LoginCoreBootTest {
         server.getPluginManager().registerLoadedPlugin(plugin);
         server.getPluginManager().enablePlugin(plugin);
         return plugin;
+    }
+
+    private static boolean poolTerminated(LoginCore plugin, String fieldName) throws Exception {
+        Field field = LoginCore.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        Object pool = field.get(plugin);
+        return pool instanceof java.util.concurrent.ExecutorService executor && executor.isTerminated();
     }
 
     /** Allocates without the constructor (Paper requires a plugin classloader there); see class javadoc. */

@@ -33,6 +33,16 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+/**
+ * Remaining real-time sleeps in this class, and why each is still needed (issue #33):
+ * the 100 ms handler delay in {@code concurrentNameLookupsShareOneHttpRequestAndThenHitCache}
+ * widens the single-flight window so 12 callers overlap — shortening it risks parallel
+ * requests on a loaded CI box; the 1.5 s wait in {@code retryAfterHeaderSetsBackoff...}
+ * must outlast the client's integral-seconds {@code Retry-After: 1} backoff (a Clock seam
+ * in MojangClient could remove it, but that refactor is larger than the remaining ~1.5 s).
+ * The per-request timeout path no longer sleeps 6 s: it uses the injected
+ * {@code requestTimeout} seam (250 ms) against a 1 s handler delay.
+ */
 public class MojangClientTest {
 
     private final List<HttpServer> servers = new ArrayList<>();
@@ -107,9 +117,9 @@ public class MojangClientTest {
     void lookupNameTimeoutIsUnknownAndNeverOffline() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
         server.createContext("/lookup", exchange -> {
-            // 6s exceeds MojangClient's 5s per-request timeout, forcing the IOException-to-UNKNOWN path.
+            // 1s exceeds the injected 250ms per-request timeout below, forcing the IOException-to-UNKNOWN path.
             try {
-                Thread.sleep(6000);
+                Thread.sleep(1000);
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
             }
@@ -131,8 +141,12 @@ public class MojangClientTest {
                     .build(),
                 "http://localhost:" + server.getAddress().getPort() + "/lookup/%s",
                 null,
+                "https://session.invalid/hasJoined",
                 new LookupCache(),
-                new RateBudget(100, Duration.ofMinutes(10), 10, Duration.ofMinutes(1)));
+                new RateBudget(100, Duration.ofMinutes(10), 10, Duration.ofMinutes(1)),
+                new RateBudget(100, Duration.ofMinutes(10), 10, Duration.ofMinutes(1)),
+                Duration.ofSeconds(10),
+                Duration.ofMillis(250));
 
             LookupResult result = client.lookupName("TimeoutGuy", "127.0.0.1");
 
