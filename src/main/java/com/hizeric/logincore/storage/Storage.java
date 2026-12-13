@@ -19,8 +19,10 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -327,6 +329,9 @@ public final class Storage implements AutoCloseable, Db {
                             statement.executeUpdate(
                                 "ALTER TABLE accounts ADD COLUMN realname VARCHAR(255) NOT NULL DEFAULT 'Player'");
                         }
+                        if (!accountColumns.contains("premiumUUID")) {
+                            statement.executeUpdate("ALTER TABLE accounts ADD COLUMN premiumUUID VARCHAR(36)");
+                        }
                         // v7: persistent login sessions (hash-only tokens; see SessionStore).
                         statement.executeUpdate("""
                             CREATE TABLE IF NOT EXISTS login_sessions (
@@ -346,11 +351,15 @@ public final class Storage implements AutoCloseable, Db {
                             CREATE INDEX IF NOT EXISTS idx_sessions_account
                             ON login_sessions(account_name_lower)
                             """);
+                        // Legacy premiumUUID identities import BEFORE the offline backfill, so
+                        // imported accounts are classified PREMIUM and never get an offline identity (#17).
+                        int premiumImported = importPremiumUuids();
                         int identitiesBackfilled = backfillOfflineIdentities();
                         LOGGER.info("login-core storage migration complete: "
                             + countRows("evicted_accounts") + " archived account(s), "
                             + countRows("restore_tokens") + " restore token(s), "
                             + countRows("login_sessions") + " login session(s), "
+                            + premiumImported + " legacy premiumUUID identities imported, "
                             + identitiesBackfilled + " offline identity(ies) backfilled");
                         // Stamped last, inside the same transaction, so a partial migration is never marked done.
                         statement.execute("PRAGMA user_version = " + CURRENT_SCHEMA_VERSION);
@@ -948,6 +957,99 @@ public final class Storage implements AutoCloseable, Db {
         return UUID.nameUUIDFromBytes(("OfflinePlayer:" + basisName).getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
+    /**
+     * Imports legacy AuthMe {@code premiumUUID} identities once, inside the migration
+     * transaction (#17): each valid, non-conflicting row gets a PREMIUM classification and a
+     * link, so the offline backfill below never hands a (formerly) premium name to a cracked
+     * client. Malformed or conflicting rows are skipped with a WARNING naming the account —
+     * never silently dropped — and any row carrying a premiumUUID is excluded from the
+     * offline backfill either way, so a skipped premium name cannot become OFFLINE here.
+     */
+    private int importPremiumUuids() throws SQLException {
+        Map<String, String> uuidByName = new HashMap<>();
+        Map<String, String> nameByUuid = new HashMap<>();
+        try (PreparedStatement statement = connection.prepareStatement(
+                 "SELECT name_lower, mojang_uuid FROM links");
+             ResultSet result = statement.executeQuery()) {
+            while (result.next()) {
+                String name = result.getString(1).trim().toLowerCase(Locale.ROOT);
+                String uuid = result.getString(2).trim().toLowerCase(Locale.ROOT);
+                uuidByName.put(name, uuid);
+                nameByUuid.put(uuid, name);
+            }
+        }
+        List<String[]> legacyPremiums = new ArrayList<>();
+        try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT username, premiumUUID FROM accounts
+                WHERE premiumUUID IS NOT NULL AND TRIM(premiumUUID) <> ''
+                ORDER BY id
+                """);
+             ResultSet result = statement.executeQuery()) {
+            while (result.next()) {
+                legacyPremiums.add(new String[]{result.getString(1), result.getString(2)});
+            }
+        }
+        int imported = 0;
+        int skipped = 0;
+        for (String[] row : legacyPremiums) {
+            String username = row[0];
+            String rawUuid = row[1];
+            String name = username == null ? "" : username.trim().toLowerCase(Locale.ROOT);
+            String reason = null;
+            UUID parsed = null;
+            if (name.isBlank()) {
+                reason = "blank account name";
+            } else {
+                try {
+                    parsed = UUID.fromString(rawUuid.trim());
+                } catch (IllegalArgumentException ex) {
+                    reason = "malformed premiumUUID";
+                }
+            }
+            String uuid = parsed == null ? null : parsed.toString();
+            String classification = reason == null ? storedClassification(name) : null;
+            if (reason == null && classification != null && !"PREMIUM".equals(classification)) {
+                reason = "already classified " + classification;
+            } else if (reason == null && nameByUuid.containsKey(uuid) && !name.equals(nameByUuid.get(uuid))) {
+                reason = "premiumUUID already linked to '" + nameByUuid.get(uuid) + "'";
+            } else if (reason == null && uuidByName.containsKey(name) && !uuid.equals(uuidByName.get(name))) {
+                reason = "name already linked to a different premium UUID";
+            }
+            if (reason != null) {
+                skipped++;
+                LOGGER.log(Level.WARNING, "Skipping legacy premiumUUID import for account '"
+                    + username + "' (premiumUUID=" + rawUuid + "): " + reason
+                    + ". The account is NOT classified PREMIUM and got no offline identity; "
+                    + "resolve the conflict manually before this name can be trusted.");
+                continue;
+            }
+            if (!writeLink(name, uuid, username, "AUTHME_IMPORT")) {
+                skipped++;
+                LOGGER.log(Level.WARNING, "Skipping legacy premiumUUID import for account '"
+                    + username + "' (premiumUUID=" + rawUuid + "): link write conflict"
+                    + ". The account is NOT classified PREMIUM and got no offline identity; "
+                    + "resolve the conflict manually before this name can be trusted.");
+                continue;
+            }
+            insertClassification(name, "PREMIUM");
+            // A premium account must never carry an offline identity (one backfilled by an
+            // earlier migration before this import existed); drop any stale row (#17).
+            try (PreparedStatement delete = connection.prepareStatement(
+                    "DELETE FROM offline_player_identities WHERE current_name_lower = ?")) {
+                delete.setString(1, name);
+                delete.executeUpdate();
+            }
+            uuidByName.put(name, uuid);
+            nameByUuid.put(uuid, name);
+            imported++;
+        }
+        if (skipped > 0) {
+            LOGGER.log(Level.WARNING, "Legacy premiumUUID import skipped " + skipped
+                + " account(s); see warnings above.");
+        }
+        return imported;
+    }
+
     /** One INSERT OR IGNORE per pre-existing offline account lacking an identity row. Runs inside the migration transaction. */
     private int backfillOfflineIdentities() throws SQLException {
         List<String[]> candidates = new ArrayList<>();
@@ -956,6 +1058,7 @@ public final class Storage implements AutoCloseable, Db {
             WHERE NOT EXISTS (SELECT 1 FROM links l WHERE l.name_lower = lower(a.username))
               AND COALESCE((SELECT classification FROM account_classification c
                             WHERE c.name_lower = lower(a.username)), 'OFFLINE') <> 'PREMIUM'
+              AND (a.premiumUUID IS NULL OR TRIM(a.premiumUUID) = '')
               AND NOT EXISTS (SELECT 1 FROM offline_player_identities i
                               WHERE i.current_name_lower = lower(a.username))
             """);

@@ -1188,6 +1188,59 @@ class StorageTest {
     }
 
     @Test
+    void v5MigrationImportsPremiumUuidAndSkipsOfflineBackfillForIt() throws Exception {
+        Path database = temporaryDirectory.resolve("v5-premium-uuid.db");
+        try (Connection connection = open(database); Statement statement = connection.createStatement()) {
+            statement.executeUpdate("""
+                CREATE TABLE authme (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username VARCHAR(255) NOT NULL UNIQUE,
+                    password VARCHAR(255) NOT NULL,
+                    regdate BIGINT NOT NULL,
+                    realname VARCHAR(255) NOT NULL DEFAULT 'Player',
+                    premiumUUID VARCHAR(36),
+                    playerUUID VARCHAR(36),
+                    account_token VARCHAR(36)
+                )
+                """);
+            statement.executeUpdate("INSERT INTO authme (username, password, regdate, realname, premiumUUID) "
+                + "VALUES ('Veteran', 'veteran-hash', 42, 'Veteran', '" + UUID + "')");
+            statement.executeUpdate("INSERT INTO authme (username, password, regdate, realname) "
+                + "VALUES ('Cracked', 'cracked-hash', 42, 'Cracked')");
+            // Same premiumUUID as Veteran: conflict, must be skipped loudly, never OFFLINE.
+            statement.executeUpdate("INSERT INTO authme (username, password, regdate, realname, premiumUUID) "
+                + "VALUES ('Dupe', 'dupe-hash', 42, 'Dupe', '" + UUID + "')");
+            statement.executeUpdate("INSERT INTO authme (username, password, regdate, realname, premiumUUID) "
+                + "VALUES ('Broken', 'broken-hash', 42, 'Broken', 'not-a-uuid')");
+            statement.execute("PRAGMA user_version = 5");
+        }
+
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            assertEquals(7, userVersion(database));
+            assertEquals(java.util.Optional.of("PREMIUM"), storage.classification("veteran").get());
+            Storage.Link link = storage.link("VETERAN").get().orElseThrow();
+            assertEquals(UUID, link.mojangUuid());
+            assertEquals("Veteran", link.canonicalName());
+            assertEquals("AUTHME_IMPORT", link.source());
+            assertEquals(0, countMatching(connection,
+                "SELECT COUNT(*) FROM offline_player_identities WHERE current_name_lower = 'veteran'"),
+                "a premiumUUID account must never get an offline identity");
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM offline_player_identities WHERE current_name_lower = 'cracked'"),
+                "a plain legacy account still gets its offline identity backfilled");
+            for (String skipped : new String[]{"dupe", "broken"}) {
+                assertTrue(storage.classification(skipped).get().isEmpty(),
+                    skipped + " must not be classified");
+                assertTrue(storage.link(skipped).get().isEmpty(),
+                    skipped + " must not be linked");
+                assertEquals(0, countMatching(connection,
+                    "SELECT COUNT(*) FROM offline_player_identities WHERE current_name_lower = '" + skipped + "'"),
+                    skipped + " must not be backfilled as OFFLINE");
+            }
+        }
+    }
+
+    @Test
     void v6DatabaseGainsLoginSessionsTableAtVersion7() throws Exception {
         Path database = temporaryDirectory.resolve("v6-to-v7.db");
         try (Storage storage = new Storage(database)) {
