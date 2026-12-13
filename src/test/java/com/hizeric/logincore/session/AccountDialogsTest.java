@@ -57,12 +57,18 @@ class AccountDialogsTest {
     }
 
     /**
-     * Retained for real Paper runtimes that register the dialog provider service (MockBukkit
-     * does not): builds both dialogs when {@link AccountDialogs#canBuild()} is true.
+     * Retained for real Paper runtimes that register the dialog provider service. On this
+     * stack it cannot execute: MockBukkit registers no {@code DialogInstancesProvider}, and
+     * calling a builder without one throws {@code NoSuchElementException} from ServiceLoader
+     * (verified directly against this test stack, issue #33) — the executing half of the
+     * contract is {@link #gatesDegradeSafelyWithoutProviderService()}. A fake provider would
+     * need full builder implementations, which is disproportionate; drop this test when the
+     * provider becomes available in tests.
      */
     @Test
     void buildsBothDialogsWhenProviderPresent() {
-        assumeTrue(AccountDialogs.canBuild(), "Dialog provider is installed only on a running Paper server");
+        assumeTrue(AccountDialogs.canBuild(),
+            "skipped on MockBukkit: no DialogInstancesProvider service is registered (ServiceLoader stays empty)");
         assertNotNull(AccountDialogs.buildRegisterDialog());
         assertNotNull(AccountDialogs.buildLoginDialog());
     }

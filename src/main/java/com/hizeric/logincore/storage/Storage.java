@@ -19,8 +19,10 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -186,6 +188,49 @@ public final class Storage implements AutoCloseable, Db {
                                 playerUUID VARCHAR(36)
                             )
                             """);
+                        // Pre-existing legacy tables keep their old shape: CREATE IF NOT EXISTS
+                        // above never alters them, so add any missing accounts column (#20).
+                        // Definitions mirror the fresh schema, minus what ADD COLUMN cannot
+                        // carry: UNIQUE (username) is dropped, NOT NULL gains a default, and
+                        // id is omitted (a PRIMARY KEY cannot be added; AuthMe tables have one).
+                        Map<String, String> accountColumnTypes = new java.util.LinkedHashMap<>();
+                        accountColumnTypes.put("username", "VARCHAR(255) NOT NULL DEFAULT ''");
+                        accountColumnTypes.put("password", "VARCHAR(255) NOT NULL DEFAULT ''");
+                        accountColumnTypes.put("totp", "VARCHAR(16)");
+                        accountColumnTypes.put("ip", "VARCHAR(40)");
+                        accountColumnTypes.put("lastlogin", "BIGINT");
+                        accountColumnTypes.put("regdate", "BIGINT NOT NULL DEFAULT 0");
+                        accountColumnTypes.put("regip", "VARCHAR(40)");
+                        accountColumnTypes.put("x", "DOUBLE NOT NULL DEFAULT '0.0'");
+                        accountColumnTypes.put("y", "DOUBLE NOT NULL DEFAULT '0.0'");
+                        accountColumnTypes.put("z", "DOUBLE NOT NULL DEFAULT '0.0'");
+                        accountColumnTypes.put("world", "VARCHAR(255) NOT NULL DEFAULT 'world'");
+                        accountColumnTypes.put("yaw", "FLOAT");
+                        accountColumnTypes.put("pitch", "FLOAT");
+                        accountColumnTypes.put("email", "VARCHAR(255)");
+                        accountColumnTypes.put("isLogged", "INT DEFAULT '0'");
+                        accountColumnTypes.put("realname", "VARCHAR(255) NOT NULL DEFAULT 'Player'");
+                        accountColumnTypes.put("salt", "VARCHAR(255)");
+                        accountColumnTypes.put("hasSession", "INT NOT NULL DEFAULT '0'");
+                        accountColumnTypes.put("premiumUUID", "VARCHAR(36)");
+                        accountColumnTypes.put("playerUUID", "VARCHAR(36)");
+                        accountColumnTypes.put("account_token", "VARCHAR(36)");
+                        java.util.Set<String> existingAccountColumns = new java.util.HashSet<>();
+                        try (ResultSet result = statement.executeQuery("PRAGMA table_info(accounts)")) {
+                            while (result.next()) {
+                                existingAccountColumns.add(
+                                    result.getString("name").toLowerCase(Locale.ROOT));
+                            }
+                        }
+                        for (Map.Entry<String, String> column : accountColumnTypes.entrySet()) {
+                            if (!existingAccountColumns.contains(column.getKey().toLowerCase(Locale.ROOT))) {
+                                statement.executeUpdate("ALTER TABLE accounts ADD COLUMN "
+                                    + column.getKey() + " " + column.getValue());
+                            }
+                        }
+                        // Case-insensitive reads over the binary-UNIQUE username column make
+                        // Alice/ALICE duplicates nondeterministic; refuse to start (#20).
+                        rejectCaseVariantDuplicateUsernames();
 
                         // v6: stable offline identities.
                         statement.executeUpdate("""
@@ -255,18 +300,7 @@ public final class Storage implements AutoCloseable, Db {
                             END
                             """);
                         // v3: stable account token on accounts + archive for evicted cracked accounts.
-                        boolean hasAccountToken = false;
-                        try (ResultSet result = statement.executeQuery("PRAGMA table_info(accounts)")) {
-                            while (result.next()) {
-                                if ("account_token".equals(result.getString("name"))) {
-                                    hasAccountToken = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!hasAccountToken) {
-                            statement.executeUpdate("ALTER TABLE accounts ADD COLUMN account_token VARCHAR(36)");
-                        }
+                        // (account_token itself is added by the column upgrade above.)
                         List<Long> missingTokens = new ArrayList<>();
                         try (ResultSet result = statement.executeQuery(
                             "SELECT id FROM accounts WHERE account_token IS NULL")) {
@@ -313,20 +347,8 @@ public final class Storage implements AutoCloseable, Db {
                         // player who renamed before v6 can still /claim. Premium accounts (a
                         // link row, or PREMIUM classification) are excluded: their playerUUID
                         // column may hold a Mojang UUID and they must never get an offline identity.
-                        // Very old legacy tables may lack the columns the backfill reads.
-                        java.util.Set<String> accountColumns = new java.util.HashSet<>();
-                        try (ResultSet result = statement.executeQuery("PRAGMA table_info(accounts)")) {
-                            while (result.next()) {
-                                accountColumns.add(result.getString("name"));
-                            }
-                        }
-                        if (!accountColumns.contains("playerUUID")) {
-                            statement.executeUpdate("ALTER TABLE accounts ADD COLUMN playerUUID VARCHAR(36)");
-                        }
-                        if (!accountColumns.contains("realname")) {
-                            statement.executeUpdate(
-                                "ALTER TABLE accounts ADD COLUMN realname VARCHAR(255) NOT NULL DEFAULT 'Player'");
-                        }
+                        // Very old legacy tables may lack the columns the backfill reads;
+                        // the column upgrade above has already added any that were missing.
                         // v7: persistent login sessions (hash-only tokens; see SessionStore).
                         statement.executeUpdate("""
                             CREATE TABLE IF NOT EXISTS login_sessions (
@@ -346,11 +368,15 @@ public final class Storage implements AutoCloseable, Db {
                             CREATE INDEX IF NOT EXISTS idx_sessions_account
                             ON login_sessions(account_name_lower)
                             """);
+                        // Legacy premiumUUID identities import BEFORE the offline backfill, so
+                        // imported accounts are classified PREMIUM and never get an offline identity (#17).
+                        int premiumImported = importPremiumUuids();
                         int identitiesBackfilled = backfillOfflineIdentities();
                         LOGGER.info("login-core storage migration complete: "
                             + countRows("evicted_accounts") + " archived account(s), "
                             + countRows("restore_tokens") + " restore token(s), "
                             + countRows("login_sessions") + " login session(s), "
+                            + premiumImported + " legacy premiumUUID identities imported, "
                             + identitiesBackfilled + " offline identity(ies) backfilled");
                         // Stamped last, inside the same transaction, so a partial migration is never marked done.
                         statement.execute("PRAGMA user_version = " + CURRENT_SCHEMA_VERSION);
@@ -365,6 +391,11 @@ public final class Storage implements AutoCloseable, Db {
                     } finally {
                         connection.setAutoCommit(autoCommit);
                     }
+                }
+                if (!needsMigration) {
+                    // A database stamped by an older build may already carry case-variant
+                    // duplicates the migration check never saw; startup still refuses (#20).
+                    rejectCaseVariantDuplicateUsernames();
                 }
                 // Additive indexes are created unconditionally, outside the migration block:
                 // a database already at v7 never re-runs it, and existing production
@@ -411,12 +442,11 @@ public final class Storage implements AutoCloseable, Db {
             return CompletableFuture.completedFuture(
                 new NameSnapshot(Optional.empty(), false, Optional.empty()));
         }
-        String normalized = normalize(name);
-        String classKey = classificationKey(name);
+        String key = classificationKey(name);
         return submit(() -> new NameSnapshot(
-            findLink(normalized),
-            hasAccount(normalized),
-            Optional.ofNullable(storedClassification(classKey))));
+            findLink(key),
+            hasAccount(key),
+            Optional.ofNullable(storedClassification(key))));
     }
 
     /** Test-only: direct link lookup for tests; production reads links via {@link #account}/{@link #nameSnapshot}. Never wire to commands, logs, or player-visible output. */
@@ -673,13 +703,22 @@ public final class Storage implements AutoCloseable, Db {
         if (name == null || name.isBlank() || token == null || token.isBlank()) {
             return CompletableFuture.completedFuture(false);
         }
+        String classKey = classificationKey(name);
         return submit(() -> {
+            boolean deleted;
             try (PreparedStatement statement = connection.prepareStatement(
                     "DELETE FROM accounts WHERE username = ? COLLATE NOCASE AND account_token = ?")) {
                 statement.setString(1, normalize(name));
                 statement.setString(2, token);
-                return statement.executeUpdate() > 0;
+                deleted = statement.executeUpdate() > 0;
             }
+            if (deleted) {
+                // Drop the now-orphaned OFFLINE classification so status of the
+                // deleted name does not keep reporting a stale classification (#10).
+                // Helper is a no-op for PREMIUM rows and for names still holding an account.
+                deleteAccountlessOfflineClassification(classKey);
+            }
+            return deleted;
         });
     }
 
@@ -948,6 +987,138 @@ public final class Storage implements AutoCloseable, Db {
         return UUID.nameUUIDFromBytes(("OfflinePlayer:" + basisName).getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
+    /**
+     * Fails startup when {@code lower(username)} groups hold more than one accounts row
+     * (#20): reads are case-insensitive, so Alice/ALICE would resolve nondeterministically
+     * and the v6 backfill would pick an arbitrary winner. Mirrors the duplicate-UUID refusal.
+     */
+    private void rejectCaseVariantDuplicateUsernames() throws SQLException {
+        List<String> duplicateNames = new ArrayList<>();
+        try (PreparedStatement groups = connection.prepareStatement("""
+                SELECT lower(username) FROM accounts
+                WHERE username IS NOT NULL
+                GROUP BY lower(username) HAVING COUNT(*) > 1
+                ORDER BY lower(username)
+                """);
+             ResultSet result = groups.executeQuery()) {
+            while (result.next()) {
+                duplicateNames.add(result.getString(1));
+            }
+        }
+        if (duplicateNames.isEmpty()) {
+            return;
+        }
+        List<String> details = new ArrayList<>();
+        try (PreparedStatement variants = connection.prepareStatement(
+                 "SELECT username FROM accounts WHERE lower(username) = ? ORDER BY username")) {
+            for (String name : duplicateNames) {
+                variants.setString(1, name);
+                List<String> group = new ArrayList<>();
+                try (ResultSet result = variants.executeQuery()) {
+                    while (result.next()) {
+                        group.add(result.getString(1));
+                    }
+                }
+                details.add(name + ": " + group);
+            }
+        }
+        throw new SQLException("Case-variant duplicate account username(s) in accounts: " + details
+            + ". Resolve them before starting login-core");
+    }
+
+    /**
+     * Imports legacy AuthMe {@code premiumUUID} identities once, inside the migration
+     * transaction (#17): each valid, non-conflicting row gets a PREMIUM classification and a
+     * link, so the offline backfill below never hands a (formerly) premium name to a cracked
+     * client. Malformed or conflicting rows are skipped with a WARNING naming the account —
+     * never silently dropped — and any row carrying a premiumUUID is excluded from the
+     * offline backfill either way, so a skipped premium name cannot become OFFLINE here.
+     */
+    private int importPremiumUuids() throws SQLException {
+        Map<String, String> uuidByName = new HashMap<>();
+        Map<String, String> nameByUuid = new HashMap<>();
+        try (PreparedStatement statement = connection.prepareStatement(
+                 "SELECT name_lower, mojang_uuid FROM links");
+             ResultSet result = statement.executeQuery()) {
+            while (result.next()) {
+                String name = result.getString(1).trim().toLowerCase(Locale.ROOT);
+                String uuid = result.getString(2).trim().toLowerCase(Locale.ROOT);
+                uuidByName.put(name, uuid);
+                nameByUuid.put(uuid, name);
+            }
+        }
+        List<String[]> legacyPremiums = new ArrayList<>();
+        try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT username, premiumUUID FROM accounts
+                WHERE premiumUUID IS NOT NULL AND TRIM(premiumUUID) <> ''
+                ORDER BY id
+                """);
+             ResultSet result = statement.executeQuery()) {
+            while (result.next()) {
+                legacyPremiums.add(new String[]{result.getString(1), result.getString(2)});
+            }
+        }
+        int imported = 0;
+        int skipped = 0;
+        for (String[] row : legacyPremiums) {
+            String username = row[0];
+            String rawUuid = row[1];
+            String name = username == null ? "" : username.trim().toLowerCase(Locale.ROOT);
+            String reason = null;
+            UUID parsed = null;
+            if (name.isBlank()) {
+                reason = "blank account name";
+            } else {
+                try {
+                    parsed = UUID.fromString(rawUuid.trim());
+                } catch (IllegalArgumentException ex) {
+                    reason = "malformed premiumUUID";
+                }
+            }
+            String uuid = parsed == null ? null : parsed.toString();
+            String classification = reason == null ? storedClassification(name) : null;
+            if (reason == null && classification != null && !"PREMIUM".equals(classification)) {
+                reason = "already classified " + classification;
+            } else if (reason == null && nameByUuid.containsKey(uuid) && !name.equals(nameByUuid.get(uuid))) {
+                reason = "premiumUUID already linked to '" + nameByUuid.get(uuid) + "'";
+            } else if (reason == null && uuidByName.containsKey(name) && !uuid.equals(uuidByName.get(name))) {
+                reason = "name already linked to a different premium UUID";
+            }
+            if (reason != null) {
+                skipped++;
+                LOGGER.log(Level.WARNING, "Skipping legacy premiumUUID import for account '"
+                    + username + "' (premiumUUID=" + rawUuid + "): " + reason
+                    + ". The account is NOT classified PREMIUM and got no offline identity; "
+                    + "resolve the conflict manually before this name can be trusted.");
+                continue;
+            }
+            if (!writeLink(name, uuid, username, "AUTHME_IMPORT")) {
+                skipped++;
+                LOGGER.log(Level.WARNING, "Skipping legacy premiumUUID import for account '"
+                    + username + "' (premiumUUID=" + rawUuid + "): link write conflict"
+                    + ". The account is NOT classified PREMIUM and got no offline identity; "
+                    + "resolve the conflict manually before this name can be trusted.");
+                continue;
+            }
+            insertClassification(name, "PREMIUM");
+            // A premium account must never carry an offline identity (one backfilled by an
+            // earlier migration before this import existed); drop any stale row (#17).
+            try (PreparedStatement delete = connection.prepareStatement(
+                    "DELETE FROM offline_player_identities WHERE current_name_lower = ?")) {
+                delete.setString(1, name);
+                delete.executeUpdate();
+            }
+            uuidByName.put(name, uuid);
+            nameByUuid.put(uuid, name);
+            imported++;
+        }
+        if (skipped > 0) {
+            LOGGER.log(Level.WARNING, "Legacy premiumUUID import skipped " + skipped
+                + " account(s); see warnings above.");
+        }
+        return imported;
+    }
+
     /** One INSERT OR IGNORE per pre-existing offline account lacking an identity row. Runs inside the migration transaction. */
     private int backfillOfflineIdentities() throws SQLException {
         List<String[]> candidates = new ArrayList<>();
@@ -956,6 +1127,7 @@ public final class Storage implements AutoCloseable, Db {
             WHERE NOT EXISTS (SELECT 1 FROM links l WHERE l.name_lower = lower(a.username))
               AND COALESCE((SELECT classification FROM account_classification c
                             WHERE c.name_lower = lower(a.username)), 'OFFLINE') <> 'PREMIUM'
+              AND (a.premiumUUID IS NULL OR TRIM(a.premiumUUID) = '')
               AND NOT EXISTS (SELECT 1 FROM offline_player_identities i
                               WHERE i.current_name_lower = lower(a.username))
             """);

@@ -215,7 +215,7 @@ class CommitBeforeGrantTest {
             LoginListener listener = listener(storage, sessions, grants);
             listener.onlinePlayerLookup = name -> name.equalsIgnoreCase("new") ? squatter : null;
             java.util.Map<String, String> pending = pendingRegistrations(listener);
-            pending.put("new@10.0.0.2", "squatter-token");
+            pending.put("new@10.0.0.2@" + TestUuids.of("squatter-new"), "squatter-token");
             AsyncPlayerPreLoginEvent event = event("new");
 
             listener.onAsyncPreLogin(event);
@@ -384,7 +384,7 @@ class CommitBeforeGrantTest {
             VerifiedSessions sessions = new VerifiedSessions();
             List<String> grants = new ArrayList<>();
             LoginListener listener = listener(storage, sessions, grants);
-            pendingRegistrations(listener).put("notch@127.0.0.1", token);
+            pendingRegistrations(listener).put("notch@127.0.0.1@" + TestUuids.of("Notch"), token);
 
             listener.onConnectionValidateLogin(validateEvent("Notch", false, false));
 
@@ -413,7 +413,7 @@ class CommitBeforeGrantTest {
             assertTrue(storage.registerPlayer("Notch", "secret12").get());
             String token = storage.authmeToken("Notch").get().orElseThrow();
             LoginListener listener = listener(storage, new VerifiedSessions(), new ArrayList<>());
-            pendingRegistrations(listener).put("notch@127.0.0.1", token);
+            pendingRegistrations(listener).put("notch@127.0.0.1@" + TestUuids.of("Notch"), token);
 
             listener.onConnectionValidateLogin(validateEvent("Notch", false, true));
 
@@ -438,7 +438,7 @@ class CommitBeforeGrantTest {
             authState.authenticate(TestUuids.of("Notch"));
             LoginListener listener = listener(authState, storage, new VerifiedSessions(),
                 ignored -> { }, ignored -> { });
-            pendingRegistrations(listener).put("notch@127.0.0.1", token);
+            pendingRegistrations(listener).put("notch@127.0.0.1@" + TestUuids.of("Notch"), token);
             List<String> cookies = new ArrayList<>();
             Player player = player("Notch", new InetSocketAddress("127.0.0.1", 25565),
                 new ArrayList<>(), TestUuids.of("Notch"), null, cookies);
@@ -446,7 +446,7 @@ class CommitBeforeGrantTest {
             // No cookie may be attempted before join (validate-allowed path is a no-op).
             listener.onConnectionValidateLogin(validateEvent("Notch", true, false));
             assertTrue(cookies.isEmpty(), "no cookie store before join");
-            assertTrue(pendingRegistrations(listener).containsKey("notch@127.0.0.1"),
+            assertTrue(pendingRegistrations(listener).containsKey("notch@127.0.0.1@" + TestUuids.of("Notch")),
                 "validate-allowed must not consume the marker");
 
             listener.onPlayerJoin(joinEvent(player));
@@ -459,6 +459,55 @@ class CommitBeforeGrantTest {
                 Thread.sleep(20);
             }
             assertEquals(1, cookies.size(), "the account cookie must be stored at join");
+        }
+    }
+
+    @Test
+    void markerForDifferentFinalUuidIsNotClaimedByJoin() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("marker-uuid.db"))) {
+            assertTrue(storage.registerPlayer("Notch", "secret12").get());
+            String token = storage.authmeToken("Notch").get().orElseThrow();
+            AuthState authState = new AuthState();
+            authState.authenticate(TestUuids.of("Notch"));
+            LoginListener listener = listener(authState, storage, new VerifiedSessions(),
+                ignored -> { }, ignored -> { });
+            // Marker minted for a different final profile UUID at the same name@IP (#40).
+            pendingRegistrations(listener).put("notch@127.0.0.1@" + TestUuids.of("SomeoneElse"), token);
+            Player player = player("Notch", new InetSocketAddress("127.0.0.1", 25565),
+                new ArrayList<>(), TestUuids.of("Notch"), null, new ArrayList<>());
+
+            listener.onPlayerJoin(joinEvent(player));
+
+            assertTrue(TestPlugin.firedEvents().stream()
+                    .noneMatch(fired -> fired instanceof RegisterEvent),
+                "a marker for another final UUID must not fire RegisterEvent for this join");
+            assertFalse(pendingRegistrations(listener).isEmpty(),
+                "the other connection's marker must survive this join (left to the sweep)");
+        }
+    }
+
+    @Test
+    void nameRegisteredAfterCommitDoesNotKickPremiumLogin() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("recheck-after-commit.db"))) {
+            VerifiedSessions sessions = new VerifiedSessions();
+            sessions.put(session(true, false));
+            List<String> registrations = new ArrayList<>();
+            java.util.concurrent.atomic.AtomicInteger registeredChecks = new java.util.concurrent.atomic.AtomicInteger();
+            // Pre-commit check sees the name free; any later re-check would (racily) see it taken.
+            LoginListener listener = listener(storage, sessions, ignored -> { }, ignored -> { },
+                name -> registeredChecks.incrementAndGet() > 1,
+                (name, password) -> {
+                    registrations.add(name);
+                    return true;
+                });
+            AsyncPlayerPreLoginEvent event = event();
+
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult(),
+                "the post-commit re-check must not kick after the identity commit persisted (#40)");
+            assertEquals(List.of("Notch"), registrations,
+                "the unique-constrained register insert is the atomic backstop, not a re-read");
         }
     }
 
@@ -489,7 +538,7 @@ class CommitBeforeGrantTest {
                     }
                     return created;
                 }, (name, address) -> false, Runnable::run);
-            pendingRegistrations(listener).put("notch@127.0.0.1", token);
+            pendingRegistrations(listener).put("notch@127.0.0.1@" + TestUuids.of("Notch"), token);
             List<String> cookies = new ArrayList<>();
             Player retry = player("Notch", new InetSocketAddress("127.0.0.1", 25565),
                 new ArrayList<>(), TestUuids.of("Notch"), null, cookies);
@@ -842,6 +891,96 @@ class CommitBeforeGrantTest {
         } finally {
             MockBukkit.unmock();
         }
+    }
+
+    // #24: cracked/claimed-name login (no verified session) whose stable UUID is banned must be
+    // denied after the LOWEST profile switch, not only on the verified path.
+    @Test
+    void bannedStableUuidDeniedAfterProfileSwitchWithoutVerifiedSession() throws Exception {
+        MockBukkit.mock();
+        try (Storage storage = new Storage(temporaryDirectory.resolve("switched-uuid-ban.db"))) {
+            UUID bannedStable = UUID.fromString("22222222-2222-2222-2222-222222222222");
+            storage.resolveOfflineIdentity("ClaimedName", bannedStable).get();
+            TestPlugin plugin = mockBukkitPlugin();
+            plugin.getServer().getBanList(BanList.Type.NAME)
+                .addBan(bannedStable.toString(), "test", (Date) null, "test");
+            AuthState authState = new AuthState();
+            LoginListener listener = new LoginListener(plugin, authState, storage, new VerifiedSessions(),
+                ignored -> { }, ignored -> { }, name -> false, (name, password) -> true,
+                (name, address) -> false, Runnable::run);
+            listener.profileFactory = (uuid, name) -> profileProxy(name, uuid);
+            AsyncPlayerPreLoginEvent event = event("ClaimedName", paperOfflineUuid("ClaimedName"));
+
+            listener.onAsyncPreLoginProfile(event);
+            assertEquals(bannedStable, event.getUniqueId(), "LOWEST must switch to the banned stable UUID");
+            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult(),
+                "the switch alone must not deny; the HIGHEST recheck does");
+
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, event.getLoginResult(),
+                "the final (post-switch) UUID must be ban-checked without a verified session");
+            assertFalse(authState.isAuthenticated(bannedStable));
+        } finally {
+            MockBukkit.unmock();
+        }
+    }
+
+    @Test
+    void unbannedStableUuidAllowedAfterProfileSwitchWithoutVerifiedSession() throws Exception {
+        MockBukkit.mock();
+        try (Storage storage = new Storage(temporaryDirectory.resolve("switched-uuid-ok.db"))) {
+            UUID stable = UUID.fromString("33333333-3333-3333-3333-333333333333");
+            storage.resolveOfflineIdentity("ClaimedName", stable).get();
+            TestPlugin plugin = mockBukkitPlugin();
+            AuthState authState = new AuthState();
+            LoginListener listener = new LoginListener(plugin, authState, storage, new VerifiedSessions(),
+                ignored -> { }, ignored -> { }, name -> false, (name, password) -> true,
+                (name, address) -> false, Runnable::run);
+            listener.profileFactory = (uuid, name) -> profileProxy(name, uuid);
+            AsyncPlayerPreLoginEvent event = event("ClaimedName", paperOfflineUuid("ClaimedName"));
+
+            listener.onAsyncPreLoginProfile(event);
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(stable, event.getUniqueId());
+            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult(),
+                "an unbanned switched UUID must still be allowed");
+        } finally {
+            MockBukkit.unmock();
+        }
+    }
+
+    @Test
+    void bannedUuidWithoutProfileSwitchIsLeftToPaper() throws Exception {
+        MockBukkit.mock();
+        try (Storage storage = new Storage(temporaryDirectory.resolve("unswitched-uuid-ban.db"))) {
+            UUID original = paperOfflineUuid("ClaimedName");
+            storage.resolveOfflineIdentity("ClaimedName", original).get();
+            TestPlugin plugin = mockBukkitPlugin();
+            plugin.getServer().getBanList(BanList.Type.NAME)
+                .addBan(original.toString(), "test", (Date) null, "test");
+            LoginListener listener = new LoginListener(plugin, new AuthState(), storage, new VerifiedSessions(),
+                ignored -> { }, ignored -> { }, name -> false, (name, password) -> true,
+                (name, address) -> false, Runnable::run);
+            listener.profileFactory = (uuid, name) -> profileProxy(name, uuid);
+            AsyncPlayerPreLoginEvent event = event("ClaimedName", original);
+
+            listener.onAsyncPreLoginProfile(event);
+            assertEquals(original, event.getUniqueId(), "no switch: stable UUID equals the Paper UUID");
+
+            listener.onAsyncPreLogin(event);
+
+            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult(),
+                "without a switch the plugin must not pre-empt Paper's own ban check");
+        } finally {
+            MockBukkit.unmock();
+        }
+    }
+
+    private static UUID paperOfflineUuid(String name) {
+        return UUID.nameUUIDFromBytes(
+            ("OfflinePlayer:" + name).getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     @Test

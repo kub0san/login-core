@@ -113,6 +113,55 @@ class LegacyAccountImportTest {
     }
 
     @Test
+    void partialImportRestartRecoversMissingWalWithoutSilentLoss() throws Exception {
+        Path folder = temporaryDirectory.resolve("partial-import");
+        Files.createDirectories(folder);
+        byte[] payload = "legacy-data".getBytes(StandardCharsets.UTF_8);
+        byte[] wal = "newest-wal-only-commits".getBytes(StandardCharsets.UTF_8);
+        // Simulate a crash after the main DB was copied but before the WAL: legacy config
+        // still on disk, logincore.db present, logincore.db-wal/-shm missing.
+        Files.write(folder.resolve("logincore.db"), payload);
+        Files.write(folder.resolve("custom.db"), payload);
+        Files.write(folder.resolve("custom.db-wal"), wal);
+        Files.write(folder.resolve("custom.db-shm"), "shm".getBytes(StandardCharsets.UTF_8));
+        String sqliteConfig = LEGACY_CONFIG.replace("MYSQL", "SQLITE").replace("mySQLDatabase: authme",
+            "mySQLDatabase: custom");
+        Files.writeString(folder.resolve("config.yml"), sqliteConfig, StandardCharsets.UTF_8);
+
+        LegacyAccountImport.ImportResult result = importIfNeeded(folder);
+
+        assertTrue(result.imported(), "import must complete rather than silently skip the WAL");
+        assertFalse(result.databaseCopied(), "main file already existed; only missing siblings were recovered");
+        assertArrayEquals(payload, Files.readAllBytes(folder.resolve("logincore.db")));
+        assertArrayEquals(wal, Files.readAllBytes(folder.resolve("logincore.db-wal")),
+            "WAL-only (newest) commits must survive the restart");
+        assertArrayEquals("shm".getBytes(StandardCharsets.UTF_8), Files.readAllBytes(folder.resolve("logincore.db-shm")));
+        assertFalse(importIfNeeded(folder).imported(), "one-time semantics: a completed import must not re-run");
+    }
+
+    @Test
+    void conflictingExistingWalRefusesImportAndLeavesConfigUntouched() throws Exception {
+        Path folder = temporaryDirectory.resolve("conflicting-wal");
+        Files.createDirectories(folder);
+        Files.write(folder.resolve("logincore.db"), "current".getBytes(StandardCharsets.UTF_8));
+        Files.write(folder.resolve("logincore.db-wal"), "current-wal".getBytes(StandardCharsets.UTF_8));
+        Files.write(folder.resolve("custom.db"), "legacy-data".getBytes(StandardCharsets.UTF_8));
+        Files.write(folder.resolve("custom.db-wal"), "legacy-wal".getBytes(StandardCharsets.UTF_8));
+        String sqliteConfig = LEGACY_CONFIG.replace("MYSQL", "SQLITE").replace("mySQLDatabase: authme",
+            "mySQLDatabase: custom");
+        Files.writeString(folder.resolve("config.yml"), sqliteConfig, StandardCharsets.UTF_8);
+
+        IOException failure = assertThrows(IOException.class, () -> importIfNeeded(folder));
+
+        assertTrue(failure.getMessage().contains("Conflicting legacy WAL/SHM sibling"));
+        assertEquals(sqliteConfig, Files.readString(folder.resolve("config.yml"), StandardCharsets.UTF_8),
+            "config must stay untouched so the conflict is retried loudly, not marked done");
+        assertArrayEquals("current-wal".getBytes(StandardCharsets.UTF_8),
+            Files.readAllBytes(folder.resolve("logincore.db-wal")), "existing WAL must never be overwritten");
+        assertEquals(0, filesMatching(folder, ".legacy-"));
+    }
+
+    @Test
     void pathTraversalDatabaseNameIsRejectedBeforeAnyWrite() throws Exception {
         Path folder = temporaryDirectory.resolve("traversal");
         Files.createDirectories(folder);

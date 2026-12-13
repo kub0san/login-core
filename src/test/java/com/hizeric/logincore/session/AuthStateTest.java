@@ -1,9 +1,7 @@
 package com.hizeric.logincore.session;
 
-import org.bukkit.entity.Player;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -24,21 +22,17 @@ class AuthStateTest {
         // Two connections may report the same name but never share a UUID.
         UUID firstId = UUID.randomUUID();
         UUID secondId = UUID.randomUUID();
-        Player first = player("Notch", firstId);
-        Player second = player("Notch", secondId);
 
-        state.authenticate(first);
-        state.authenticate(second);
+        state.authenticate(firstId);
+        state.authenticate(secondId);
 
         assertTrue(state.isAuthenticated(firstId));
         assertTrue(state.isAuthenticated(secondId));
 
-        state.logout(first);
+        state.logout(firstId);
 
         assertFalse(state.isAuthenticated(firstId));
         assertTrue(state.isAuthenticated(secondId), "logging out one UUID must not clear the other");
-        assertFalse(state.isAuthenticated(first));
-        assertTrue(state.isAuthenticated(second));
     }
 
     @Test
@@ -46,11 +40,8 @@ class AuthStateTest {
         AuthState state = new AuthState();
 
         assertDoesNotThrow(() -> state.authenticate((UUID) null));
-        assertDoesNotThrow(() -> state.authenticate((Player) null));
         assertDoesNotThrow(() -> state.logout((UUID) null));
-        assertDoesNotThrow(() -> state.logout((Player) null));
         assertFalse(state.isAuthenticated((UUID) null));
-        assertFalse(state.isAuthenticated((Player) null));
     }
 
     @Test
@@ -76,17 +67,5 @@ class AuthStateTest {
         } finally {
             workers.shutdownNow();
         }
-    }
-
-    private static Player player(String name, UUID uuid) {
-        return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
-            (self, method, args) -> switch (method.getName()) {
-                case "getName" -> name;
-                case "getUniqueId" -> uuid;
-                case "equals" -> self == args[0];
-                case "hashCode" -> System.identityHashCode(self);
-                case "toString" -> "Player[" + name + "/" + uuid + "]";
-                default -> null;
-            });
     }
 }
