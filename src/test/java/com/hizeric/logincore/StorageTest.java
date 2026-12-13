@@ -455,6 +455,84 @@ class StorageTest {
     }
 
     @Test
+    void caseVariantDuplicateAccountsFailStartupNamingThem() throws Exception {
+        Path database = temporaryDirectory.resolve("case-variant-duplicates.db");
+        try (Connection connection = open(database); Statement statement = connection.createStatement()) {
+            // Binary UNIQUE lets Alice and ALICE coexist, as in a legacy AuthMe table.
+            statement.executeUpdate("""
+                CREATE TABLE accounts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username VARCHAR(255) NOT NULL UNIQUE,
+                    password VARCHAR(255) NOT NULL,
+                    regdate BIGINT NOT NULL
+                )
+                """);
+            statement.executeUpdate("INSERT INTO accounts (username, password, regdate) "
+                + "VALUES ('Alice', 'alice-hash', 1), ('ALICE', 'other-hash', 2)");
+        }
+
+        SQLException failure = assertThrows(SQLException.class, () -> new Storage(database));
+        StringBuilder messages = new StringBuilder();
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            messages.append(cause.getMessage()).append('\n');
+        }
+        assertTrue(messages.toString().contains("Case-variant duplicate"),
+            "the refusal must say why, got: " + messages);
+        assertTrue(messages.toString().contains("Alice"), "the variants must be named: " + messages);
+        assertTrue(messages.toString().contains("ALICE"), "the variants must be named: " + messages);
+        assertEquals(0, userVersion(database), "a refused migration must not stamp the schema");
+
+        // Removing the duplicate lets the same database migrate on the next start.
+        try (Connection connection = open(database); Statement statement = connection.createStatement()) {
+            statement.executeUpdate("DELETE FROM accounts WHERE username = 'ALICE'");
+        }
+        try (Storage storage = new Storage(database)) {
+            assertTrue(storage.isRegistered("alice").get());
+        }
+    }
+
+    @Test
+    void minimalLegacyTableCanRegisterAndLogInAfterMigration() throws Exception {
+        Path database = temporaryDirectory.resolve("minimal-legacy.db");
+        String legacyHash = BCrypt.hashpw("hunter2", BCrypt.gensalt(6));
+        try (Connection connection = open(database); Statement statement = connection.createStatement()) {
+            // Missing regip/hasSession/isLogged (and most other fresh-schema columns).
+            statement.executeUpdate("""
+                CREATE TABLE authme (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username VARCHAR(255) NOT NULL UNIQUE,
+                    password VARCHAR(255) NOT NULL,
+                    regdate BIGINT NOT NULL
+                )
+                """);
+            try (PreparedStatement insert = connection.prepareStatement(
+                "INSERT INTO authme (username, password, regdate) VALUES ('oldguy', ?, 42)")) {
+                insert.setString(1, legacyHash);
+                insert.executeUpdate();
+            }
+        }
+
+        try (Storage storage = new Storage(database)) {
+            for (String column : new String[]{
+                    "regip", "hasSession", "isLogged", "lastlogin", "realname",
+                    "premiumUUID", "playerUUID", "account_token"}) {
+                assertTrue(hasColumn(database, "accounts", column),
+                    "migration must add the missing column " + column);
+            }
+            // The pre-existing row survived and can still log in.
+            assertTrue(storage.verifyPassword("oldguy", "hunter2").get());
+            assertFalse(storage.verifyPassword("oldguy", "wrongpass").get());
+            // Register + login exercise every added column the old table lacked.
+            assertTrue(storage.registerPlayer("NewGuy", "secret12").get());
+            assertTrue(storage.isRegistered("newguy").get());
+            assertTrue(storage.verifyPassword("NewGuy", "secret12").get());
+            storage.setLoggedIn("newguy").get();
+            storage.setLoggedOut("newguy").get();
+        }
+        assertEquals(7, userVersion(database));
+    }
+
+    @Test
     void failedMigrationLeavesDatabaseUnstampedAndWithoutHalfAppliedDdl() throws Exception {
         Path legacyDatabase = temporaryDirectory.resolve("half-migration.db");
         try (Connection connection = open(legacyDatabase); Statement statement = connection.createStatement()) {
