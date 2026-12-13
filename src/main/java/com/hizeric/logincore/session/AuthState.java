@@ -1,7 +1,5 @@
 package com.hizeric.logincore.session;
 
-import org.bukkit.entity.Player;
-
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -17,18 +15,8 @@ public final class AuthState {
         }
     }
 
-    public void authenticate(Player player) {
-        if (player != null) {
-            authenticate(player.getUniqueId());
-        }
-    }
-
     public boolean isAuthenticated(UUID uuid) {
         return uuid != null && authenticated.contains(uuid);
-    }
-
-    public boolean isAuthenticated(Player player) {
-        return player != null && isAuthenticated(player.getUniqueId());
     }
 
     public void logout(UUID uuid) {
@@ -37,9 +25,4 @@ public final class AuthState {
         }
     }
 
-    public void logout(Player player) {
-        if (player != null) {
-            logout(player.getUniqueId());
-        }
-    }
 }

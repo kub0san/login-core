@@ -4,15 +4,24 @@ import com.hizeric.logincore.TestPlugin;
 import com.hizeric.logincore.TestUuids;
 import com.hizeric.logincore.command.PasswordCommandTestSupport.Recorder;
 import com.hizeric.logincore.mojang.LookupResult;
+import com.hizeric.logincore.mojang.RateBudget;
 import com.hizeric.logincore.session.AuthState;
 import com.hizeric.logincore.storage.Storage;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
+import org.bukkit.command.CommandSender;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 
@@ -334,5 +343,135 @@ class ClaimCommandTest {
         assertTrue(player.kicks().get(0).contains("Identity claimed"), player.kicks().toString());
         assertFalse(storage.isRegistered("OldGuy").get());
         assertTrue(storage.isRegistered("NewGuy").get());
+    }
+
+    // Guard branches (issue #33): sender type, arity, control chars, budget, rejection,
+    // same-name, conflict, in-flight dedupe, tab completion.
+
+    @Test
+    void nonPlayerSenderIsRefused() {
+        List<String> messages = new ArrayList<>();
+        CommandSender console = (CommandSender) Proxy.newProxyInstance(getClass().getClassLoader(),
+            new Class<?>[]{CommandSender.class}, (self, method, args) -> {
+                if (method.getName().equals("sendMessage") && args[args.length - 1] instanceof Component c) {
+                    messages.add(PlainTextComponentSerializer.plainText().serialize(c));
+                }
+                return method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+            });
+
+        assertTrue(command.onCommand(console, null, "claim", new String[]{"OldGuy", "secret12"}));
+
+        assertEquals(List.of("Players only."), messages);
+    }
+
+    @Test
+    void wrongArgumentCountsShowUsageAndClearInFlight() throws Exception {
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+        for (String[] args : new String[][]{{}, {"OldGuy"}, {"OldGuy", "secret12", "extra"}}) {
+            assertTrue(command.onCommand(player.player(), null, "claim", args));
+        }
+        assertEquals(3, player.messages().size(), player.transcript());
+        assertTrue(player.messages().stream().allMatch(m -> m.equals("Usage: /claim <old-username> <password>")),
+            player.transcript());
+        assertTrue(storage.isRegistered("OldGuy").get(), "usage refusals must not transfer");
+
+        // inFlight must have been cleared on the usage path, so a well-formed claim still works.
+        assertTrue(command.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+        assertTrue(storage.isRegistered("NewGuy").get(), "well-formed claim after usage refusals must transfer");
+    }
+
+    @Test
+    void controlCharacterInPasswordIsInvalidInputAndClearsInFlight() throws Exception {
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+
+        assertTrue(command.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "sec\nret12"}));
+
+        assertEquals(List.of("Invalid input."), player.messages(), player.transcript());
+        assertTrue(storage.isRegistered("OldGuy").get());
+
+        assertTrue(command.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+        assertTrue(storage.isRegistered("NewGuy").get());
+    }
+
+    @Test
+    void exhaustedRateBudgetRefusesBeforeAnyVerify() throws Exception {
+        ClaimCommand throttled = new ClaimCommand(TestPlugin.create(), Runnable::run, storage, new AuthState(),
+            new RateBudget(1, Duration.ofMinutes(10), 100, Duration.ofMinutes(1)), Runnable::run);
+        Recorder first = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+        assertTrue(throttled.onCommand(first.player(), null, "claim", new String[]{"OldGuy", "wrongpass"}));
+
+        Recorder second = PasswordCommandTestSupport.player("NewGuy", "203.0.113.2");
+        assertTrue(throttled.onCommand(second.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+
+        assertEquals(List.of("Too many attempts. Please wait a moment."), second.messages(), second.transcript());
+        assertTrue(second.kicks().isEmpty(), second.kicks().toString());
+        assertTrue(storage.isRegistered("OldGuy").get(), "a throttled claim must not transfer even with the right password");
+        assertFalse(storage.isRegistered("NewGuy").get());
+    }
+
+    @Test
+    void rejectedWorkerExecutionSaysServerBusyAndClearsInFlight() throws Exception {
+        ClaimCommand rejecting = new ClaimCommand(TestPlugin.create(),
+            task -> { throw new RejectedExecutionException("pool saturated"); },
+            storage, new AuthState(), PasswordCommandTestSupport.permissiveBudget(), Runnable::run);
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+
+        assertTrue(rejecting.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+
+        assertEquals(List.of("Server is busy. Please try again."), player.messages(), player.transcript());
+        assertTrue(storage.isRegistered("OldGuy").get());
+
+        assertTrue(command.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+        assertTrue(storage.isRegistered("NewGuy").get(), "inFlight must be cleared after a rejected submission");
+    }
+
+    @Test
+    void claimingOwnCurrentNameIsRefused() throws Exception {
+        Recorder player = PasswordCommandTestSupport.player("OldGuy", "203.0.113.1");
+
+        assertTrue(command.onCommand(player.player(), null, "claim", new String[]{"oldguy", "secret12"}));
+
+        assertEquals(List.of("Your current name is already that account's name."), player.messages(), player.transcript());
+        assertTrue(player.kicks().isEmpty(), player.kicks().toString());
+        assertTrue(storage.isRegistered("OldGuy").get());
+    }
+
+    @Test
+    void alreadyRegisteredCurrentNameReportsConflictAndKeepsBothAccounts() throws Exception {
+        storage.registerPlayer("NewGuy", "otherpass12").get();
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+
+        assertTrue(command.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+
+        assertEquals(1, player.messages().size(), player.transcript());
+        assertTrue(player.messages().get(0).contains("already taken"), player.transcript());
+        assertTrue(storage.isRegistered("OldGuy").get(), "a conflicting claim must not delete the old account");
+        assertTrue(storage.isRegistered("NewGuy").get());
+    }
+
+    @Test
+    void secondClaimWhileFirstIsInFlightIsRefusedThenFirstCompletes() throws Exception {
+        List<Runnable> queued = new ArrayList<>();
+        ClaimCommand queuedCommand = new ClaimCommand(TestPlugin.create(), queued::add, storage, new AuthState(),
+            PasswordCommandTestSupport.permissiveBudget(), Runnable::run);
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+
+        assertTrue(queuedCommand.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+        assertEquals(1, queued.size(), "the first claim must be queued on the worker");
+
+        assertTrue(queuedCommand.onCommand(player.player(), null, "claim", new String[]{"OldGuy", "secret12"}));
+        assertEquals(List.of("Claim already in progress."), player.messages(), player.transcript());
+        assertEquals(1, queued.size(), "the duplicate claim must not queue a second worker task");
+
+        queued.get(0).run();
+        assertTrue(storage.isRegistered("NewGuy").get(), "the original claim must transfer once its task runs");
+        assertTrue(player.kicks().stream().anyMatch(k -> k.contains("Identity claimed")), player.kicks().toString());
+    }
+
+    @Test
+    void tabCompletionSuggestsNothing() {
+        Recorder player = PasswordCommandTestSupport.player("NewGuy", "203.0.113.1");
+        assertTrue(command.onTabComplete(player.player(), null, "claim", new String[]{""}).isEmpty());
+        assertTrue(command.onTabComplete(player.player(), null, "claim", new String[]{"OldGuy", ""}).isEmpty());
     }
 }

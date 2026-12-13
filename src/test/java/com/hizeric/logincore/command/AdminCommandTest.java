@@ -365,8 +365,8 @@ class AdminCommandTest {
             assertTrue(storage.registerOffline("Alice", "password123").get());
             Player alice = MockBukkit.getMock().addPlayer("Alice");
             AuthState authState = new AuthState();
-            authState.authenticate(alice);
-            assertTrue(authState.isAuthenticated(alice));
+            authState.authenticate(alice.getUniqueId());
+            assertTrue(authState.isAuthenticated(alice.getUniqueId()));
             AdminCommand command = new AdminCommand(mockBukkitPlugin(), storage, null, null, null, null, null,
                 authState);
             List<String> messages = new ArrayList<>();
@@ -376,7 +376,7 @@ class AdminCommandTest {
             awaitMessage(messages, "reset");
             performTicks(5);
 
-            assertFalse(authState.isAuthenticated(alice), "reset must log the target out");
+            assertFalse(authState.isAuthenticated(alice.getUniqueId()), "reset must log the target out");
             assertFalse(alice.isOnline(), "an online target (squatter or owner) is kicked either way");
             assertFalse(storage.isRegistered("alice").get());
         } finally {

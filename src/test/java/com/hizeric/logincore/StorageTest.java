@@ -455,6 +455,84 @@ class StorageTest {
     }
 
     @Test
+    void caseVariantDuplicateAccountsFailStartupNamingThem() throws Exception {
+        Path database = temporaryDirectory.resolve("case-variant-duplicates.db");
+        try (Connection connection = open(database); Statement statement = connection.createStatement()) {
+            // Binary UNIQUE lets Alice and ALICE coexist, as in a legacy AuthMe table.
+            statement.executeUpdate("""
+                CREATE TABLE accounts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username VARCHAR(255) NOT NULL UNIQUE,
+                    password VARCHAR(255) NOT NULL,
+                    regdate BIGINT NOT NULL
+                )
+                """);
+            statement.executeUpdate("INSERT INTO accounts (username, password, regdate) "
+                + "VALUES ('Alice', 'alice-hash', 1), ('ALICE', 'other-hash', 2)");
+        }
+
+        SQLException failure = assertThrows(SQLException.class, () -> new Storage(database));
+        StringBuilder messages = new StringBuilder();
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            messages.append(cause.getMessage()).append('\n');
+        }
+        assertTrue(messages.toString().contains("Case-variant duplicate"),
+            "the refusal must say why, got: " + messages);
+        assertTrue(messages.toString().contains("Alice"), "the variants must be named: " + messages);
+        assertTrue(messages.toString().contains("ALICE"), "the variants must be named: " + messages);
+        assertEquals(0, userVersion(database), "a refused migration must not stamp the schema");
+
+        // Removing the duplicate lets the same database migrate on the next start.
+        try (Connection connection = open(database); Statement statement = connection.createStatement()) {
+            statement.executeUpdate("DELETE FROM accounts WHERE username = 'ALICE'");
+        }
+        try (Storage storage = new Storage(database)) {
+            assertTrue(storage.isRegistered("alice").get());
+        }
+    }
+
+    @Test
+    void minimalLegacyTableCanRegisterAndLogInAfterMigration() throws Exception {
+        Path database = temporaryDirectory.resolve("minimal-legacy.db");
+        String legacyHash = BCrypt.hashpw("hunter2", BCrypt.gensalt(6));
+        try (Connection connection = open(database); Statement statement = connection.createStatement()) {
+            // Missing regip/hasSession/isLogged (and most other fresh-schema columns).
+            statement.executeUpdate("""
+                CREATE TABLE authme (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username VARCHAR(255) NOT NULL UNIQUE,
+                    password VARCHAR(255) NOT NULL,
+                    regdate BIGINT NOT NULL
+                )
+                """);
+            try (PreparedStatement insert = connection.prepareStatement(
+                "INSERT INTO authme (username, password, regdate) VALUES ('oldguy', ?, 42)")) {
+                insert.setString(1, legacyHash);
+                insert.executeUpdate();
+            }
+        }
+
+        try (Storage storage = new Storage(database)) {
+            for (String column : new String[]{
+                    "regip", "hasSession", "isLogged", "lastlogin", "realname",
+                    "premiumUUID", "playerUUID", "account_token"}) {
+                assertTrue(hasColumn(database, "accounts", column),
+                    "migration must add the missing column " + column);
+            }
+            // The pre-existing row survived and can still log in.
+            assertTrue(storage.verifyPassword("oldguy", "hunter2").get());
+            assertFalse(storage.verifyPassword("oldguy", "wrongpass").get());
+            // Register + login exercise every added column the old table lacked.
+            assertTrue(storage.registerPlayer("NewGuy", "secret12").get());
+            assertTrue(storage.isRegistered("newguy").get());
+            assertTrue(storage.verifyPassword("NewGuy", "secret12").get());
+            storage.setLoggedIn("newguy").get();
+            storage.setLoggedOut("newguy").get();
+        }
+        assertEquals(7, userVersion(database));
+    }
+
+    @Test
     void failedMigrationLeavesDatabaseUnstampedAndWithoutHalfAppliedDdl() throws Exception {
         Path legacyDatabase = temporaryDirectory.resolve("half-migration.db");
         try (Connection connection = open(legacyDatabase); Statement statement = connection.createStatement()) {
@@ -1188,6 +1266,59 @@ class StorageTest {
     }
 
     @Test
+    void v5MigrationImportsPremiumUuidAndSkipsOfflineBackfillForIt() throws Exception {
+        Path database = temporaryDirectory.resolve("v5-premium-uuid.db");
+        try (Connection connection = open(database); Statement statement = connection.createStatement()) {
+            statement.executeUpdate("""
+                CREATE TABLE authme (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username VARCHAR(255) NOT NULL UNIQUE,
+                    password VARCHAR(255) NOT NULL,
+                    regdate BIGINT NOT NULL,
+                    realname VARCHAR(255) NOT NULL DEFAULT 'Player',
+                    premiumUUID VARCHAR(36),
+                    playerUUID VARCHAR(36),
+                    account_token VARCHAR(36)
+                )
+                """);
+            statement.executeUpdate("INSERT INTO authme (username, password, regdate, realname, premiumUUID) "
+                + "VALUES ('Veteran', 'veteran-hash', 42, 'Veteran', '" + UUID + "')");
+            statement.executeUpdate("INSERT INTO authme (username, password, regdate, realname) "
+                + "VALUES ('Cracked', 'cracked-hash', 42, 'Cracked')");
+            // Same premiumUUID as Veteran: conflict, must be skipped loudly, never OFFLINE.
+            statement.executeUpdate("INSERT INTO authme (username, password, regdate, realname, premiumUUID) "
+                + "VALUES ('Dupe', 'dupe-hash', 42, 'Dupe', '" + UUID + "')");
+            statement.executeUpdate("INSERT INTO authme (username, password, regdate, realname, premiumUUID) "
+                + "VALUES ('Broken', 'broken-hash', 42, 'Broken', 'not-a-uuid')");
+            statement.execute("PRAGMA user_version = 5");
+        }
+
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            assertEquals(7, userVersion(database));
+            assertEquals(java.util.Optional.of("PREMIUM"), storage.classification("veteran").get());
+            Storage.Link link = storage.link("VETERAN").get().orElseThrow();
+            assertEquals(UUID, link.mojangUuid());
+            assertEquals("Veteran", link.canonicalName());
+            assertEquals("AUTHME_IMPORT", link.source());
+            assertEquals(0, countMatching(connection,
+                "SELECT COUNT(*) FROM offline_player_identities WHERE current_name_lower = 'veteran'"),
+                "a premiumUUID account must never get an offline identity");
+            assertEquals(1, countMatching(connection,
+                "SELECT COUNT(*) FROM offline_player_identities WHERE current_name_lower = 'cracked'"),
+                "a plain legacy account still gets its offline identity backfilled");
+            for (String skipped : new String[]{"dupe", "broken"}) {
+                assertTrue(storage.classification(skipped).get().isEmpty(),
+                    skipped + " must not be classified");
+                assertTrue(storage.link(skipped).get().isEmpty(),
+                    skipped + " must not be linked");
+                assertEquals(0, countMatching(connection,
+                    "SELECT COUNT(*) FROM offline_player_identities WHERE current_name_lower = '" + skipped + "'"),
+                    skipped + " must not be backfilled as OFFLINE");
+            }
+        }
+    }
+
+    @Test
     void v6DatabaseGainsLoginSessionsTableAtVersion7() throws Exception {
         Path database = temporaryDirectory.resolve("v6-to-v7.db");
         try (Storage storage = new Storage(database)) {
@@ -1589,6 +1720,37 @@ class StorageTest {
 
             assertFalse(storage.deleteAccountIfToken("Victim", token).get(),
                 "a second delete finds no row");
+        }
+    }
+
+    @Test
+    void deletingAccountClearsStaleOfflineClassificationFromSnapshot() throws Exception {
+        try (Storage storage = new Storage(temporaryDirectory.resolve("delete-token-classification.db"))) {
+            assertTrue(storage.registerOffline("Victim", "secret12").get());
+            assertTrue(storage.registerOffline("Bystander", "secret12").get());
+
+            Storage.NameSnapshot before = storage.snapshot(" Victim ").get();
+            assertTrue(before.registered(), "padded snapshot key must agree across reads (#10)");
+            assertEquals(Optional.of("OFFLINE"), before.classification());
+
+            String token = storage.authmeToken("Victim").get().orElseThrow();
+
+            assertFalse(storage.deleteAccountIfToken("Victim", "wrong-token").get());
+            assertTrue(storage.snapshot("Victim").get().registered());
+            assertEquals(Optional.of("OFFLINE"), storage.snapshot("Victim").get().classification(),
+                "a failed delete must not clear the classification");
+
+            assertTrue(storage.deleteAccountIfToken("Victim", token).get());
+
+            Storage.NameSnapshot after = storage.snapshot("Victim").get();
+            assertFalse(after.registered());
+            assertTrue(after.classification().isEmpty(),
+                "snapshot must not report a stale OFFLINE classification for a deleted account (#10)");
+            assertTrue(after.link().isEmpty());
+
+            Storage.NameSnapshot bystander = storage.snapshot("Bystander").get();
+            assertTrue(bystander.registered(), "another account's classification must stay");
+            assertEquals(Optional.of("OFFLINE"), bystander.classification());
         }
     }
 
