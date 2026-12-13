@@ -171,7 +171,8 @@ public final class PreAuthRestrictionListener implements Listener {
     }
 
     void onJoin(Player player) {
-        if (player == null) {
+        if (player == null || isPracticeBot(player)) {
+            // Practice bots are never tracked, so no restore prompt and no timeout kick.
             return;
         }
         String name = normalize(player.getName());
@@ -578,8 +579,17 @@ public final class PreAuthRestrictionListener implements Listener {
         }
     }
 
+    // PvPCore practice bots are fake ServerPlayers spawned server-side and never authenticate;
+    // PvPCore marks them with this metadata key (PracticeModule.BOT_METADATA) precisely so auth
+    // plugins skip them. Every handler here funnels through isRestricted, so this one guard
+    // exempts bots from all pre-auth restrictions without touching real players.
+    static boolean isPracticeBot(Player player) {
+        return player != null && player.hasMetadata("pvpcore_practice_bot");
+    }
+
     boolean isRestricted(Player player) {
-        return player == null || !authState.isAuthenticated(player.getUniqueId());
+        return player == null
+            || (!isPracticeBot(player) && !authState.isAuthenticated(player.getUniqueId()));
     }
 
     boolean cancelIfRestricted(Player player, Cancellable event) {

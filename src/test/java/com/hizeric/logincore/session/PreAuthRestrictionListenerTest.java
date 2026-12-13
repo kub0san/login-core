@@ -167,6 +167,40 @@ class PreAuthRestrictionListenerTest {
     }
 
     @Test
+    void practiceBotExemptFromRestrictionsAndJoinTracking() {
+        Player bot = player("PracticeBot", null, true);
+        Player plain = player("PlainGuy");
+
+        assertFalse(listener.isRestricted(bot));
+        assertFalse(state.isAuthenticated(bot.getUniqueId()));
+        assertTrue(listener.isRestricted(plain));
+
+        var gameMode = new org.bukkit.event.player.PlayerGameModeChangeEvent(bot, org.bukkit.GameMode.CREATIVE);
+        listener.onGameModeChange(gameMode);
+        assertFalse(gameMode.isCancelled());
+
+        var plainGameMode = new org.bukkit.event.player.PlayerGameModeChangeEvent(plain, org.bukkit.GameMode.CREATIVE);
+        listener.onGameModeChange(plainGameMode);
+        assertTrue(plainGameMode.isCancelled());
+
+        var damage = new EntityDamageByEntityEvent(
+            bot, bot, DamageCause.ENTITY_ATTACK, null, 1.0D);
+        listener.onEntityDamageByEntity(damage);
+        assertFalse(damage.isCancelled());
+
+        var plainDamage = new EntityDamageByEntityEvent(
+            plain, plain, DamageCause.ENTITY_ATTACK, null, 1.0D);
+        listener.onEntityDamageByEntity(plainDamage);
+        assertTrue(plainDamage.isCancelled());
+
+        // Bots are not join-tracked, so the timeout scan can never kick one.
+        listener.onJoin(bot);
+        assertFalse(listener.hasPendingLogin("PracticeBot"));
+        listener.onJoin(plain);
+        assertTrue(listener.hasPendingLogin("PlainGuy"));
+    }
+
+    @Test
     void allPreAuthHandlersAreRegistered() {
         Set<String> required = Set.of("onBlockBreak", "onBlockPlace", "onSwapHandItems",
             "onVehicleEnter", "onAttemptPickupItem", "onTeleport",
@@ -355,10 +389,15 @@ class PreAuthRestrictionListenerTest {
     }
 
     private static Player player(String name, List<String> kicks) {
+        return player(name, kicks, false);
+    }
+
+    private static Player player(String name, List<String> kicks, boolean practiceBot) {
         return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
             (self, method, args) -> switch (method.getName()) {
                 case "getName" -> name;
                 case "getUniqueId" -> TestUuids.of(name);
+                case "hasMetadata" -> practiceBot && "pvpcore_practice_bot".equals(args[0]);
                 case "isOnline" -> Boolean.TRUE;
                 case "getServer" -> server();
                 case "kick", "kickPlayer" -> {
