@@ -3,6 +3,7 @@ build/
 out/
 bin/
 run/
+run-1.21.11/
 logs/
 .idea/
 .vscode/

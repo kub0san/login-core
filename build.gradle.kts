@@ -149,6 +149,18 @@ tasks {
         pluginJars(named("jar"))
     }
 
+    // Production-floor smoke lane: boots the exact Paper baseline the plugin targets
+    // (api-version 1.21.11) with the built jar. Its own run directory and port so it can
+    // never mix worlds or collide with the 26.3/26.4 dev lanes.
+    register<xyz.jpenilla.runpaper.task.RunServer>("runServer1211") {
+        minecraftVersion("1.21.11")
+        runDirectory(file("run-1.21.11"))
+        jvmArgs("-Xms1G", "-Xmx2G")
+        args("--port", "25567", "--online-mode", "false")
+        systemProperty("com.mojang.eula.agree", true)
+        pluginJars(named("jar"))
+    }
+
     processResources {
         // plugin.yml is the only expanded file; its only ${} tokens are
         // ${version} and ${sqliteVersion} (single-sourced from gradle.properties).
