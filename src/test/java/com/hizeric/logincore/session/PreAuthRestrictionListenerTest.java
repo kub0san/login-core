@@ -133,6 +133,20 @@ class PreAuthRestrictionListenerTest {
     }
 
     @Test
+    void deauthenticateKeepsPlayerTrackedSoTheTimeoutStillApplies() {
+        Player player = player("TrackedGuy");
+        listener.onJoin(player);
+        state.authenticate(TestUuids.of("TrackedGuy"));
+
+        listener.deauthenticate(player);
+
+        assertFalse(state.isAuthenticated(TestUuids.of("TrackedGuy")),
+            "/logout drops the authenticated state");
+        assertTrue(listener.hasPendingLogin("TrackedGuy"),
+            "/logout must keep join tracking, or the unauthenticated timeout never kicks");
+    }
+
+    @Test
     void quitClearsPendingLoginAndAuthStateForStoredPremium() throws Exception {
         storage.setClassification("PremiumGuy", "PREMIUM").get();
         listener.onJoin(player("PremiumGuy"));

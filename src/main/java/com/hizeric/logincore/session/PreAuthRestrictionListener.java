@@ -551,11 +551,22 @@ public final class PreAuthRestrictionListener implements Listener {
         }
     }
 
-    /** {@code /logout} seam: the same cleanup quit/kick use (untrack + de-authenticate). Main thread only. */
+    /**
+     * {@code /logout} seam: drops this connection's auth state but keeps it tracked, so the
+     * unauthenticated timeout and the login prompt still apply. Deliberately not
+     * {@link #cleanup} (that is for quit/kick, where the connection is gone).
+     */
     public void deauthenticate(Player player) {
-        if (player != null) {
-            cleanup(normalize(player.getName()), player.getUniqueId());
+        if (player == null) {
+            return;
         }
+        String name = normalize(player.getName());
+        authState.logout(player.getUniqueId());
+        joinedAt.put(name, System.currentTimeMillis());
+        joinedUuids.put(name, player.getUniqueId());
+        moveWarned.remove(name);
+        scheduleTimeoutCheck();
+        scheduleRestorePrompt(player, name);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
