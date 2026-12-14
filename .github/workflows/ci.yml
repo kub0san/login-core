@@ -96,7 +96,8 @@ jobs:
           cache: gradle
       - name: Test on Windows
         run: ./gradlew.bat test
-  paper-1.21.11-smoke:
+  paper-1211-smoke:
+    name: Paper 1.21.11 smoke
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
