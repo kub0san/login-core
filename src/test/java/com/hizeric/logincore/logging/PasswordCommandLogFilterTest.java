@@ -28,6 +28,11 @@ class PasswordCommandLogFilterTest {
             PasswordCommandLogFilter.mask("Steve issued server command: /logincore:changepassword old new"));
         assertEquals("Steve issued server command: /logincore:claim *** ***",
             PasswordCommandLogFilter.mask("Steve issued server command: /logincore:claim OldGuy secret12"));
+        assertEquals("Steve issued server command: /Minecraft:Login ***",
+            PasswordCommandLogFilter.mask("Steve issued server command: /Minecraft:Login secret12"));
+        assertEquals("Steve issued server command: /notlogin secret12",
+            PasswordCommandLogFilter.mask("Steve issued server command: /notlogin secret12"),
+            "a label that merely contains 'login' must not be treated as a password command");
     }
 
     @Test

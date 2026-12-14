@@ -2249,11 +2249,19 @@ class StorageTest {
 
             assertEquals(Storage.RenameMigrationResult.COMMITTED,
                 storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get());
+            // A live token that does not back the archive: the next join must still replace it.
+            try (Statement statement = connection.createStatement()) {
+                statement.executeUpdate("INSERT INTO restore_tokens "
+                    + "(token_hash, name_lower, remote_ip, created_at, expires_at) "
+                    + "VALUES ('extra-live-token-hash', 'newname', '127.0.0.1', 0, 9999999999999)");
+            }
             // The premium owner joins: a fresh token is issued for the same name.
             assertTrue(storage.issueRestoreToken("NewName", ADDRESS).get().isPresent());
 
             assertTrue(storage.findEvicted(recoveryRaw, "Returning", ADDRESS).get().isPresent(),
                 "the archived account's recovery token must survive the premium owner's later joins");
+            assertTrue(tokenReplaced(connection, "extra-live-token-hash"),
+                "a non-archived live token for the name must still be replaced");
         }
     }
 
@@ -2301,6 +2309,16 @@ class StorageTest {
     private static boolean tokenConsumed(Connection connection, String tokenHash) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
             "SELECT consumed_at FROM restore_tokens WHERE token_hash = ?")) {
+            statement.setString(1, tokenHash);
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() && result.getObject(1) != null;
+            }
+        }
+    }
+
+    private static boolean tokenReplaced(Connection connection, String tokenHash) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT replaced_by FROM restore_tokens WHERE token_hash = ?")) {
             statement.setString(1, tokenHash);
             try (ResultSet result = statement.executeQuery()) {
                 return result.next() && result.getObject(1) != null;
