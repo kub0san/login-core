@@ -370,6 +370,8 @@ public final class PreAuthRestrictionListener implements Listener {
             return;
         }
         if (!AccountDialogs.isSupported() || !AccountDialogs.canBuild() || !AccountDialogs.canShow()) {
+            // No dialog API on this runtime: never leave the player without a prompt.
+            sendTextPrompt(player, registered);
             return;
         }
         onMain.accept(() -> {
@@ -378,9 +380,12 @@ public final class PreAuthRestrictionListener implements Listener {
                     return;
                 }
                 io.papermc.paper.dialog.Dialog dialog = buildJavaDialog(player, registered);
-                AccountDialogs.show(player, dialog);
+                if (!AccountDialogs.show(player, dialog)) {
+                    sendTextPrompt(player, registered);
+                }
             } catch (RuntimeException | LinkageError ex) {
                 plugin.getLogger().log(Level.WARNING, "Could not show account dialog for " + logName(name), ex);
+                sendTextPrompt(player, registered);
             }
         });
     }
