@@ -25,7 +25,7 @@ public final class PasswordCommandLogFilter extends AbstractFilter {
 
     private static final String MASK = "***";
     private static final Pattern COMMAND = Pattern.compile(
-        "(?i)(/(?:login|register|changepassword|claim))((?:\\s+\\S+)*)");
+        "(?i)(/(?:[A-Za-z0-9_.-]+:)?(?:login|register|changepassword|claim))((?:\\s+\\S+)*)");
 
     private final ThreadLocal<Boolean> relogging = ThreadLocal.withInitial(() -> Boolean.FALSE);
 

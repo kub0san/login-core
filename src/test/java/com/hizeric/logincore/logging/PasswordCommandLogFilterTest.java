@@ -19,6 +19,18 @@ class PasswordCommandLogFilterTest {
     }
 
     @Test
+    void masksNamespacedPasswordCommandArguments() {
+        assertEquals("Steve issued server command: /logincore:login ***",
+            PasswordCommandLogFilter.mask("Steve issued server command: /logincore:login secret12"));
+        assertEquals("Steve issued server command: /logincore:register *** ***",
+            PasswordCommandLogFilter.mask("Steve issued server command: /logincore:register pw-one pw-two"));
+        assertEquals("Steve issued server command: /logincore:changepassword *** ***",
+            PasswordCommandLogFilter.mask("Steve issued server command: /logincore:changepassword old new"));
+        assertEquals("Steve issued server command: /logincore:claim *** ***",
+            PasswordCommandLogFilter.mask("Steve issued server command: /logincore:claim OldGuy secret12"));
+    }
+
+    @Test
     void leavesOtherLinesUntouchedSoTheyAreNeverDropped() {
         assertEquals("Steve issued server command: /say hello there",
             PasswordCommandLogFilter.mask("Steve issued server command: /say hello there"));
