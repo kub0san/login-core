@@ -167,6 +167,10 @@ public final class LoginCore extends JavaPlugin {
      * handlers run there and block on Storage futures, so sharing the bounded pool lets two
      * concurrent logins occupy both core threads waiting on BCrypt tasks queued behind them.
      */
+    /**
+     * Test-only: a Storage BCrypt executor for the deadlock regression test. Must stay separate
+     * from the command worker pool (see below).
+     */
     static Executor storageWorkers() {
         return Storage.newBcryptExecutor(2);
     }
