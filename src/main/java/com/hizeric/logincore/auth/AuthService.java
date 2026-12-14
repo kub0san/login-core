@@ -240,23 +240,23 @@ public final class AuthService {
             return;
         }
         int maxPerIp = current.registration().maxPerIp();
-        if (maxPerIp > 0) {
-            AtomicInteger count = registrationsPerIp.get(ip);
-            if (count != null && count.get() >= maxPerIp) {
-                if (tracked) inFlight.remove(playerId);
-                reply(player, "<red>Registration limit reached for this IP.");
-                return;
-            }
+        boolean slotReserved = reserveRegistrationSlot(ip, maxPerIp);
+        if (!slotReserved) {
+            if (tracked) inFlight.remove(playerId);
+            reply(player, "<red>Registration limit reached for this IP.");
+            return;
         }
         // One token per attempt caps both registrations and name lookups from the same IP.
         if (!rateBudget.tryAcquireBoth(ip)) {
+            releaseRegistrationSlot(ip, slotReserved);
             if (tracked) inFlight.remove(playerId);
             reply(player, THROTTLED);
             return;
         }
         try {
-            workers.execute(() -> register(player, playerId, name, address, bedrock, candidate, ip));
+            workers.execute(() -> register(player, playerId, name, address, bedrock, candidate, ip, slotReserved));
         } catch (RejectedExecutionException ex) {
+            releaseRegistrationSlot(ip, slotReserved);
             if (tracked) inFlight.remove(playerId);
             reply(player, SERVER_BUSY);
         }
@@ -346,7 +346,8 @@ public final class AuthService {
     }
 
     private void register(Player player, UUID playerId, String name, InetSocketAddress address,
-                          boolean bedrock, String password, String ip) {
+                          boolean bedrock, String password, String ip, boolean slotReserved) {
+        boolean accountCreated = false;
         try {
             String classification = await(storage.classification(name)).orElse(null);
             if ("PREMIUM".equalsIgnoreCase(classification)) {
@@ -384,7 +385,7 @@ public final class AuthService {
                 onMain.accept(() -> message(player, REGISTRATION_FAILED));
                 return;
             }
-            registrationsPerIp.computeIfAbsent(ip, key -> new AtomicInteger()).incrementAndGet();
+            accountCreated = true;
             await(storage.setLoggedIn(name));
             // Register auto-auth (just-set password) goes through this same AuthService success
             // seam, so it issues a session exactly like a password login; Bedrock is excluded.
@@ -409,12 +410,47 @@ public final class AuthService {
             plugin.getLogger().log(Level.WARNING, "Registration failed for " + name, ex);
             onMain.accept(() -> message(player, REGISTRATION_FAILED));
         } finally {
+            if (!accountCreated) {
+                // The registration never landed: give the reserved per-IP slot back so a
+                // failed attempt cannot lock the IP out of the cap.
+                releaseRegistrationSlot(ip, slotReserved);
+            }
             // Queued after any outcome callback above, so the guard lifts only once
             // the main thread has applied (or dropped) that outcome (mirrors login).
             if (playerId != null) {
                 onMain.accept(() -> inFlight.remove(playerId));
             }
         }
+    }
+
+    /**
+     * Reserves one per-IP registration slot atomically: the read and the increment run inside
+     * {@link ConcurrentHashMap#compute}, so concurrent registrations cannot overrun the cap.
+     * Returns true without reserving when the cap is disabled (0).
+     */
+    private boolean reserveRegistrationSlot(String ip, int maxPerIp) {
+        if (maxPerIp <= 0) {
+            return true;
+        }
+        boolean[] reserved = {false};
+        registrationsPerIp.compute(ip, (key, count) -> {
+            int current = count == null ? 0 : count.get();
+            if (current >= maxPerIp) {
+                return count;
+            }
+            reserved[0] = true;
+            return new AtomicInteger(current + 1);
+        });
+        return reserved[0];
+    }
+
+    /** Releases a slot reserved by {@link #reserveRegistrationSlot}; drops empty entries. */
+    private void releaseRegistrationSlot(String ip, boolean reserved) {
+        if (!reserved) {
+            return;
+        }
+        registrationsPerIp.computeIfPresent(ip, (key, count) ->
+            count.decrementAndGet() <= 0 ? null : count);
     }
 
     /**
