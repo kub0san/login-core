@@ -241,7 +241,7 @@ public final class AuthService {
         }
         int maxPerIp = current.registration().maxPerIp();
         boolean slotReserved = reserveRegistrationSlot(ip, maxPerIp);
-        if (!slotReserved) {
+        if (maxPerIp > 0 && !slotReserved) {
             if (tracked) inFlight.remove(playerId);
             reply(player, "<red>Registration limit reached for this IP.");
             return;
@@ -430,7 +430,7 @@ public final class AuthService {
      */
     private boolean reserveRegistrationSlot(String ip, int maxPerIp) {
         if (maxPerIp <= 0) {
-            return true;
+            return false; // no cap: nothing is reserved, callers proceed on maxPerIp <= 0
         }
         boolean[] reserved = {false};
         registrationsPerIp.compute(ip, (key, count) -> {
