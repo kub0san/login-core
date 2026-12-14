@@ -533,9 +533,12 @@ public final class Storage implements AutoCloseable, Db {
                 statement.setLong(2, now);
                 statement.executeUpdate();
             }
+            // Archived accounts keep their recovery token: it is their only way back, and a
+            // premium owner's later joins must not invalidate it (#53).
             try (PreparedStatement statement = connection.prepareStatement("""
                 UPDATE restore_tokens SET replaced_by = ?
                 WHERE name_lower = ? AND consumed_at IS NULL AND replaced_by IS NULL
+                  AND token_hash NOT IN (SELECT token FROM evicted_accounts)
                 """)) {
                 statement.setString(1, hash);
                 statement.setString(2, normalized);

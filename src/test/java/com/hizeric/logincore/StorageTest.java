@@ -2237,6 +2237,27 @@ class StorageTest {
     }
 
     @Test
+    void laterJoinDoesNotReplaceTheEvictedRecoveryToken() throws Exception {
+        Path database = temporaryDirectory.resolve("rename-token-survives-join.db");
+        try (Storage storage = new Storage(database); Connection connection = open(database)) {
+            storage.putLink("OldName", UUID, "OldName", "AUTO").get();
+            storage.setClassification("OldName", "PREMIUM").get();
+            insertAccount(connection, "OldName", "premium-hash", 11L, "OldName", "old-token");
+            insertAccount(connection, "NewName", "squatter-hash", 77L, "NewName", "placeholder-token");
+            storage.setClassification("NewName", "OFFLINE").get();
+            String recoveryRaw = storage.issueRestoreToken("NewName", ADDRESS).get().orElseThrow();
+
+            assertEquals(Storage.RenameMigrationResult.COMMITTED,
+                storage.migratePremiumRename("OldName", "NewName", UUID, "new-token").get());
+            // The premium owner joins: a fresh token is issued for the same name.
+            assertTrue(storage.issueRestoreToken("NewName", ADDRESS).get().isPresent());
+
+            assertTrue(storage.findEvicted(recoveryRaw, "Returning", ADDRESS).get().isPresent(),
+                "the archived account's recovery token must survive the premium owner's later joins");
+        }
+    }
+
+    @Test
     void renameRollbackLeavesRestoreTokensUntouched() throws Exception {
         Path database = temporaryDirectory.resolve("rename-token-rollback.db");
         try (Storage storage = new Storage(database); Connection connection = open(database)) {
