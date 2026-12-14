@@ -616,6 +616,7 @@ public final class PreAuthRestrictionListener implements Listener {
         return true;
     }
 
+    /** Test-only hook for PreAuthRestrictionListener tests; not used by production code. */
     boolean hasPendingLogin(String name) {
         return name != null && joinedAt.containsKey(normalize(name));
     }

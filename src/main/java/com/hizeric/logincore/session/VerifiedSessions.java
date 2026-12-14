@@ -164,18 +164,6 @@ public final class VerifiedSessions {
         }
     }
 
-    public boolean hasLiveAlias(String name, String remoteIp, UUID profileUuid) {
-        if (profileUuid == null) {
-            return false;
-        }
-        lock.lock();
-        try {
-            return findLocked(key(name, remoteIp, profileUuid.toString())).isPresent();
-        } finally {
-            lock.unlock();
-        }
-    }
-
     public Optional<VerifiedSession> consume(String name, InetSocketAddress remoteAddress) {
         if (remoteAddress == null) {
             return Optional.empty();
