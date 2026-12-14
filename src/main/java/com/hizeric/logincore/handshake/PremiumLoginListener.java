@@ -543,7 +543,8 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             attempt.timeout.cancel(false);
         }
         attempt.expiry = attempt.channel.eventLoop().schedule(
-            () -> release(attempt.connectionId, true), 60, TimeUnit.SECONDS);
+            () -> release(attempt.connectionId, true),
+            VerifiedSessions.ttlFor(requirePasswordOnce).toSeconds(), TimeUnit.SECONDS);
         attempt.user.receivePacketSilently(new WrapperLoginClientLoginStart(
             attempt.clientVersion,
             result.canonicalName(),

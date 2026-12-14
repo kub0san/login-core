@@ -19,6 +19,18 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class VerifiedSessions {
 
     private static final Duration TTL = Duration.ofSeconds(60);
+    /**
+     * Password-once sessions never grant by themselves: they are only consumed after a
+     * successful password check, so they may outlive the short handoff TTL. The 60s bound
+     * would otherwise expire while the player is still in configuration or typing the
+     * password, silently skipping the documented premium link commit (#54).
+     */
+    private static final Duration PASSWORD_ONCE_TTL = Duration.ofMinutes(15);
+
+    /** How long a verified handoff lives; password-once sessions get the longer bound (#54). */
+    public static Duration ttlFor(boolean requiresPasswordOnce) {
+        return requiresPasswordOnce ? PASSWORD_ONCE_TTL : TTL;
+    }
     private final Map<String, Entry> byConnection = new ConcurrentHashMap<>();
     private final Map<String, String> connectionByNameAndIp = new ConcurrentHashMap<>();
     // Both maps are one logical index: every read/write holds this lock so put/consume cannot race.
@@ -37,7 +49,7 @@ public final class VerifiedSessions {
                 // Expired/missing predecessor: drop its byConnection entry so it cannot leak.
                 byConnection.remove(existing);
             }
-            Entry entry = new Entry(session, Instant.now().plus(TTL));
+            Entry entry = new Entry(session, Instant.now().plus(ttlFor(session.requiresPasswordOnce())));
             byConnection.put(session.connectionId(), entry);
             connectionByNameAndIp.put(sessionKey, session.connectionId());
             return true;
