@@ -118,13 +118,21 @@ class PreAuthBedrockPromptTest {
 
     @Test
     void javaPlayerUnaffectedByBedrockBranch() throws Exception {
-        // A non-Bedrock UUID never enters the form branch; with dialogs unavailable in tests the
-        // Java path simply does nothing (exact old behaviour when bedrock does not match).
+        // A non-Bedrock UUID never enters the form branch; the Java path falls back to the
+        // text prompt (dialogs cannot be shown on this test stack).
         Method showPrompt = PreAuthRestrictionListener.class.getDeclaredMethod(
             "showPrompt", Player.class, String.class, boolean.class);
         showPrompt.setAccessible(true);
         showPrompt.invoke(listener, fakePlayerWith(UUID.randomUUID()), "steve", true);
         assertEquals(1, formsSent.get(), "no extra form for a Java player");
+    }
+
+    @Test
+    void javaPlayerGetsTextPromptWhenDialogsCannotBeShown() throws Exception {
+        invokeShowPrompt(listener, fakePlayerWith(UUID.randomUUID()), "steve", true);
+
+        assertTrue(messages.stream().anyMatch(text -> text.contains("/login")),
+            "a Java player must be told to /login when the dialog cannot be shown: " + messages);
     }
 
     @Test

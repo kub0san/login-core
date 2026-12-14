@@ -90,6 +90,94 @@ class RegisterCommandTest {
     }
 
     @Test
+    void maxPerIpCapIsReservedAtomicallyBeforeTheWorkerRuns() throws Exception {
+        var plugin = TestPlugin.create();
+        var config = org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(
+            java.io.Reader.class.cast(java.nio.file.Files.newBufferedReader(
+                java.nio.file.Path.of("src/main/resources/config.yml"), java.nio.charset.StandardCharsets.UTF_8)));
+        config.set("registration.max-per-ip", 1);
+        var settings = com.hizeric.logincore.config.Settings.from(config, null,
+            java.util.logging.Logger.getLogger("test"));
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        var blocker = new java.util.concurrent.CountDownLatch(1);
+        try {
+            // Occupy the single worker so the first registration cannot complete before the
+            // second submission is checked: the cap must be reserved at submit time.
+            executor.execute(() -> {
+                try {
+                    blocker.await();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            var service = new com.hizeric.logincore.auth.AuthService(plugin, executor, storage, state,
+                "ENFORCE", (name, ip) -> LookupResult.notPremium(),
+                PasswordCommandTestSupport.permissiveBudget(), Runnable::run, true);
+            service.setSettingsSupplier(() -> settings);
+            var first = PasswordCommandTestSupport.player("FirstGuy");
+            var second = PasswordCommandTestSupport.player("SecondGuy");
+
+            service.submitRegister(first.player(), "secret12", "secret12");
+            service.submitRegister(second.player(), "secret12", "secret12");
+
+            assertTrue(second.said("Registration limit reached"),
+                "the cap must be reserved before the first registration completes: " + second.transcript());
+            blocker.countDown();
+            long deadline = System.currentTimeMillis() + 5_000;
+            while (!storage.isRegistered("FirstGuy").join() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10);
+            }
+            assertTrue(storage.isRegistered("FirstGuy").join());
+            assertFalse(storage.isRegistered("SecondGuy").join(),
+                "a registration refused by the cap must never run");
+        } finally {
+            blocker.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void failedRegistrationWhileCapDisabledDoesNotSpendAPreviousReservation() throws Exception {
+        var plugin = TestPlugin.create();
+        var cappedConfig = org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(
+            java.io.Reader.class.cast(java.nio.file.Files.newBufferedReader(
+                java.nio.file.Path.of("src/main/resources/config.yml"), java.nio.charset.StandardCharsets.UTF_8)));
+        cappedConfig.set("registration.max-per-ip", 1);
+        var capped = com.hizeric.logincore.config.Settings.from(cappedConfig, null,
+            java.util.logging.Logger.getLogger("test"));
+        var uncappedConfig = org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(
+            java.io.Reader.class.cast(java.nio.file.Files.newBufferedReader(
+                java.nio.file.Path.of("src/main/resources/config.yml"), java.nio.charset.StandardCharsets.UTF_8)));
+        uncappedConfig.set("registration.max-per-ip", 0);
+        var uncapped = com.hizeric.logincore.config.Settings.from(uncappedConfig, null,
+            java.util.logging.Logger.getLogger("test"));
+        var active = new AtomicReference<>(capped);
+        var service = new com.hizeric.logincore.auth.AuthService(plugin, Runnable::run, storage, state,
+            "ENFORCE", (name, ip) -> LookupResult.notPremium(),
+            PasswordCommandTestSupport.permissiveBudget(), Runnable::run, true);
+        service.setSettingsSupplier(active::get);
+
+        var owner = PasswordCommandTestSupport.player("OwnerGuy", "1.2.3.4");
+        service.submitRegister(owner.player(), "secret12", "secret12");
+        assertTrue(storage.isRegistered("OwnerGuy").join());
+        assertTrue(storage.registerPlayer("TakenGuy", "otherpass").join());
+
+        // Cap disabled: this attempt reserves nothing and must release nothing.
+        active.set(uncapped);
+        var failed = PasswordCommandTestSupport.player("TakenGuy", "1.2.3.4");
+        service.submitRegister(failed.player(), "secret12", "secret12");
+
+        // Cap back on: OwnerGuy still holds the only slot for this IP.
+        active.set(capped);
+        var next = PasswordCommandTestSupport.player("NextGuy", "1.2.3.4");
+        service.submitRegister(next.player(), "secret12", "secret12");
+
+        assertTrue(next.said("Registration limit reached"),
+            "a failed attempt under a disabled cap must not free a slot it never reserved: "
+                + next.transcript());
+    }
+
+    @Test
     void mismatchedPasswordsDoNotRegister() throws Exception {
         Recorder player = PasswordCommandTestSupport.player("MismatchGuy");
 

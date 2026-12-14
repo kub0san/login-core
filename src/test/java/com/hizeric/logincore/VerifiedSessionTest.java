@@ -85,6 +85,30 @@ class VerifiedSessionTest {
     }
 
     @Test
+    void passwordOnceSessionsOutliveTheHandoffTtl() throws Exception {
+        assertEquals(java.time.Duration.ofSeconds(60), VerifiedSessions.ttlFor(false),
+            "auto-login handoffs stay short-lived");
+        assertTrue(VerifiedSessions.ttlFor(true).compareTo(java.time.Duration.ofMinutes(10)) >= 0,
+            "a password-once handoff must survive the configuration phase and typing the password");
+
+        VerifiedSessions sessions = new VerifiedSessions();
+        VerifiedSession passwordOnce = new VerifiedSession("connection-pw", "Notch",
+            LOOPBACK.getHostAddress(), verified(), Optional.empty(), true, false, true, false,
+            "PASSWORD_ONCE");
+        assertTrue(sessions.put(passwordOnce));
+
+        Field byConnection = VerifiedSessions.class.getDeclaredField("byConnection");
+        byConnection.setAccessible(true);
+        Map<String, Object> entries = (Map<String, Object>) byConnection.get(sessions);
+        Object entry = entries.get("connection-pw");
+        assertNotNull(entry);
+        Field expiresAt = entry.getClass().getDeclaredField("expiresAt");
+        expiresAt.setAccessible(true);
+        assertTrue(((Instant) expiresAt.get(entry)).isAfter(Instant.now().plusSeconds(90)),
+            "the stored entry must outlive the 60s TTL");
+    }
+
+    @Test
     void expiredAliasCanBeReplaced() throws Exception {
         VerifiedSessions sessions = new VerifiedSessions();
         VerifiedSession first = session("connection-a", verified());

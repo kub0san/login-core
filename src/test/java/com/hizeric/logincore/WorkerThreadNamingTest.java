@@ -33,6 +33,19 @@ class WorkerThreadNamingTest {
     }
 
     @Test
+    void poolIsSizedSoEveryConfiguredThreadCanRunConcurrently() {
+        java.util.concurrent.ThreadPoolExecutor pool = LoginCore.newWorkerPool(LOGGER);
+        try {
+            // With a bounded queue, ThreadPoolExecutor only grows past the core size when the
+            // queue is full, so core must equal the intended concurrency (4).
+            assertEquals(4, pool.getCorePoolSize());
+            assertEquals(4, pool.getMaximumPoolSize());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
     void uncaughtExceptionIsLoggedByPluginLogger() {
         Logger logger = Logger.getLogger("worker-uncaught-test");
         Level previousLevel = logger.getLevel();
