@@ -24,6 +24,10 @@ public final class VerifiedSessions {
      * successful password check, so they may outlive the short handoff TTL. The 60s bound
      * would otherwise expire while the player is still in configuration or typing the
      * password, silently skipping the documented premium link commit (#54).
+     *
+     * <p>Trade-off: while the connection stays open, its attempt keeps the name reservation
+     * and one per-IP pending slot for this window. That is a per-connection hold, not a
+     * global one - a closed channel releases it immediately via the closeFuture listener.
      */
     private static final Duration PASSWORD_ONCE_TTL = Duration.ofMinutes(15);
 
