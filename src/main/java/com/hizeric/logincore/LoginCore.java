@@ -174,7 +174,10 @@ public final class LoginCore extends JavaPlugin {
     static ThreadPoolExecutor newWorkerPool(Logger logger) {
         // AbortPolicy: a saturated bounded queue rejects on the submitting thread so command
         // handlers can reply SERVER_BUSY instead of running BCrypt/blocking work on main.
-        return new ThreadPoolExecutor(2, 4, 30, TimeUnit.SECONDS,
+        // core == max == 4: with a bounded queue ThreadPoolExecutor only grows past the core
+        // size when the queue is full, so a smaller core would serialize every task behind two
+        // threads (blocking Mojang HTTP calls included).
+        return new ThreadPoolExecutor(4, 4, 30, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(256), workerThreadFactory(logger),
             new ThreadPoolExecutor.AbortPolicy());
     }
