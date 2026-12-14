@@ -213,6 +213,18 @@ class SessionStoreTest {
     }
 
     @Test
+    void touchReportsWhetherARowWasActuallyRefreshed() throws Exception {
+        String raw = create("alice", NOW);
+        long id = store.findByCookie(raw, "alice").join().orElseThrow().id();
+
+        assertTrue(store.touch(id, NOW + 1_000).join(), "a live row is refreshed");
+        store.revokeAll("alice", "ADMIN_REVOKE", NOW + 2_000).join();
+
+        assertFalse(store.touch(id, NOW + 3_000).join(),
+            "a revoked row must not report a refresh, so callers can refuse the grant");
+    }
+
+    @Test
     void purgeDeletesExpiredRows() throws Exception {
         create("alice", NOW);
         store.create("bob", "1.2.3.4", SessionSettings.IpMatch.EXACT, NOW, NOW + 1_000, 3).join();

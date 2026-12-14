@@ -190,17 +190,17 @@ public final class SessionStore {
         });
     }
 
-    /** Refreshes last-seen after an IP-mode restore. Guarded: revoked/expired rows never revive. */
-    public CompletableFuture<Void> touch(long id, long now) {
+    /** Refreshes last-seen after an IP-mode restore. Guarded: revoked/expired rows never revive.
+     *  Completes true only when a row was actually updated, so a concurrent revoke refuses the grant. */
+    public CompletableFuture<Boolean> touch(long id, long now) {
         return db.run(connection -> {
             try (PreparedStatement statement = connection.prepareStatement(
                 "UPDATE login_sessions SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL AND expires_at > ?")) {
                 statement.setLong(1, now);
                 statement.setLong(2, id);
                 statement.setLong(3, now);
-                statement.executeUpdate();
+                return statement.executeUpdate() == 1;
             }
-            return null;
         });
     }
 

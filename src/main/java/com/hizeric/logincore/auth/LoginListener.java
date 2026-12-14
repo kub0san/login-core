@@ -543,7 +543,13 @@ public final class LoginListener implements Listener {
                 false, ipKey, now);
             switch (verdict) {
                 case RESTORE -> {
-                    await(sessions.touch(stored.id(), now));
+                    if (!await(sessions.touch(stored.id(), now))) {
+                        // The row was revoked or expired between the read and the touch:
+                        // never grant on a session that no longer exists.
+                        plugin.getLogger().fine("IP session restore refused: session "
+                            + stored.id() + " was revoked or expired concurrently");
+                        return false;
+                    }
                     authState.authenticate(event.getUniqueId());
                     return true;
                 }
