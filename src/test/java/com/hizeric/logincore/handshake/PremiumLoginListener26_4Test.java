@@ -263,6 +263,31 @@ class PremiumLoginListener26_4Test {
             "no plaintext disconnect after the client switched to encryption");
     }
 
+    @Test
+    void timeoutWhileWaitingForOptionsAppliedReleasesTheAttempt() throws Exception {
+        EmbeddedChannel channel = new EmbeddedChannel();
+        channel.pipeline().addLast("splitter", new ChannelInboundHandlerAdapter());
+        channel.pipeline().addLast("prepender", new ChannelOutboundHandlerAdapter());
+        User user = PacketEventsTestSupport.fakeUser(channel, ClientVersion.V_26_4);
+        PremiumLoginListener listener = listener(() -> PROTOCOL, null, null);
+        Object attempt = modernAttempt(channel, user, SessionKeyExchange.newKeyPair(), 13L,
+            LoginFlowState.SESSION_CHECK_PENDING);
+        setField(attempt, "expectedUuid", PREMIUM_UUID);
+        attempts(listener).put(channel.id().asLongText(), attempt);
+        invokeCompleteSessionVerification(listener, attempt,
+            MojangClient.SessionResult.verified(PREMIUM_UUID, NAME));
+        assertEquals(LoginFlowState.APPLYING_OPTIONS, field(attempt, "phase"));
+
+        channel.advanceTimeBy(5, TimeUnit.SECONDS);
+        channel.runScheduledPendingTasks();
+
+        assertEquals(LoginFlowState.DISCONNECTED, field(attempt, "phase"));
+        assertEquals(null, channel.pipeline().get("logincore-decrypt"),
+            "a timeout must never install ciphers");
+        assertEquals(1, fakeApi.sentCount(WrapperLoginServerDisconnect.class));
+        channel.finishAndReleaseAll();
+    }
+
     private static PremiumLoginListener listener(IntSupplier serverProtocol, MojangClient mojang,
                                                  ExecutorService workers) {
         return new PremiumLoginListener(TestPlugin.create(), null, new VerifiedSessions(), mojang, workers,
