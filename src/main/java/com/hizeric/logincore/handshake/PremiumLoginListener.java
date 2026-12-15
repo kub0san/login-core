@@ -31,6 +31,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import javax.crypto.Cipher;
 import javax.crypto.spec.SecretKeySpec;
 import java.net.InetSocketAddress;
 import java.sql.SQLException;
@@ -166,6 +167,8 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             handleLoginStart(event);
         } else if (event.getPacketType() == PacketType.Login.Client.ENCRYPTION_RESPONSE) {
             handleEncryptionResponse(event);
+        } else if (event.getPacketType() == PacketType.Login.Client.OPTIONS_APPLIED) {
+            handleOptionsApplied(event);
         }
     }
 
@@ -596,6 +599,52 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
                 Arrays.fill(shared, (byte) 0);
             }
         }
+    }
+
+    /**
+     * 26.4 options acknowledgement. It is ours only while this attempt is in the handshake;
+     * anything else (cracked pass-through, post-reinjection traffic) is forwarded untouched.
+     */
+    private void handleOptionsApplied(PacketReceiveEvent event) {
+        Channel channel = channel(event.getChannel());
+        Attempt attempt = channel == null ? null : attempts.get(channel.id().asLongText());
+        if (attempt == null || attempt.phase == LoginFlowState.REINJECTED
+                || attempt.phase == LoginFlowState.PASSTHROUGH || attempt.phase == LoginFlowState.CLOSED) {
+            return;
+        }
+        event.setCancelled(true);
+        if (attempt.phase != LoginFlowState.APPLYING_OPTIONS) {
+            disconnect(attempt, "verify-failed");
+            return;
+        }
+        runOnChannel(attempt, () -> installAndGrant(attempt));
+    }
+
+    private void installAndGrant(Attempt attempt) {
+        if (!isCurrent(attempt) || attempt.phase != LoginFlowState.APPLYING_OPTIONS) {
+            return;
+        }
+        ModernExchange exchange = attempt.modern;
+        if (exchange == null || exchange.keys == null) {
+            disconnect(attempt, "verify-failed");
+            return;
+        }
+        try {
+            CipherInstaller.install(attempt.channel,
+                exchange.keys.serverDecryptCipher(), exchange.keys.serverEncryptCipher());
+        } catch (Exception ex) {
+            plugin.getLogger().warning("Could not install modern ciphers for " + logName(attempt.name)
+                + ": " + ex.getClass().getSimpleName());
+            // The client already switched to encryption: a plaintext disconnect would be garbage.
+            attempt.channel.close();
+            return;
+        }
+        PendingGrant grant = exchange.pendingGrant;
+        attempt.modern = null;
+        if (attempt.timeout != null) {
+            attempt.timeout.cancel(false);
+        }
+        grantVerifiedSession(attempt, grant);
     }
 
     /** Terminal callback of the session check: never verify a stale or cancelled attempt. */
