@@ -192,11 +192,16 @@ final class PacketEventsTestSupport {
 
     static PacketReceiveEvent fakeEvent(Object channel, User user, PacketTypeCommon packetType, ByteBuf buffer)
         throws Exception {
+        return fakeEvent(channel, user, packetType, buffer, ServerVersion.V_1_21_11);
+    }
+
+    static PacketReceiveEvent fakeEvent(Object channel, User user, PacketTypeCommon packetType, ByteBuf buffer,
+                                        ServerVersion serverVersion) throws Exception {
         PacketReceiveEvent event = (PacketReceiveEvent) allocate(PacketReceiveEvent.class);
         Class<?> type = ProtocolPacketEvent.class;
         setField(event, type, "packetID", 0);
         setField(event, type, "packetType", packetType);
-        setField(event, type, "serverVersion", ServerVersion.V_1_21_11);
+        setField(event, type, "serverVersion", serverVersion);
         setField(event, type, "channel", channel);
         setField(event, type, "connectionState", ConnectionState.LOGIN);
         setField(event, type, "user", user);
@@ -218,6 +223,14 @@ final class PacketEventsTestSupport {
         ByteBuf buffer = Unpooled.buffer();
         writeByteArray(buffer, encryptedSharedSecret);
         writeByteArray(buffer, encryptedVerifyToken);
+        return buffer;
+    }
+
+    /** 26.4 serverbound key: varint-prefixed X.509 client key, then the fixed 32-byte signature. */
+    static ByteBuf modernKeyResponseBuffer(byte[] clientKey, byte[] signature) {
+        ByteBuf buffer = Unpooled.buffer();
+        writeByteArray(buffer, clientKey);
+        buffer.writeBytes(signature);
         return buffer;
     }
 

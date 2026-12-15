@@ -11,6 +11,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.security.GeneralSecurityException;
 import java.util.concurrent.ExecutorService;
+import java.util.function.IntSupplier;
 
 /** The PacketEvents-backed implementation, loaded only when the plugin is present. */
 public final class PremiumHandshakeSupport implements PremiumSupport {
@@ -52,14 +53,46 @@ public final class PremiumHandshakeSupport implements PremiumSupport {
         }
         try {
             EncryptionKeys encryptionKeys = new EncryptionKeys();
+            IntSupplier serverProtocol = serverProtocol();
+            int detectedProtocol = serverProtocol.getAsInt();
+            if (detectedProtocol > 0) {
+                plugin.getLogger().info("Detected server protocol version " + detectedProtocol);
+            } else {
+                plugin.getLogger().warning(
+                    "Could not detect the server protocol version; premium handshakes will be refused.");
+            }
             PremiumLoginListener listener = new PremiumLoginListener(
                 plugin, storage, verifiedSessions, mojang, workers, encryptionKeys, loginMetrics,
-                bedrock, bedrockSettings);
+                bedrock, bedrockSettings, serverProtocol);
             return new PremiumHandshakeSupport(plugin, listener);
         } catch (GeneralSecurityException | RuntimeException ex) {
             plugin.getLogger().warning("Could not initialize premium login support: " + ex.getMessage());
             return new NoOpPremiumSupport();
         }
+    }
+
+    /** Lazy PacketEvents server protocol; caches only a successful (positive) resolution. */
+    private static IntSupplier serverProtocol() {
+        return new IntSupplier() {
+            private volatile int cached = -1;
+
+            @Override
+            public int getAsInt() {
+                int value = cached;
+                if (value > 0) {
+                    return value;
+                }
+                try {
+                    value = PacketEvents.getAPI().getServerManager().getVersion().getProtocolVersion();
+                } catch (RuntimeException ex) {
+                    value = -1;
+                }
+                if (value > 0) {
+                    cached = value;
+                }
+                return value;
+            }
+        };
     }
 
     @Override

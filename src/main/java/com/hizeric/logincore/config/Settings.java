@@ -79,7 +79,7 @@ public record Settings(
     /** Kick-message keys that {@code messages/<language>.yml} may override. */
     public static final List<String> MESSAGE_KEYS = List.of(
         "invalid-name", "name-reserved", "verify-failed", "lookup-unavailable",
-        "account-conflict", "identity-conflict", "throttled");
+        "account-conflict", "identity-conflict", "throttled", "version-unsupported");
 
     public record RegistrationSettings(boolean enabled, int maxPerIp, boolean requireConfirm,
                                        boolean allowUnregister) {
