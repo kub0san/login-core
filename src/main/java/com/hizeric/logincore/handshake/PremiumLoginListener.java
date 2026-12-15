@@ -33,7 +33,10 @@ import org.bukkit.plugin.java.JavaPlugin;
 import javax.crypto.spec.SecretKeySpec;
 import java.net.InetSocketAddress;
 import java.sql.SQLException;
+import java.security.GeneralSecurityException;
+import java.security.KeyPair;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.Map;
@@ -48,6 +51,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntSupplier;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 
@@ -75,6 +79,8 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
     private final Map<String, String> messages;
     private final BedrockSupport bedrock;
     private final BedrockSettings bedrockSettings;
+    private final IntSupplier serverProtocol;
+    private final SecureRandom secureRandom = new SecureRandom();
     /** Test seam: remote-IP source for the Bedrock bypass; production reads the channel address. */
     java.util.function.Function<PacketReceiveEvent, String> remoteIpResolver;
 
@@ -89,6 +95,20 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
                                 VerifiedSessions verifiedSessions, MojangClient mojang,
                                 ExecutorService workers, EncryptionKeys encryptionKeys, LoginMetrics metrics,
                                 BedrockSupport bedrock, BedrockSettings bedrockSettings) {
+        this(plugin, storage, verifiedSessions, mojang, workers, encryptionKeys, metrics,
+            bedrock, bedrockSettings, () -> HandshakeProtocol.FIRST_MODERN_PROTOCOL - 1);
+    }
+
+    /**
+     * Full constructor. {@code serverProtocol} is the running server's protocol version; callers
+     * without a live PacketEvents instance default to the pre-26.4 path (fail-safe: a 26.4 client
+     * is then rejected with a clear message instead of a malformed key packet).
+     */
+    public PremiumLoginListener(JavaPlugin plugin, Storage storage,
+                                VerifiedSessions verifiedSessions, MojangClient mojang,
+                                ExecutorService workers, EncryptionKeys encryptionKeys, LoginMetrics metrics,
+                                BedrockSupport bedrock, BedrockSettings bedrockSettings,
+                                IntSupplier serverProtocol) {
         this.plugin = plugin;
         this.storage = storage;
         this.verifiedSessions = verifiedSessions;
@@ -96,6 +116,8 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         this.workers = workers;
         this.encryptionKeys = encryptionKeys;
         this.metrics = metrics;
+        this.serverProtocol = serverProtocol != null
+            ? serverProtocol : () -> HandshakeProtocol.FIRST_MODERN_PROTOCOL - 1;
         var config = plugin.getConfig();
         this.handshakeTimeoutSeconds = Math.max(1, config.getInt("handshake-timeout-seconds", 10));
         this.maxPendingPerIp = config.getInt("throttle.max-pending-handshakes-per-ip", 2);
@@ -368,6 +390,22 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             disconnect(attempt, "lookup-unavailable");
             return;
         }
+        int clientProtocol = attempt.clientVersion.getProtocolVersion();
+        int serverProtocolVersion = serverProtocol.getAsInt();
+        HandshakeProtocol.Route route = HandshakeProtocol.route(clientProtocol, serverProtocolVersion);
+        attempt.route = route;
+        plugin.getLogger().fine("Handshake route " + route + " for " + logName(attempt.name)
+            + " (client protocol " + clientProtocol + ", server protocol " + serverProtocolVersion + ")");
+        if (route == HandshakeProtocol.Route.UNSUPPORTED) {
+            plugin.getLogger().warning("Premium handshake unsupported for " + logName(attempt.name)
+                + " (client protocol " + clientProtocol + ", server protocol " + serverProtocolVersion + ")");
+            disconnect(attempt, "version-unsupported");
+            return;
+        }
+        if (route == HandshakeProtocol.Route.MODERN) {
+            beginModernHandshake(attempt);
+            return;
+        }
         if (attempt.timeout != null) {
             attempt.timeout.cancel(false);
         }
@@ -381,6 +419,27 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
                 "", encryptionKeys.keyPair().getPublic(), attempt.token, true));
         } catch (RuntimeException ex) {
             plugin.getLogger().log(Level.WARNING, "Could not send encryption request for " + logName(attempt.name), ex);
+            disconnect(attempt, "verify-failed");
+        }
+    }
+
+    /** 26.4: X25519 key packet; the client answers with its own key and an integrity signature. */
+    private void beginModernHandshake(Attempt attempt) {
+        try {
+            ModernExchange exchange = new ModernExchange(SessionKeyExchange.newKeyPair(), secureRandom.nextLong());
+            attempt.modern = exchange;
+            if (attempt.timeout != null) {
+                attempt.timeout.cancel(false);
+            }
+            attempt.phase = LoginFlowState.HANDSHAKE_PENDING;
+            int timeoutSeconds = Math.max(1, handshakeTimeoutSeconds);
+            attempt.timeout = attempt.channel.eventLoop().schedule(
+                () -> disconnect(attempt, "verify-failed"), timeoutSeconds, TimeUnit.SECONDS);
+            attempt.user.sendPacket(new WrapperLoginServerEncryptionRequest(
+                exchange.salt, SessionKeyExchange.SERVER_ID, exchange.keyPair.getPublic(), true));
+        } catch (GeneralSecurityException | RuntimeException ex) {
+            plugin.getLogger().warning("Could not start the modern handshake for "
+                + logName(attempt.name) + ": " + ex.getClass().getSimpleName());
             disconnect(attempt, "verify-failed");
         }
     }
@@ -716,6 +775,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         if (!attempts.remove(attempt.channelId, attempt)) {
             return;
         }
+        attempt.modern = null;
         if (attempt.timeout != null) {
             attempt.timeout.cancel(false);
         }
@@ -828,6 +888,17 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         }
     }
 
+    private static final class ModernExchange {
+        private final KeyPair keyPair;
+        private final long salt;
+        private volatile SessionKeyExchange.SessionKeys keys;
+
+        private ModernExchange(KeyPair keyPair, long salt) {
+            this.keyPair = keyPair;
+            this.salt = salt;
+        }
+    }
+
     private static final class Attempt {
         private final String connectionId;
         private final String channelId;
@@ -852,6 +923,8 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         private volatile ScheduledFuture<?> timeout;
         private volatile ScheduledFuture<?> expiry;
         private volatile CompletableFuture<?> storageFuture;
+        private volatile HandshakeProtocol.Route route;
+        private volatile ModernExchange modern;
 
         private Attempt(String connectionId, String channelId, String name, String remoteIp, UUID uuidHint,
                         SignatureData signatureData, ClientVersion clientVersion, User user, Channel channel) {

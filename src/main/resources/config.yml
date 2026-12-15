@@ -132,3 +132,4 @@ messages:
   account-conflict: "<red>This username is linked to a different Minecraft account.\n<gray>Please contact an administrator."
   identity-conflict: "<red>Your offline identity could not be verified.\n<gray>Please reconnect, or contact an administrator if this keeps happening."
   throttled: "<red>Too many connection attempts. Please wait a moment."
+  version-unsupported: "<red>Premium login isn't supported for this client/server version combination.\n<gray>Use the same Minecraft version as the server, or choose a different username."
