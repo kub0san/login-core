@@ -9,6 +9,7 @@ import com.github.retrooper.packetevents.protocol.player.ClientVersion;
 import com.github.retrooper.packetevents.util.crypto.SignatureData;
 import com.github.retrooper.packetevents.wrapper.login.client.WrapperLoginClientEncryptionResponse;
 import com.github.retrooper.packetevents.wrapper.login.client.WrapperLoginClientLoginStart;
+import com.github.retrooper.packetevents.wrapper.login.server.WrapperLoginServerApplyOptions;
 import com.github.retrooper.packetevents.wrapper.login.server.WrapperLoginServerDisconnect;
 import com.github.retrooper.packetevents.wrapper.login.server.WrapperLoginServerEncryptionRequest;
 import io.netty.channel.Channel;
@@ -36,8 +37,10 @@ import java.sql.SQLException;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.MessageDigest;
+import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -485,6 +488,28 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             disconnect(attempt, "verify-failed");
             return;
         }
+        if (attempt.route == HandshakeProtocol.Route.MODERN) {
+            byte[] clientKeyBytes;
+            byte[] signature;
+            try {
+                // Read the encrypted bytes now, while the event (and its ByteBuf) is still valid.
+                WrapperLoginClientEncryptionResponse response = new WrapperLoginClientEncryptionResponse(event);
+                clientKeyBytes = response.getClientKeyBytes();
+                signature = response.getSignature();
+            } catch (RuntimeException ex) {
+                plugin.getLogger().log(Level.WARNING, "Login key response could not be read for "
+                    + logName(attempt.name), ex);
+                disconnect(attempt, "verify-failed");
+                return;
+            }
+            Runnable modernHandler = () -> verifyModernKeyResponse(attempt, clientKeyBytes, signature);
+            if (channel.eventLoop().inEventLoop()) {
+                modernHandler.run();
+            } else {
+                channel.eventLoop().execute(modernHandler);
+            }
+            return;
+        }
         // Read the encrypted bytes now, while the event (and its ByteBuf) is still valid;
         // only the extracted arrays may cross onto the event loop.
         byte[] encryptedSharedSecret;
@@ -535,6 +560,44 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         }
     }
 
+    /** 26.4: verify the client's X25519 key and integrity signature, then check the session. */
+    private void verifyModernKeyResponse(Attempt attempt, byte[] clientKeyBytes, byte[] signature) {
+        if (!isCurrent(attempt)) {
+            return;
+        }
+        ModernExchange exchange = attempt.modern;
+        if (exchange == null || clientKeyBytes == null || signature == null || signature.length != 32) {
+            disconnect(attempt, "verify-failed");
+            return;
+        }
+        byte[] shared = null;
+        try {
+            PublicKey peer = SessionKeyExchange.parseKey(clientKeyBytes);
+            shared = SessionKeyExchange.agree(exchange.keyPair.getPrivate(), peer);
+            SessionKeyExchange.SessionKeys keys = SessionKeyExchange.derive(shared,
+                exchange.keyPair.getPublic().getEncoded(), peer.getEncoded(),
+                SessionKeyExchange.SERVER_ID, attempt.name,
+                attempt.clientVersion.getProtocolVersion(), exchange.salt, true);
+            if (!MessageDigest.isEqual(keys.integritySignature(), signature)) {
+                disconnect(attempt, "verify-failed");
+                return;
+            }
+            exchange.keys = keys;
+            attempt.phase = LoginFlowState.SESSION_CHECK_PENDING;
+            attempt.storageFuture = mojang.hasJoinedAsync(attempt.name, keys.authDigest(), attempt.remoteIp, workers)
+                .toCompletableFuture()
+                .whenComplete((result, error) -> handleSessionCompletion(attempt, result, error));
+        } catch (GeneralSecurityException | RuntimeException ex) {
+            plugin.getLogger().warning("Modern key exchange failed for " + logName(attempt.name)
+                + ": " + ex.getClass().getSimpleName());
+            disconnect(attempt, "verify-failed");
+        } finally {
+            if (shared != null) {
+                Arrays.fill(shared, (byte) 0);
+            }
+        }
+    }
+
     /** Terminal callback of the session check: never verify a stale or cancelled attempt. */
     private void handleSessionCompletion(Attempt attempt, MojangClient.SessionResult result, Throwable error) {
         if (isCancellation(error) || !isCurrent(attempt)) {
@@ -554,12 +617,34 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         if (!isCurrent(attempt) || attempt.phase != LoginFlowState.SESSION_CHECK_PENDING) {
             return;
         }
+        PendingGrant grant = validateSession(attempt, result);
+        if (grant == null) {
+            return;
+        }
+        if (attempt.route == HandshakeProtocol.Route.MODERN) {
+            attempt.modern.pendingGrant = grant;
+            attempt.phase = LoginFlowState.APPLYING_OPTIONS;
+            if (attempt.timeout != null) {
+                attempt.timeout.cancel(false);
+            }
+            // The client enables encryption right after acknowledging, so keep this window short.
+            attempt.timeout = attempt.channel.eventLoop().schedule(
+                () -> disconnect(attempt, "verify-failed"), 5, TimeUnit.SECONDS);
+            attempt.user.sendPacket(
+                new WrapperLoginServerApplyOptions(WrapperLoginServerApplyOptions.FLAG_ENCRYPTION));
+        } else {
+            grantVerifiedSession(attempt, grant);
+        }
+    }
+
+    /** Result checks and the post-verify decision; null means the attempt was already handled. */
+    private PendingGrant validateSession(Attempt attempt, MojangClient.SessionResult result) {
         if (result.status() != MojangClient.SessionStatus.VERIFIED
             || result.canonicalName() == null
             || !attempt.name.equalsIgnoreCase(result.canonicalName())
             || !attempt.expectedUuid.equals(result.uuid())) {
             disconnect(attempt, "verify-failed");
-            return;
+            return null;
         }
         LoginDecisionEngine.PostVerifyAction action = LoginDecisionEngine.decidePostVerify(
             true,
@@ -573,22 +658,31 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         // cross-UUID conflict stays fail-closed here.
         if (action == LoginDecisionEngine.PostVerifyAction.ACCOUNT_CONFLICT) {
             disconnect(attempt, "account-conflict");
-            return;
+            return null;
         }
         if (action == LoginDecisionEngine.PostVerifyAction.DENY) {
             disconnect(attempt, "account-conflict");
-            return;
+            return null;
         }
         if (action == LoginDecisionEngine.PostVerifyAction.VERIFY_FAILED) {
             disconnect(attempt, "verify-failed");
-            return;
+            return null;
         }
         boolean shouldRegister = action == LoginDecisionEngine.PostVerifyAction.REGISTER_AND_AUTO_LOGIN;
         boolean requirePasswordOnce = action == LoginDecisionEngine.PostVerifyAction.REQUIRE_PASSWORD_ONCE;
         boolean autoLogin = !requirePasswordOnce;
         String source = shouldRegister ? "AUTO" : "PASSWORD_ONCE";
+        return new PendingGrant(result, shouldRegister, requirePasswordOnce, autoLogin, source);
+    }
+
+    private void grantVerifiedSession(Attempt attempt, PendingGrant grant) {
+        if (!isCurrent(attempt) || grant == null) {
+            return;
+        }
+        MojangClient.SessionResult result = grant.result();
         if (!verifiedSessions.put(new VerifiedSession(attempt.connectionId, attempt.name, attempt.remoteIp, result,
-            attempt.link, attempt.registeredBeforeLogin, shouldRegister, requirePasswordOnce, autoLogin, source))) {
+            attempt.link, attempt.registeredBeforeLogin, grant.shouldRegister(),
+            grant.requirePasswordOnce(), grant.autoLogin(), grant.source()))) {
             plugin.getLogger().warning("Refused a second verified session for " + logName(attempt.name)
                 + "; a live session already exists.");
             plugin.getLogger().fine("Refused a second verified session for " + logName(attempt.name)
@@ -603,7 +697,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         }
         attempt.expiry = attempt.channel.eventLoop().schedule(
             () -> release(attempt.connectionId, true),
-            VerifiedSessions.ttlFor(requirePasswordOnce).toSeconds(), TimeUnit.SECONDS);
+            VerifiedSessions.ttlFor(grant.requirePasswordOnce()).toSeconds(), TimeUnit.SECONDS);
         attempt.user.receivePacketSilently(new WrapperLoginClientLoginStart(
             attempt.clientVersion,
             result.canonicalName(),
@@ -892,11 +986,16 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         private final KeyPair keyPair;
         private final long salt;
         private volatile SessionKeyExchange.SessionKeys keys;
+        private volatile PendingGrant pendingGrant;
 
         private ModernExchange(KeyPair keyPair, long salt) {
             this.keyPair = keyPair;
             this.salt = salt;
         }
+    }
+
+    private record PendingGrant(MojangClient.SessionResult result, boolean shouldRegister,
+                                boolean requirePasswordOnce, boolean autoLogin, String source) {
     }
 
     private static final class Attempt {
