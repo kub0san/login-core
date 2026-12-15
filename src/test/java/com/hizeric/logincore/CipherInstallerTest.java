@@ -10,6 +10,8 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import com.hizeric.logincore.handshake.CipherInstaller;
 import org.junit.jupiter.api.Test;
 
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
@@ -113,6 +115,47 @@ class CipherInstallerTest {
             assertNull(realPipeline.get("logincore-decrypt"),
                 "a failed encrypt install must remove the decrypt handler");
             assertNull(realPipeline.get("logincore-encrypt"));
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void directionSpecificCiphersUseTheirOwnKeyAndIv() throws Exception {
+        EmbeddedChannel channel = new EmbeddedChannel();
+        channel.pipeline().addLast("splitter", new ChannelInboundHandlerAdapter());
+        channel.pipeline().addLast("prepender", new ChannelOutboundHandlerAdapter());
+
+        SecretKeySpec inboundKey = new SecretKeySpec("0123456789abcdef".getBytes(StandardCharsets.UTF_8), "AES");
+        SecretKeySpec outboundKey = new SecretKeySpec("fedcba9876543210".getBytes(StandardCharsets.UTF_8), "AES");
+        IvParameterSpec inboundIv = new IvParameterSpec("inbound-iv-16byt".getBytes(StandardCharsets.UTF_8));
+        IvParameterSpec outboundIv = new IvParameterSpec("outbound-iv-16by".getBytes(StandardCharsets.UTF_8));
+        Cipher decrypt = Cipher.getInstance("AES/CFB8/NoPadding");
+        decrypt.init(Cipher.DECRYPT_MODE, inboundKey, inboundIv);
+        Cipher encrypt = Cipher.getInstance("AES/CFB8/NoPadding");
+        encrypt.init(Cipher.ENCRYPT_MODE, outboundKey, outboundIv);
+        CipherInstaller.install(channel, decrypt, encrypt);
+
+        byte[] plaintext = "asymmetric 26.4 ciphers".getBytes(StandardCharsets.UTF_8);
+        try {
+            assertTrue(channel.writeOutbound(Unpooled.wrappedBuffer(plaintext)));
+            ByteBuf outbound = channel.readOutbound();
+            byte[] encrypted = new byte[outbound.readableBytes()];
+            outbound.readBytes(encrypted);
+            outbound.release();
+            Cipher outboundCheck = Cipher.getInstance("AES/CFB8/NoPadding");
+            outboundCheck.init(Cipher.DECRYPT_MODE, outboundKey, outboundIv);
+            assertArrayEquals(plaintext, outboundCheck.doFinal(encrypted),
+                "outbound must use the outbound key and IV");
+
+            Cipher inboundCheck = Cipher.getInstance("AES/CFB8/NoPadding");
+            inboundCheck.init(Cipher.ENCRYPT_MODE, inboundKey, inboundIv);
+            assertTrue(channel.writeInbound(Unpooled.wrappedBuffer(inboundCheck.doFinal(plaintext))));
+            ByteBuf inbound = channel.readInbound();
+            byte[] decrypted = new byte[inbound.readableBytes()];
+            inbound.readBytes(decrypted);
+            inbound.release();
+            assertArrayEquals(plaintext, decrypted, "inbound must use the inbound key and IV");
         } finally {
             channel.finishAndReleaseAll();
         }

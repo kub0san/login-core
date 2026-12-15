@@ -23,12 +23,6 @@ public final class CipherInstaller {
         if (channel == null || secretKeySpec == null) {
             throw new IllegalArgumentException("channel and secretKeySpec are required");
         }
-
-        ChannelPipeline pipeline = channel.pipeline();
-        if (pipeline.get("logincore-decrypt") != null || pipeline.get("logincore-encrypt") != null) {
-            throw new IllegalStateException("Encryption handlers are already installed");
-        }
-
         byte[] secret = secretKeySpec.getEncoded();
         try {
             if (secret == null || secret.length != 16) {
@@ -39,26 +33,37 @@ public final class CipherInstaller {
             decryptCipher.init(Cipher.DECRYPT_MODE, secretKeySpec, iv);
             Cipher encryptCipher = Cipher.getInstance("AES/CFB8/NoPadding");
             encryptCipher.init(Cipher.ENCRYPT_MODE, secretKeySpec, iv);
-
-            if (pipeline.get("splitter") == null || pipeline.get("prepender") == null) {
-                throw new IllegalStateException("Expected Minecraft framing handlers 'splitter' and 'prepender' were not found");
-            }
-            pipeline.addBefore("splitter", "logincore-decrypt", new DecryptHandler(decryptCipher));
-            try {
-                pipeline.addBefore("prepender", "logincore-encrypt", new EncryptHandler(encryptCipher));
-            } catch (RuntimeException | Error ex) {
-                // Roll back the decrypt handler so a half-installed pipeline never survives.
-                try {
-                    pipeline.remove("logincore-decrypt");
-                } catch (RuntimeException removeEx) {
-                    ex.addSuppressed(removeEx);
-                }
-                throw ex;
-            }
+            install(channel, decryptCipher, encryptCipher);
         } finally {
             if (secret != null) {
                 Arrays.fill(secret, (byte) 0);
             }
+        }
+    }
+
+    /** Direction-specific ciphers (26.4: separate key and IV per direction). */
+    public static void install(Channel channel, Cipher inboundDecrypt, Cipher outboundEncrypt) throws Exception {
+        if (channel == null || inboundDecrypt == null || outboundEncrypt == null) {
+            throw new IllegalArgumentException("channel and both ciphers are required");
+        }
+        ChannelPipeline pipeline = channel.pipeline();
+        if (pipeline.get("logincore-decrypt") != null || pipeline.get("logincore-encrypt") != null) {
+            throw new IllegalStateException("Encryption handlers are already installed");
+        }
+        if (pipeline.get("splitter") == null || pipeline.get("prepender") == null) {
+            throw new IllegalStateException("Expected Minecraft framing handlers 'splitter' and 'prepender' were not found");
+        }
+        pipeline.addBefore("splitter", "logincore-decrypt", new DecryptHandler(inboundDecrypt));
+        try {
+            pipeline.addBefore("prepender", "logincore-encrypt", new EncryptHandler(outboundEncrypt));
+        } catch (RuntimeException | Error ex) {
+            // Roll back the decrypt handler so a half-installed pipeline never survives.
+            try {
+                pipeline.remove("logincore-decrypt");
+            } catch (RuntimeException removeEx) {
+                ex.addSuppressed(removeEx);
+            }
+            throw ex;
         }
     }
 
