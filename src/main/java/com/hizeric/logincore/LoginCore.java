@@ -368,7 +368,6 @@ public final class LoginCore extends JavaPlugin {
                 sessionBudget.evictIdle();
                 authBudget.evictIdle();
                 verifiedSessions.evictExpired();
-                authListener.sweepStalePendingRegistrations();
                 if (sessionStore != null) {
                     sessionStore.purge(System.currentTimeMillis()).whenComplete((purged, error) -> {
                         if (error != null) {
