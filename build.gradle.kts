@@ -51,7 +51,7 @@ dependencies {
     compileOnly("com.github.retrooper:packetevents-spigot:$packeteventsVersion")
     // Provided by the Paper server at runtime; compile-only so the log filter can type
     // against log4j-core (paper-api only brings log4j-api). Keep in step with Paper's bundle.
-    compileOnly("org.apache.logging.log4j:log4j-core:2.24.1")
+    compileOnly("org.apache.logging.log4j:log4j-core:2.26.1")
 
     testImplementation(platform("org.junit:junit-bom:$junitVersion"))
     testImplementation("org.junit.jupiter:junit-jupiter:$junitVersion")
@@ -61,9 +61,9 @@ dependencies {
     testImplementation("io.papermc.paper:paper-api:$paperTestApiVersion")
     testImplementation("com.github.retrooper:packetevents-spigot:$packeteventsVersion")
     testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v26.3:$mockbukkitVersion")
-    testImplementation("org.apache.logging.log4j:log4j-core:2.24.1")
-    testImplementation("io.netty:netty-transport:4.2.21.Final")
-    testImplementation("io.netty:netty-codec:4.2.21.Final")
+    testImplementation("org.apache.logging.log4j:log4j-core:2.26.1")
+    testImplementation("io.netty:netty-transport:4.2.22.Final")
+    testImplementation("io.netty:netty-codec:4.2.22.Final")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:$junitVersion")
     testRuntimeOnly("com.google.code.gson:gson:2.15.0")
     testRuntimeOnly("org.xerial:sqlite-jdbc:$sqliteVersion")
