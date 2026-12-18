@@ -50,7 +50,7 @@ class PremiumRegistrationFlagTest {
             // cookie store hops through onMain before touching the player.
             LoginListener listener = new LoginListener(
                 plugin(), authState, storage, sessions, ignored -> { }, ignored -> { },
-                name -> true, (name, address) -> false, Runnable::run);
+                name -> true, (name, address) -> false, Runnable::run, true, true);
 
             AsyncPlayerPreLoginEvent preLogin = preLoginEvent();
             listener.onAsyncPreLogin(preLogin);

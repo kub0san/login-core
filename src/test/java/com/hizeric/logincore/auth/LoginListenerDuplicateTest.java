@@ -62,7 +62,7 @@ class LoginListenerDuplicateTest {
             // bound in LoginListener) and fail closed rather than allow a duplicate login.
             LoginListener listener = new LoginListener(TestPlugin.create(), new AuthState(), storage,
                 new VerifiedSessions(), ignored -> { }, name -> { }, name -> true,
-                (name, address) -> false, task -> { });
+                (name, address) -> false, task -> { }, true, true);
             listener.onlinePlayerLookup = name -> onlinePlayer("Notch");
             AsyncPlayerPreLoginEvent event = event("Notch");
 
@@ -80,7 +80,7 @@ class LoginListenerDuplicateTest {
         List<String> grants = new ArrayList<>();
         return new LoginListener(TestPlugin.create(), new AuthState(), storage,
             new VerifiedSessions(), ignored -> { }, grants::add, name -> true,
-            (name, address) -> false, Runnable::run);
+            (name, address) -> false, Runnable::run, true, true);
     }
 
     private static AsyncPlayerPreLoginEvent event(String name) throws Exception {

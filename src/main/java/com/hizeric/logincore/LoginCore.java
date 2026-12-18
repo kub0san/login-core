@@ -347,7 +347,8 @@ public final class LoginCore extends JavaPlugin {
             LoginListener authListener =
                 new LoginListener(this, authState, storage, verifiedSessions,
                     premiumSupport.release()::releaseAfterAuth, migrationEnabled, cookieEnabled,
-                    bedrock, bedrockSettings.enabled());
+                    bedrock, bedrockSettings.enabled(),
+                    getSettings().usePremiumUuid(), getSettings().stableOfflineUuid());
             authListener.configureSessions(sessionStore, sessionSettings);
             getServer().getPluginManager().registerEvents(authListener, this);
 

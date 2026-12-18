@@ -105,7 +105,7 @@ class StableOfflineUuidTest {
             AtomicReference<UUID> applied = new AtomicReference<>();
             LoginListener listener = new LoginListener(plugin, new AuthState(), storage, new VerifiedSessions(),
                 ignored -> { }, ignored -> { }, name -> false,
-                (name, address) -> false, Runnable::run);
+                (name, address) -> false, Runnable::run, true, true);
             listener.profileFactory = (uuid, name) -> {
                 applied.set(uuid);
                 return profile(name, uuid);
@@ -139,7 +139,7 @@ class StableOfflineUuidTest {
             AtomicReference<UUID> applied = new AtomicReference<>();
             LoginListener listener = new LoginListener(plugin, new AuthState(), storage, sessions,
                 ignored -> { }, ignored -> { }, name -> false,
-                (name, address) -> false, Runnable::run);
+                (name, address) -> false, Runnable::run, false, true);
             listener.profileFactory = (uuid, name) -> {
                 applied.set(uuid);
                 return profile(name, uuid);
@@ -167,7 +167,7 @@ class StableOfflineUuidTest {
     private static LoginListener listener(Storage storage, AtomicReference<UUID> applied) {
         LoginListener listener = new LoginListener(plugin(), new AuthState(), storage, new VerifiedSessions(),
             ignored -> { }, ignored -> { }, name -> false,
-            (name, address) -> false, Runnable::run);
+            (name, address) -> false, Runnable::run, true, true);
         listener.profileFactory = (uuid, name) -> {
             applied.set(uuid);
             return profile(name, uuid);

@@ -262,7 +262,7 @@ class CommitBeforeGrantTest {
             List<String> grants = new ArrayList<>();
             LoginListener listener = new LoginListener(plugin(), new AuthState(), storage, sessions,
                 ignored -> { }, grants::add, name -> true,
-                (name, address) -> false, queued::add);
+                (name, address) -> false, queued::add, true, true);
             java.util.concurrent.atomic.AtomicInteger lookups = new java.util.concurrent.atomic.AtomicInteger();
             listener.onlinePlayerLookup = name -> {
                 lookups.incrementAndGet();
@@ -295,7 +295,7 @@ class CommitBeforeGrantTest {
             List<String> released = new ArrayList<>();
             LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
                 released::add, ignored -> { }, name -> true,
-                (name, address) -> false, queued::add);
+                (name, address) -> false, queued::add, true, true);
             // Caller UUID is the stable/offline UUID of the joining connection, NOT the Mojang
             // premium UUID (use-premium-uuid:false), so exclusion must compare to the caller.
             UUID callerUuid = TestUuids.of("new");
@@ -333,7 +333,7 @@ class CommitBeforeGrantTest {
             List<String> released = new ArrayList<>();
             LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
                 released::add, ignored -> { }, name -> true,
-                (name, address) -> false, queued::add);
+                (name, address) -> false, queued::add, true, true);
             UUID callerUuid = TestUuids.of("new");
             UUID squatterUuid = TestUuids.of("squatter-new");
             List<String> callerKicks = new ArrayList<>();
@@ -596,7 +596,7 @@ class CommitBeforeGrantTest {
             AuthState authState = new AuthState();
             LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
                 ignored -> { }, grants::add, name -> false,
-                (name, address) -> true, Runnable::run);
+                (name, address) -> true, Runnable::run, true, true);
             AsyncPlayerPreLoginEvent event = event();
 
             listener.onAsyncPreLogin(event);
@@ -620,7 +620,7 @@ class CommitBeforeGrantTest {
                 .addBan("127.0.0.1", "test", (Date) null, "test");
             AuthState authState = new AuthState();
             LoginListener listener =
-                new LoginListener(plugin, authState, storage, sessions, ignored -> { });
+                new LoginListener(plugin, authState, storage, sessions, ignored -> { }, true, true);
             AsyncPlayerPreLoginEvent event = event();
 
             listener.onAsyncPreLogin(event);
@@ -647,7 +647,7 @@ class CommitBeforeGrantTest {
                 .addBan(uuid.toString(), "test", (Date) null, "test");
             AuthState authState = new AuthState();
             LoginListener listener =
-                new LoginListener(plugin, authState, storage, sessions, ignored -> { });
+                new LoginListener(plugin, authState, storage, sessions, ignored -> { }, true, true);
             AsyncPlayerPreLoginEvent event = event("Notch", uuid);
 
             listener.onAsyncPreLogin(event);
@@ -676,7 +676,7 @@ class CommitBeforeGrantTest {
             AuthState authState = new AuthState();
             LoginListener listener = new LoginListener(plugin, authState, storage, new VerifiedSessions(),
                 ignored -> { }, ignored -> { }, name -> false,
-                (name, address) -> false, Runnable::run);
+                (name, address) -> false, Runnable::run, true, true);
             listener.profileFactory = (uuid, name) -> profileProxy(name, uuid);
             AsyncPlayerPreLoginEvent event = event("ClaimedName", paperOfflineUuid("ClaimedName"));
 
@@ -705,7 +705,7 @@ class CommitBeforeGrantTest {
             AuthState authState = new AuthState();
             LoginListener listener = new LoginListener(plugin, authState, storage, new VerifiedSessions(),
                 ignored -> { }, ignored -> { }, name -> false,
-                (name, address) -> false, Runnable::run);
+                (name, address) -> false, Runnable::run, true, true);
             listener.profileFactory = (uuid, name) -> profileProxy(name, uuid);
             AsyncPlayerPreLoginEvent event = event("ClaimedName", paperOfflineUuid("ClaimedName"));
 
@@ -731,7 +731,7 @@ class CommitBeforeGrantTest {
                 .addBan(original.toString(), "test", (Date) null, "test");
             LoginListener listener = new LoginListener(plugin, new AuthState(), storage, new VerifiedSessions(),
                 ignored -> { }, ignored -> { }, name -> false,
-                (name, address) -> false, Runnable::run);
+                (name, address) -> false, Runnable::run, true, true);
             listener.profileFactory = (uuid, name) -> profileProxy(name, uuid);
             AsyncPlayerPreLoginEvent event = event("ClaimedName", original);
 
@@ -937,7 +937,7 @@ class CommitBeforeGrantTest {
             AuthState authState = new AuthState();
             LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
                 ignored -> { }, ignored -> { }, name -> true,
-                (name, address) -> false, mainCallbacks::add);
+                (name, address) -> false, mainCallbacks::add, true, true);
             List<String> kicks = new ArrayList<>();
             AtomicReference<String> callerThread = new AtomicReference<>();
             AtomicReference<String> classification = new AtomicReference<>();
@@ -978,7 +978,7 @@ class CommitBeforeGrantTest {
         AuthState authState = new AuthState();
         LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
             ignored -> { }, ignored -> { }, name -> true,
-            (name, address) -> false, mainCallbacks::add);
+            (name, address) -> false, mainCallbacks::add, true, true);
         List<String> kicks = new ArrayList<>();
 
         assertFalse(listener.onPasswordLogin(player(kicks)));
@@ -1084,7 +1084,7 @@ class CommitBeforeGrantTest {
                                                 Consumer<String> released, Consumer<String> grant,
                                                 Predicate<String> isRegistered) {
         return new LoginListener(plugin(), authState, storage, sessions, released, grant, isRegistered,
-            (name, address) -> false, Runnable::run);
+            (name, address) -> false, Runnable::run, true, true);
     }
 
     private static AsyncPlayerPreLoginEvent event() throws Exception {
