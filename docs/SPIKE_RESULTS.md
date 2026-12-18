@@ -118,7 +118,7 @@ Geyser/Floodgate lane exists); the evidence below is the basis for the fail-clos
 
 ## S8: 26.4 login key exchange (2026-12-16)
 
-- **Status**: ✅ 778 (26.4) and 779 (26.4.1) both supported; 26.4 premium join verified live with qcart's account on the `runServer264` lane (2026-12-19); 779 server protocol detection verified on `runServer2641` ("Detected server protocol version 779"); live 26.4.1 premium client join still pending (owner deferred, no 26.4.1 client instance).
+- **Status**: ✅ 778 (26.4) and 779 (26.4.1) both supported; 26.4 premium join verified live with qcart's account on the `runServer264` lane (2026-12-19); 779 server protocol detection verified on `runServer2641` ("Detected server protocol version 779"); 26.4.1 premium client join confirmed by the owner (2026-12-19).
 - **S8a packet order (26.4, login state, protocol 778)**: clientbound `key` (id 1; PE
   `PacketType.Login.Server.ENCRYPTION_REQUEST`) -> serverbound `key` (id 1; PE
   `PacketType.Login.Client.ENCRYPTION_RESPONSE`) -> clientbound `apply_options` (id 6; PE
@@ -142,6 +142,5 @@ Geyser/Floodgate lane exists); the evidence below is the basis for the fail-clos
   Fixture: `src/test/resources/golden/session-key-26-4.properties`.
 - **S8f PacketEvents 2.15.0 shape**: `WrapperLoginClientEncryptionResponse#getClientKeyBytes()`
   returns `byte[]`; `#getSignature()` returns `byte[]` (`javap`).
-- **Not yet verified**: a live 26.4.1 premium-client join (no 26.4.1 client instance available; owner
-  deferred it); cracked-client regression on 26.4/26.4.1; live mixed-version refusal; 26.3 dev-lane
-  regression with the same jar.
+- **Not yet verified**: cracked-client regression on 26.4/26.4.1; live mixed-version refusal; 26.3
+  dev-lane regression with the same jar.
