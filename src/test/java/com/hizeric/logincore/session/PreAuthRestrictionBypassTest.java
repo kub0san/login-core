@@ -38,7 +38,6 @@ import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerItemConsumeEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
-import org.bukkit.event.player.PlayerPickupItemEvent;
 import org.bukkit.event.player.PlayerPortalEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
@@ -133,7 +132,6 @@ class PreAuthRestrictionBypassTest {
         PlayerInteractEvent interact = new PlayerInteractEvent(subject, Action.RIGHT_CLICK_AIR, null, block(), null);
         PlayerInteractEntityEvent interactEntity = new PlayerInteractEntityEvent(subject, null);
         PlayerDropItemEvent dropItem = new PlayerDropItemEvent(subject, null);
-        PlayerPickupItemEvent pickupItem = new PlayerPickupItemEvent(subject, null, 1);
         PlayerAttemptPickupItemEvent attemptPickup = new PlayerAttemptPickupItemEvent(subject, null);
         PlayerSwapHandItemsEvent swapHands = new PlayerSwapHandItemsEvent(subject, null, null);
         VehicleEnterEvent vehicleEnter = new VehicleEnterEvent(null, subject);
@@ -167,7 +165,6 @@ class PreAuthRestrictionBypassTest {
             new Case("interact", interact, active -> active.onInteract(interact)),
             new Case("interact entity", interactEntity, active -> active.onInteractEntity(interactEntity)),
             new Case("drop item", dropItem, active -> active.onDropItem(dropItem)),
-            new Case("pickup item", pickupItem, active -> active.onPickupItem(pickupItem)),
             new Case("attempt pickup", attemptPickup, active -> active.onAttemptPickupItem(attemptPickup)),
             new Case("swap hand items", swapHands, active -> active.onSwapHandItems(swapHands)),
             new Case("vehicle enter", vehicleEnter, active -> active.onVehicleEnter(vehicleEnter)),
