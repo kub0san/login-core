@@ -214,8 +214,6 @@ class CommitBeforeGrantTest {
             List<String> grants = new ArrayList<>();
             LoginListener listener = listener(storage, sessions, grants);
             listener.onlinePlayerLookup = name -> name.equalsIgnoreCase("new") ? squatter : null;
-            java.util.Map<String, String> pending = pendingRegistrations(listener);
-            pending.put("new@10.0.0.2@" + TestUuids.of("squatter-new"), "squatter-token");
             AsyncPlayerPreLoginEvent event = event("new");
 
             listener.onAsyncPreLogin(event);
@@ -224,7 +222,6 @@ class CommitBeforeGrantTest {
             assertEquals(List.of("new"), grants);
             assertEquals(1, kicks.size(), kicks.toString());
             assertTrue(kicks.get(0).contains("account-conflict"), kicks.toString());
-            assertTrue(pending.isEmpty(), "the squatter's pending registration must be cancelled");
             assertTrue(sessions.find("new", squatterAddress).isEmpty(),
                 "the squatter's in-flight verified session must be dropped");
             assertTrue(storage.link("old").get().isEmpty());
@@ -264,7 +261,7 @@ class CommitBeforeGrantTest {
             List<Runnable> queued = new ArrayList<>();
             List<String> grants = new ArrayList<>();
             LoginListener listener = new LoginListener(plugin(), new AuthState(), storage, sessions,
-                ignored -> { }, grants::add, name -> true, (name, password) -> true,
+                ignored -> { }, grants::add, name -> true,
                 (name, address) -> false, queued::add);
             java.util.concurrent.atomic.AtomicInteger lookups = new java.util.concurrent.atomic.AtomicInteger();
             listener.onlinePlayerLookup = name -> {
@@ -297,7 +294,7 @@ class CommitBeforeGrantTest {
             List<Runnable> queued = new ArrayList<>();
             List<String> released = new ArrayList<>();
             LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
-                released::add, ignored -> { }, name -> true, (name, password) -> true,
+                released::add, ignored -> { }, name -> true,
                 (name, address) -> false, queued::add);
             // Caller UUID is the stable/offline UUID of the joining connection, NOT the Mojang
             // premium UUID (use-premium-uuid:false), so exclusion must compare to the caller.
@@ -335,7 +332,7 @@ class CommitBeforeGrantTest {
             List<Runnable> queued = new ArrayList<>();
             List<String> released = new ArrayList<>();
             LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
-                released::add, ignored -> { }, name -> true, (name, password) -> true,
+                released::add, ignored -> { }, name -> true,
                 (name, address) -> false, queued::add);
             UUID callerUuid = TestUuids.of("new");
             UUID squatterUuid = TestUuids.of("squatter-new");
@@ -376,140 +373,9 @@ class CommitBeforeGrantTest {
             Optional.empty(), false, false, true, false, "PASSWORD_ONCE");
     }
 
-    @Test
-    void rejectedJoinDeletesTheAccountThisAttemptCreated() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("rejected-join.db"))) {
-            assertTrue(storage.registerPlayer("Notch", "secret12").get());
-            String token = storage.authmeToken("Notch").get().orElseThrow();
-            VerifiedSessions sessions = new VerifiedSessions();
-            List<String> grants = new ArrayList<>();
-            LoginListener listener = listener(storage, sessions, grants);
-            pendingRegistrations(listener).put("notch@127.0.0.1@" + TestUuids.of("Notch"), token);
 
-            listener.onConnectionValidateLogin(validateEvent("Notch", false, false));
 
-            boolean deleted = false;
-            for (int attempt = 0; attempt < 50 && !deleted; attempt++) {
-                deleted = !storage.isRegistered("Notch").get();
-                if (!deleted) {
-                    Thread.sleep(20);
-                }
-            }
-            assertTrue(deleted, "a rejected join must delete the token-matched orphan account");
-            assertTrue(pendingRegistrations(listener).isEmpty(), "the marker must be consumed");
 
-            // Double-fire (login + configuration phases): marker already gone, so a
-            // re-registered account from a later attempt must not be deleted.
-            assertTrue(storage.registerPlayer("Notch", "secret12").get());
-            listener.onConnectionValidateLogin(validateEvent("Notch", false, false));
-            Thread.sleep(200);
-            assertTrue(storage.isRegistered("Notch").get(), "a second validate fire must be a no-op");
-        }
-    }
-
-    @Test
-    void rejectedConfigurationPhaseValidateDeletesOrphan() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("rejected-config.db"))) {
-            assertTrue(storage.registerPlayer("Notch", "secret12").get());
-            String token = storage.authmeToken("Notch").get().orElseThrow();
-            LoginListener listener = listener(storage, new VerifiedSessions(), new ArrayList<>());
-            pendingRegistrations(listener).put("notch@127.0.0.1@" + TestUuids.of("Notch"), token);
-
-            listener.onConnectionValidateLogin(validateEvent("Notch", false, true));
-
-            boolean deleted = false;
-            for (int attempt = 0; attempt < 50 && !deleted; attempt++) {
-                deleted = !storage.isRegistered("Notch").get();
-                if (!deleted) {
-                    Thread.sleep(20);
-                }
-            }
-            assertTrue(deleted, "the configuration-phase validate must delete the orphan too");
-            assertTrue(pendingRegistrations(listener).isEmpty());
-        }
-    }
-
-    @Test
-    void joinWithMarkerStoresCookieAndFiresRegisterThenLogin() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("join-cookie.db"))) {
-            assertTrue(storage.registerPlayer("Notch", "secret12").get());
-            String token = storage.authmeToken("Notch").get().orElseThrow();
-            AuthState authState = new AuthState();
-            authState.authenticate(TestUuids.of("Notch"));
-            LoginListener listener = listener(authState, storage, new VerifiedSessions(),
-                ignored -> { }, ignored -> { });
-            pendingRegistrations(listener).put("notch@127.0.0.1@" + TestUuids.of("Notch"), token);
-            List<String> cookies = new ArrayList<>();
-            Player player = player("Notch", new InetSocketAddress("127.0.0.1", 25565),
-                new ArrayList<>(), TestUuids.of("Notch"), null, cookies);
-
-            // No cookie may be attempted before join (validate-allowed path is a no-op).
-            listener.onConnectionValidateLogin(validateEvent("Notch", true, false));
-            assertTrue(cookies.isEmpty(), "no cookie store before join");
-            assertTrue(pendingRegistrations(listener).containsKey("notch@127.0.0.1@" + TestUuids.of("Notch")),
-                "validate-allowed must not consume the marker");
-
-            listener.onPlayerJoin(joinEvent(player));
-
-            assertEquals(2, TestPlugin.firedEvents().size());
-            assertTrue(TestPlugin.firedEvents().get(0) instanceof RegisterEvent, "RegisterEvent fires first");
-            assertTrue(TestPlugin.firedEvents().get(1) instanceof LoginEvent, "LoginEvent fires second");
-            assertTrue(pendingRegistrations(listener).isEmpty(), "join must consume the marker");
-            for (int attempt = 0; attempt < 50 && cookies.isEmpty(); attempt++) {
-                Thread.sleep(20);
-            }
-            assertEquals(1, cookies.size(), "the account cookie must be stored at join");
-        }
-    }
-
-    @Test
-    void markerForDifferentFinalUuidIsNotClaimedByJoin() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("marker-uuid.db"))) {
-            assertTrue(storage.registerPlayer("Notch", "secret12").get());
-            String token = storage.authmeToken("Notch").get().orElseThrow();
-            AuthState authState = new AuthState();
-            authState.authenticate(TestUuids.of("Notch"));
-            LoginListener listener = listener(authState, storage, new VerifiedSessions(),
-                ignored -> { }, ignored -> { });
-            // Marker minted for a different final profile UUID at the same name@IP (#40).
-            pendingRegistrations(listener).put("notch@127.0.0.1@" + TestUuids.of("SomeoneElse"), token);
-            Player player = player("Notch", new InetSocketAddress("127.0.0.1", 25565),
-                new ArrayList<>(), TestUuids.of("Notch"), null, new ArrayList<>());
-
-            listener.onPlayerJoin(joinEvent(player));
-
-            assertTrue(TestPlugin.firedEvents().stream()
-                    .noneMatch(fired -> fired instanceof RegisterEvent),
-                "a marker for another final UUID must not fire RegisterEvent for this join");
-            assertFalse(pendingRegistrations(listener).isEmpty(),
-                "the other connection's marker must survive this join (left to the sweep)");
-        }
-    }
-
-    @Test
-    void nameRegisteredAfterCommitDoesNotKickPremiumLogin() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("recheck-after-commit.db"))) {
-            VerifiedSessions sessions = new VerifiedSessions();
-            sessions.put(session(true, false));
-            List<String> registrations = new ArrayList<>();
-            java.util.concurrent.atomic.AtomicInteger registeredChecks = new java.util.concurrent.atomic.AtomicInteger();
-            // Pre-commit check sees the name free; any later re-check would (racily) see it taken.
-            LoginListener listener = listener(storage, sessions, ignored -> { }, ignored -> { },
-                name -> registeredChecks.incrementAndGet() > 1,
-                (name, password) -> {
-                    registrations.add(name);
-                    return true;
-                });
-            AsyncPlayerPreLoginEvent event = event();
-
-            listener.onAsyncPreLogin(event);
-
-            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult(),
-                "the post-commit re-check must not kick after the identity commit persisted (#40)");
-            assertEquals(List.of("Notch"), registrations,
-                "the unique-constrained register insert is the atomic backstop, not a re-read");
-        }
-    }
 
     /**
      * Round-1 pin: a marker left by a premium auto-register attempt that disconnected
@@ -518,66 +384,6 @@ class CommitBeforeGrantTest {
      * Register/Login events, no cookie, and the orphan row is deleted. A fresh premium
      * auto-register attempt afterwards still works end to end.
      */
-    @Test
-    void staleMarkerJoinUnauthenticatedFiresNothingAndDeletesOrphan() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("stale-marker.db"))) {
-            assertTrue(storage.registerPlayer("Notch", "secret12").get());
-            String token = storage.authmeToken("Notch").get().orElseThrow();
-            VerifiedSessions sessions = new VerifiedSessions();
-            AuthState authState = new AuthState();
-            List<String> grants = new ArrayList<>();
-            List<String> registrations = new ArrayList<>();
-            LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
-                ignored -> { }, grants::add,
-                name -> storage.isRegistered(name).join(),
-                (name, password) -> {
-                    registrations.add(name);
-                    boolean created = storage.registerPlayer(name, password).join();
-                    if (created) {
-                        storage.setLoggedIn(name).join();
-                    }
-                    return created;
-                }, (name, address) -> false, Runnable::run);
-            pendingRegistrations(listener).put("notch@127.0.0.1@" + TestUuids.of("Notch"), token);
-            List<String> cookies = new ArrayList<>();
-            Player retry = player("Notch", new InetSocketAddress("127.0.0.1", 25565),
-                new ArrayList<>(), TestUuids.of("Notch"), null, cookies);
-
-            listener.onPlayerJoin(joinEvent(retry));
-
-            assertTrue(TestPlugin.firedEvents().isEmpty(),
-                "a stale marker must not fire Register/Login for an unauthenticated join");
-            assertTrue(pendingRegistrations(listener).isEmpty(), "the stale marker must be consumed");
-            boolean deleted = false;
-            for (int attempt = 0; attempt < 50 && !deleted; attempt++) {
-                deleted = !storage.isRegistered("Notch").get();
-                if (!deleted) {
-                    Thread.sleep(20);
-                }
-            }
-            assertTrue(deleted, "the stale marker's orphan account must be deleted");
-            Thread.sleep(200);
-            assertTrue(cookies.isEmpty(), "no cookie may be stored for an unauthenticated stale-marker join");
-
-            // Legit retry-after: a fresh premium auto-register attempt still works.
-            assertTrue(sessions.put(session(true, false)));
-            AsyncPlayerPreLoginEvent fresh = event();
-            listener.onAsyncPreLogin(fresh);
-            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, fresh.getLoginResult());
-            assertEquals(List.of("Notch"), registrations);
-            assertTrue(authState.isAuthenticated(TestUuids.of("Notch")));
-
-            listener.onPlayerJoin(joinEvent(retry));
-
-            assertEquals(2, TestPlugin.firedEvents().size());
-            assertTrue(TestPlugin.firedEvents().get(0) instanceof RegisterEvent);
-            assertTrue(TestPlugin.firedEvents().get(1) instanceof LoginEvent);
-            for (int attempt = 0; attempt < 50 && cookies.isEmpty(); attempt++) {
-                Thread.sleep(20);
-            }
-            assertEquals(1, cookies.size(), "the fresh authenticated join stores its cookie");
-        }
-    }
 
     @Test
     void rejectedLoginPhaseValidateLogsOutBothProfileUuids() throws Exception {
@@ -625,7 +431,7 @@ class CommitBeforeGrantTest {
             List<String> grants = new ArrayList<>();
             List<String> released = new ArrayList<>();
             LoginListener listener = listener(storage, sessions, released::add,
-                name -> grants.add(name), name -> true, (name, password) -> true);
+                name -> grants.add(name), name -> true);
             AsyncPlayerPreLoginEvent event = event();
 
             listener.onAsyncPreLogin(event);
@@ -650,7 +456,7 @@ class CommitBeforeGrantTest {
             List<String> released = new ArrayList<>();
             List<String> kicks = new ArrayList<>();
             LoginListener listener = listener(storage, sessions, released::add,
-                name -> { }, name -> true, (name, password) -> true);
+                name -> { }, name -> true);
             AsyncPlayerPreLoginEvent event = event();
 
             listener.onAsyncPreLogin(event);
@@ -682,7 +488,7 @@ class CommitBeforeGrantTest {
         List<String> released = new ArrayList<>();
         List<String> kicks = new ArrayList<>();
         LoginListener listener = listener(storage, sessions, released::add,
-            name -> { }, name -> true, (name, password) -> true);
+            name -> { }, name -> true);
         AsyncPlayerPreLoginEvent event = event();
 
         listener.onAsyncPreLogin(event);
@@ -709,7 +515,7 @@ class CommitBeforeGrantTest {
             List<String> released = new ArrayList<>();
             List<String> kicks = new ArrayList<>();
             LoginListener listener = listener(storage, sessions, released::add,
-                name -> { }, name -> true, (name, password) -> true);
+                name -> { }, name -> true);
             AsyncPlayerPreLoginEvent event = event();
 
             listener.onAsyncPreLogin(event);
@@ -733,7 +539,7 @@ class CommitBeforeGrantTest {
             List<String> released = new ArrayList<>();
             List<String> kicks = new ArrayList<>();
             LoginListener listener = listener(authState, storage, sessions, released::add,
-                name -> { }, name -> true, (name, password) -> true);
+                name -> { }, name -> true);
             AsyncPlayerPreLoginEvent event = event();
 
             listener.onAsyncPreLogin(event);
@@ -767,53 +573,18 @@ class CommitBeforeGrantTest {
         storage.close();
         VerifiedSessions sessions = new VerifiedSessions();
         sessions.put(session(true, false));
-        List<String> registrations = new ArrayList<>();
         List<String> grants = new ArrayList<>();
         LoginListener listener = listener(storage, sessions, ignored -> { }, grants::add,
-            name -> false, (name, password) -> {
-                registrations.add(name);
-                return true;
-            });
+            name -> false);
         AsyncPlayerPreLoginEvent event = event();
 
         listener.onAsyncPreLogin(event);
 
-        assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, event.getLoginResult());
-        assertTrue(registrations.isEmpty(), "no AuthMe account may be created after a failed commit");
+        assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, event.getLoginResult(),
+            "a failed commit must kick even without registration");
         assertTrue(grants.isEmpty());
     }
 
-    @Test
-    void registrationAndGrantFollowSuccessfulCommit() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("register-ok.db"))) {
-            VerifiedSessions sessions = new VerifiedSessions();
-            sessions.put(session(true, false));
-            List<String> registrations = new ArrayList<>();
-            List<String> grants = new ArrayList<>();
-            AtomicBoolean committedAtRegistration = new AtomicBoolean(false);
-            LoginListener listener = listener(storage, sessions, ignored -> { }, grants::add,
-                name -> false, (name, password) -> {
-                    committedAtRegistration.set("PREMIUM".equals(storage.classification(name).join().orElse(null))
-                        && storage.link(name).join().isPresent());
-                    registrations.add(name);
-                    return true;
-                });
-            AsyncPlayerPreLoginEvent event = event();
-
-            listener.onAsyncPreLogin(event);
-
-            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult());
-            assertEquals(List.of("Notch"), registrations, "registration runs on the pre-login worker");
-            assertTrue(committedAtRegistration.get(), "registration must observe the committed identity");
-            assertEquals(List.of("Notch"), grants);
-            assertTrue(TestPlugin.firedEvents().isEmpty(), "events wait for PlayerJoinEvent");
-
-            listener.onPlayerJoin(joinEvent(player()));
-
-            assertEquals(List.of("Notch"), registrations, "PlayerJoinEvent must not register again");
-            assertEquals(2, TestPlugin.firedEvents().size());
-        }
-    }
 
     @Test
     void bannedPreLoginDoesNotRegister() throws Exception {
@@ -824,10 +595,8 @@ class CommitBeforeGrantTest {
             List<String> grants = new ArrayList<>();
             AuthState authState = new AuthState();
             LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
-                ignored -> { }, grants::add, name -> false, (name, password) -> {
-                    registrations.add(name);
-                    return true;
-                }, (name, address) -> true, Runnable::run);
+                ignored -> { }, grants::add, name -> false,
+                (name, address) -> true, Runnable::run);
             AsyncPlayerPreLoginEvent event = event();
 
             listener.onAsyncPreLogin(event);
@@ -906,7 +675,7 @@ class CommitBeforeGrantTest {
                 .addBan(bannedStable.toString(), "test", (Date) null, "test");
             AuthState authState = new AuthState();
             LoginListener listener = new LoginListener(plugin, authState, storage, new VerifiedSessions(),
-                ignored -> { }, ignored -> { }, name -> false, (name, password) -> true,
+                ignored -> { }, ignored -> { }, name -> false,
                 (name, address) -> false, Runnable::run);
             listener.profileFactory = (uuid, name) -> profileProxy(name, uuid);
             AsyncPlayerPreLoginEvent event = event("ClaimedName", paperOfflineUuid("ClaimedName"));
@@ -935,7 +704,7 @@ class CommitBeforeGrantTest {
             TestPlugin plugin = mockBukkitPlugin();
             AuthState authState = new AuthState();
             LoginListener listener = new LoginListener(plugin, authState, storage, new VerifiedSessions(),
-                ignored -> { }, ignored -> { }, name -> false, (name, password) -> true,
+                ignored -> { }, ignored -> { }, name -> false,
                 (name, address) -> false, Runnable::run);
             listener.profileFactory = (uuid, name) -> profileProxy(name, uuid);
             AsyncPlayerPreLoginEvent event = event("ClaimedName", paperOfflineUuid("ClaimedName"));
@@ -961,7 +730,7 @@ class CommitBeforeGrantTest {
             plugin.getServer().getBanList(BanList.Type.NAME)
                 .addBan(original.toString(), "test", (Date) null, "test");
             LoginListener listener = new LoginListener(plugin, new AuthState(), storage, new VerifiedSessions(),
-                ignored -> { }, ignored -> { }, name -> false, (name, password) -> true,
+                ignored -> { }, ignored -> { }, name -> false,
                 (name, address) -> false, Runnable::run);
             listener.profileFactory = (uuid, name) -> profileProxy(name, uuid);
             AsyncPlayerPreLoginEvent event = event("ClaimedName", original);
@@ -983,99 +752,9 @@ class CommitBeforeGrantTest {
             ("OfflinePlayer:" + name).getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
-    @Test
-    void failedGrantAfterRegistrationLeavesNoEventMarker() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("grant-throws-registration.db"))) {
-            VerifiedSessions sessions = new VerifiedSessions();
-            sessions.put(session(true, false));
-            List<String> registrations = new ArrayList<>();
-            AuthState authState = new AuthState();
-            LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
-                ignored -> { }, name -> { throw new IllegalStateException("grant failed"); },
-                name -> false, (name, password) -> {
-                    registrations.add(name);
-                    return true;
-                }, (name, address) -> false, Runnable::run);
-            AsyncPlayerPreLoginEvent event = event();
 
-            listener.onAsyncPreLogin(event);
 
-            assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, event.getLoginResult());
-            assertEquals(List.of("Notch"), registrations, "registration may commit before a later grant throws");
-            assertFalse(authState.isAuthenticated(TestUuids.of("notch")));
 
-            listener.onPlayerJoin(joinEvent(player()));
-
-            assertTrue(TestPlugin.firedEvents().isEmpty(),
-                "a failed pre-login must leave no marker that fires RegisterEvent/LoginEvent");
-        }
-    }
-
-    @Test
-    void rejectedJoinClearsPendingRegistrationIntent() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("rejected-join.db"))) {
-            VerifiedSessions sessions = new VerifiedSessions();
-            sessions.put(session(true, false));
-            List<String> registrations = new ArrayList<>();
-            LoginListener listener = listener(storage, sessions, ignored -> { }, ignored -> { },
-                name -> false, (name, password) -> {
-                    registrations.add(name);
-                    return true;
-                });
-            AsyncPlayerPreLoginEvent preLogin = event();
-
-            listener.onAsyncPreLogin(preLogin);
-
-            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, preLogin.getLoginResult());
-            assertEquals(List.of("Notch"), registrations);
-
-            listener.onConnectionValidateLogin(validateEvent("Notch", false, false));
-            assertTrue(TestPlugin.firedEvents().isEmpty(), "a rejected join must not fire compatibility events");
-            assertTrue(pendingRegistrations(listener).isEmpty(), "validate-rejected must consume the marker");
-
-            PlayerJoinEvent retry = joinEvent(player(new ArrayList<>()));
-            listener.onPlayerJoin(retry);
-
-            assertEquals(List.of("Notch"), registrations, "no duplicate registration on retry");
-            assertTrue(TestPlugin.firedEvents().isEmpty(), "a rejected join must not leave a stale event marker");
-        }
-    }
-
-    @Test
-    void registrationFailureDisallowsAtPreLogin() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("login-fail.db"))) {
-            VerifiedSessions sessions = new VerifiedSessions();
-            sessions.put(session(true, false));
-            LoginListener listener = listener(storage, sessions, ignored -> { }, ignored -> { },
-                name -> false, (name, password) -> false);
-            AsyncPlayerPreLoginEvent event = event();
-            listener.onAsyncPreLogin(event);
-
-            assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, event.getLoginResult());
-            listener.onPlayerJoin(joinEvent(player()));
-            assertTrue(TestPlugin.firedEvents().isEmpty(), "a failed registration must not fire events");
-        }
-    }
-
-    @Test
-    void registrationFailureClearsAuthenticatedState() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("register-fail-auth-state.db"))) {
-            VerifiedSessions sessions = new VerifiedSessions();
-            sessions.put(session(true, false));
-            AuthState authState = new AuthState();
-            LoginListener listener = listener(authState, storage, sessions, ignored -> { }, ignored -> { },
-                name -> false, (name, password) -> false);
-            AsyncPlayerPreLoginEvent preLogin = event();
-
-            listener.onAsyncPreLogin(preLogin);
-
-            assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, preLogin.getLoginResult());
-            assertFalse(authState.isAuthenticated(TestUuids.of("Notch")),
-                "a registration failure must not leave stale in-memory authentication");
-            assertTrue(TestPlugin.firedEvents().stream().noneMatch(fired -> fired instanceof LoginEvent),
-                "a failed registration must not fire the compatibility LoginEvent");
-        }
-    }
 
     @Test
     void autoLoginGrantMarksPlayerAuthenticated() throws Exception {
@@ -1133,7 +812,7 @@ class CommitBeforeGrantTest {
             // offline UUID coincides), disconnected before join, so no quit/kick ever cleared it.
             authState.authenticate(offlineUuid);
             LoginListener listener = listener(authState, storage, new VerifiedSessions(),
-                ignored -> { }, ignored -> { }, name -> true, (name, password) -> true);
+                ignored -> { }, ignored -> { }, name -> true);
             AsyncPlayerPreLoginEvent event = event("Notch", offlineUuid);
 
             listener.onAsyncPreLogin(event);
@@ -1172,7 +851,7 @@ class CommitBeforeGrantTest {
             AuthState authState = new AuthState();
             authState.authenticate(TestUuids.of("Notch"));
             LoginListener listener = listener(authState, storage, sessions,
-                ignored -> { }, ignored -> { }, name -> true, (name, password) -> true);
+                ignored -> { }, ignored -> { }, name -> true);
             AsyncPlayerPreLoginEvent event = event();
 
             listener.onAsyncPreLogin(event);
@@ -1237,7 +916,7 @@ class CommitBeforeGrantTest {
             AuthState authState = new AuthState();
             authState.authenticate(TestUuids.of("Notch"));
             LoginListener listener = listener(authState, storage, sessions,
-                ignored -> { }, ignored -> { }, name -> true, (name, password) -> true);
+                ignored -> { }, ignored -> { }, name -> true);
             AsyncPlayerPreLoginEvent event = event();
 
             listener.onAsyncPreLogin(event);
@@ -1248,33 +927,6 @@ class CommitBeforeGrantTest {
         }
     }
 
-    @Test
-    void registrationHappensOnPreLoginWorker() throws Exception {
-        try (Storage storage = new Storage(temporaryDirectory.resolve("worker.db"))) {
-            VerifiedSessions sessions = new VerifiedSessions();
-            sessions.put(session(true, false));
-            List<String> registrationThreads = new ArrayList<>();
-            LoginListener listener = new LoginListener(plugin(), new AuthState(), storage, sessions,
-                ignored -> { }, ignored -> { }, name -> false, (name, password) -> {
-                    registrationThreads.add(Thread.currentThread().getName());
-                    return true;
-                }, (name, address) -> false, Runnable::run);
-            AsyncPlayerPreLoginEvent event = event();
-
-            Thread worker = new Thread(() -> listener.onAsyncPreLogin(event), "pre-login-worker");
-            worker.start();
-            worker.join();
-
-            assertEquals(List.of("pre-login-worker"), registrationThreads);
-            assertTrue(TestPlugin.firedEvents().isEmpty(), "events must wait for PlayerJoinEvent");
-
-            listener.onPlayerJoin(joinEvent(player()));
-
-            assertEquals(List.of("pre-login-worker"), registrationThreads, "onPlayerJoin must not register");
-            assertEquals(1, TestPlugin.firedEvents().stream().filter(RegisterEvent.class::isInstance).count());
-            assertEquals(1, TestPlugin.firedEvents().stream().filter(LoginEvent.class::isInstance).count());
-        }
-    }
 
     @Test
     void passwordOnceCommitRunsOnCallingThreadAndSchedulesMainCallbacks() throws Exception {
@@ -1284,7 +936,7 @@ class CommitBeforeGrantTest {
             List<Runnable> mainCallbacks = new ArrayList<>();
             AuthState authState = new AuthState();
             LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
-                ignored -> { }, ignored -> { }, name -> true, (name, password) -> true,
+                ignored -> { }, ignored -> { }, name -> true,
                 (name, address) -> false, mainCallbacks::add);
             List<String> kicks = new ArrayList<>();
             AtomicReference<String> callerThread = new AtomicReference<>();
@@ -1325,7 +977,7 @@ class CommitBeforeGrantTest {
         List<Runnable> mainCallbacks = new ArrayList<>();
         AuthState authState = new AuthState();
         LoginListener listener = new LoginListener(plugin(), authState, storage, sessions,
-            ignored -> { }, ignored -> { }, name -> true, (name, password) -> true,
+            ignored -> { }, ignored -> { }, name -> true,
             (name, address) -> false, mainCallbacks::add);
         List<String> kicks = new ArrayList<>();
 
@@ -1409,33 +1061,29 @@ class CommitBeforeGrantTest {
     }
 
     private static LoginListener listener(Storage storage, VerifiedSessions sessions, List<String> grants) {
-        return listener(storage, sessions, ignored -> { }, grants::add, name -> true,
-            (name, password) -> true);
+        return listener(storage, sessions, ignored -> { }, grants::add, name -> true);
     }
 
     private static LoginListener listener(Storage storage, VerifiedSessions sessions,
                                                 Consumer<String> released, Consumer<String> grant) {
-        return listener(storage, sessions, released, grant, name -> true, (name, password) -> true);
+        return listener(storage, sessions, released, grant, name -> true);
     }
 
     private static LoginListener listener(Storage storage, VerifiedSessions sessions,
                                                 Consumer<String> released, Consumer<String> grant,
-                                                Predicate<String> isRegistered,
-                                                BiPredicate<String, String> register) {
-        return listener(new AuthState(), storage, sessions, released, grant, isRegistered, register);
+                                                Predicate<String> isRegistered) {
+        return listener(new AuthState(), storage, sessions, released, grant, isRegistered);
     }
 
     private static LoginListener listener(AuthState authState, Storage storage, VerifiedSessions sessions,
                                                 Consumer<String> released, Consumer<String> grant) {
-        return listener(authState, storage, sessions, released, grant, name -> true,
-            (name, password) -> true);
+        return listener(authState, storage, sessions, released, grant, name -> true);
     }
 
     private static LoginListener listener(AuthState authState, Storage storage, VerifiedSessions sessions,
                                                 Consumer<String> released, Consumer<String> grant,
-                                                Predicate<String> isRegistered,
-                                                BiPredicate<String, String> register) {
-        return new LoginListener(plugin(), authState, storage, sessions, released, grant, isRegistered, register,
+                                                Predicate<String> isRegistered) {
+        return new LoginListener(plugin(), authState, storage, sessions, released, grant, isRegistered,
             (name, address) -> false, Runnable::run);
     }
 
@@ -1506,13 +1154,6 @@ class CommitBeforeGrantTest {
                 }
                 default -> null;
             });
-    }
-
-    @SuppressWarnings("unchecked")
-    private static java.util.Map<String, String> pendingRegistrations(LoginListener listener) throws Exception {
-        Field field = LoginListener.class.getDeclaredField("pendingRegistrations");
-        field.setAccessible(true);
-        return (java.util.Map<String, String>) field.get(listener);
     }
 
     private static VerifiedSession session() {

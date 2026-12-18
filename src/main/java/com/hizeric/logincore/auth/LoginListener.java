@@ -32,9 +32,6 @@ import org.bukkit.plugin.Plugin;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.SocketAddress;
-import java.security.SecureRandom;
-import java.util.Base64;
 import java.util.Collections;
 import java.util.Locale;
 import java.util.Map;
@@ -64,17 +61,8 @@ public final class LoginListener implements Listener {
     private final Consumer<String> onVerifiedLogin;
     private final Consumer<String> grant;
     private final Predicate<String> isRegistered;
-    private final BiPredicate<String, String> register;
     private final BiPredicate<String, InetAddress> isBanned;
     private final Consumer<Runnable> onMain;
-    private static final long PENDING_REGISTRATION_TTL_MILLIS = 60_000L;
-
-    // Registration is committed at pre-login; only an event marker survives to join/validate.
-    // Key (name@ip@finalProfileUuid) -> account_token minted at row creation ("" when the seam
-    // created no row), so a rejected join can delete exactly the row this attempt created and
-    // a simultaneous same-name@IP connection with a different final UUID cannot claim it (#40).
-    private final Map<String, String> pendingRegistrations = new ConcurrentHashMap<>();
-    private final Map<String, Long> pendingRegistrationCreatedAt = new ConcurrentHashMap<>();
     // Pre-login events whose profile UUID the LOWEST handler actually changed; consumed by the
     // HIGHEST handler (entry removed there; weak keys so an event that never reaches it cannot leak).
     private final Map<AsyncPlayerPreLoginEvent, Boolean> switchedProfiles =
@@ -84,7 +72,6 @@ public final class LoginListener implements Listener {
     /** Seam for tests: exact-profile creation needs a live server; production uses Paper's API. */
     java.util.function.BiFunction<UUID, String, com.destroystokyo.paper.profile.PlayerProfile> profileFactory =
         Bukkit::createProfileExact;
-    private final SecureRandom secureRandom = new SecureRandom();
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
     private boolean migrationEnabled = true;
     private boolean cookieEnabled = true;
@@ -122,13 +109,7 @@ public final class LoginListener implements Listener {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin,
             name -> await(storage.setLoggedIn(name)),
             name -> await(storage.isRegistered(name)),
-            (name, password) -> {
-                if (!await(storage.registerPlayer(name, password))) {
-                    return false;
-                }
-                await(storage.setLoggedIn(name));
-                return true;
-            }, bukkitBanCheck(plugin), mainThreadExecutor(plugin), bedrock, bedrockEnabled);
+            bukkitBanCheck(plugin), mainThreadExecutor(plugin), bedrock, bedrockEnabled);
         this.migrationEnabled = migrationEnabled;
         this.cookieEnabled = cookieEnabled;
     }
@@ -138,39 +119,33 @@ public final class LoginListener implements Listener {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin,
             name -> await(storage.setLoggedIn(name)),
             name -> await(storage.isRegistered(name)),
-            (name, password) -> {
-                if (!await(storage.registerPlayer(name, password))) {
-                    return false;
-                }
-                await(storage.setLoggedIn(name));
-                return true;
-            }, bukkitBanCheck(plugin), mainThreadExecutor(plugin));
+            bukkitBanCheck(plugin), mainThreadExecutor(plugin));
     }
 
     LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
                         Consumer<String> onVerifiedLogin, Consumer<String> grant) {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, name -> true,
-            (name, password) -> true, bukkitBanCheck(plugin), mainThreadExecutor(plugin));
-    }
-
-    LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
-                        Consumer<String> onVerifiedLogin, Consumer<String> grant,
-                        Predicate<String> isRegistered, BiPredicate<String, String> register) {
-        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, isRegistered, register,
             bukkitBanCheck(plugin), mainThreadExecutor(plugin));
     }
 
     LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
                         Consumer<String> onVerifiedLogin, Consumer<String> grant,
-                        Predicate<String> isRegistered, BiPredicate<String, String> register,
+                        Predicate<String> isRegistered) {
+        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, isRegistered,
+            bukkitBanCheck(plugin), mainThreadExecutor(plugin));
+    }
+
+    LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
+                        Consumer<String> onVerifiedLogin, Consumer<String> grant,
+                        Predicate<String> isRegistered,
                         BiPredicate<String, InetAddress> isBanned, Consumer<Runnable> onMain) {
-        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, isRegistered, register,
+        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, isRegistered,
             isBanned, onMain, BedrockSupport.DISABLED, false);
     }
 
     LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
                         Consumer<String> onVerifiedLogin, Consumer<String> grant,
-                        Predicate<String> isRegistered, BiPredicate<String, String> register,
+                        Predicate<String> isRegistered,
                         BiPredicate<String, InetAddress> isBanned, Consumer<Runnable> onMain,
                         BedrockSupport bedrock, boolean bedrockEnabled) {
         this.plugin = plugin;
@@ -185,7 +160,6 @@ public final class LoginListener implements Listener {
         this.onVerifiedLogin = onVerifiedLogin;
         this.grant = grant;
         this.isRegistered = isRegistered;
-        this.register = register;
         this.isBanned = isBanned;
         this.onMain = onMain;
         this.bedrock = bedrock != null ? bedrock : BedrockSupport.DISABLED;
@@ -460,39 +434,12 @@ public final class LoginListener implements Listener {
                 event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("account-conflict"));
                 return;
             }
-            // A migrated rename already committed its accounts row; registering here would kick
-            // the premium as "name already exists". All other auto-login paths keep the guard.
-            boolean needsRegistration = session.shouldRegister() && result != CommitResult.MIGRATED;
-            if (needsRegistration) {
-                // No isRegistered re-check after commitIdentity (#40): the pre-commit check above
-                // is the gate, and registerPlayer's unique-constrained insert is the atomic
-                // backstop. A re-check here raced the persisted identity commit — kicking on a
-                // name registered in between left the premium link committed against an account
-                // this attempt did not create.
-                if (!register.test(event.getName(), randomPassword())) {
-                    plugin.getLogger().severe("Could not prepare the account for " + logName(event.getName()));
-                    authState.logout(event.getUniqueId());
-                    event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, message("account-conflict"));
-                    return;
-                }
-            }
+            // Premium players authenticate via the Mojang handshake: commitIdentity already wrote
+            // the PREMIUM link, so no password account is minted at pre-login and there is no
+            // unrecoverable random password (issue #70).
             authState.authenticate(event.getUniqueId());
             grant.accept(event.getName());
             onVerifiedLogin.accept(session.connectionId());
-            // Mark for events only after every step succeeded, so a failure caught below cannot
-            // leave a marker that later disallows a retry as an existing account.
-            if (needsRegistration) {
-                String key = registrationKey(event.getName(), event.getAddress(), event.getUniqueId());
-                String token = "";
-                try {
-                    token = await(storage.authmeToken(event.getName())).orElse("");
-                } catch (CompletionException | RejectedExecutionException ex) {
-                    plugin.getLogger().log(Level.WARNING, "Could not read the created account token for "
-                        + logName(event.getName()), ex);
-                }
-                pendingRegistrations.put(key, token);
-                pendingRegistrationCreatedAt.put(key, System.currentTimeMillis());
-            }
         } catch (RuntimeException ex) {
             plugin.getLogger().log(Level.SEVERE, "Login verification rejected the verified login for "
                 + logName(event.getName()), ex);
@@ -716,10 +663,6 @@ public final class LoginListener implements Listener {
             }
             try {
                 InetSocketAddress address = squatter.getAddress();
-                String key = registrationKey(name, address == null ? null : address.getAddress(),
-                    squatter.getUniqueId());
-                pendingRegistrations.remove(key);
-                pendingRegistrationCreatedAt.remove(key);
                 verifiedSessions.consume(name, address);
                 authState.logout(squatter.getUniqueId());
                 squatter.kick(message("account-conflict"));
@@ -729,35 +672,6 @@ public final class LoginListener implements Listener {
                     + logName(name), ex);
             }
         });
-    }
-
-    /**
-     * Sweeps pending-registration markers older than 60s (a connection that dropped before
-     * join never consumes its marker) and deletes the token-matched orphan rows.
-     * Runs on the async rate-cleanup task; never blocks the caller on storage.
-     */
-    public void sweepStalePendingRegistrations() {
-        long cutoff = System.currentTimeMillis() - PENDING_REGISTRATION_TTL_MILLIS;
-        for (Map.Entry<String, Long> entry : pendingRegistrationCreatedAt.entrySet()) {
-            if (entry.getValue() > cutoff) {
-                continue;
-            }
-            String key = entry.getKey();
-            if (!pendingRegistrationCreatedAt.remove(key, entry.getValue())) {
-                continue;
-            }
-            String token = pendingRegistrations.remove(key);
-            if (token == null || token.isBlank()) {
-                continue;
-            }
-            String name = key.substring(0, key.indexOf('@'));
-            storage.deleteAccountIfToken(name, token).whenComplete((deleted, error) -> {
-                if (error != null) {
-                    plugin.getLogger().log(Level.WARNING, "Could not sweep orphaned pending registration for "
-                        + logName(name), error);
-                }
-            });
-        }
     }
 
     /**
@@ -779,30 +693,8 @@ public final class LoginListener implements Listener {
         if (player == null) {
             return;
         }
-        String name = player.getName();
-        InetSocketAddress address = player.getAddress();
-        String key = registrationKey(name, address == null ? null : address.getAddress(),
-            player.getUniqueId());
-        String createdToken = pendingRegistrations.remove(key);
-        pendingRegistrationCreatedAt.remove(key);
-        if (createdToken != null) {
-            if (!authState.isAuthenticated(player.getUniqueId())) {
-                // Stale marker: the attempt that created it disconnected before join (e.g.
-                // during configuration) and THIS join is a different, unauthenticated
-                // connection. It must not inherit the registration: no cookie (which would
-                // mint a token and replace the victim's live one) and no Register/Login
-                // events (downstream treats LoginEvent as the authenticated signal). The
-                // marker is already removed, so the sweep will never see it — delete the
-                // token-matched orphan row explicitly.
-                deleteTokenMatchedOrphan(name, createdToken);
-                return;
-            }
-            storeAccountCookie(player);
-            plugin.getServer().getPluginManager().callEvent(new RegisterEvent(player));
-            plugin.getServer().getPluginManager().callEvent(new LoginEvent(player));
-            return;
-        }
-        // Pre-authenticated premium auto-login: no registration, and the password hook is not used.
+        // Premium players authenticate via the Mojang handshake; no password account is minted
+        // at pre-login, so there is no registration marker to consume here.
         if (authState.isAuthenticated(player.getUniqueId())) {
             // Phase 3 pattern: read the committed token (the migration's new token on a rename)
             // and store the cookie on main, best-effort.
@@ -813,17 +705,8 @@ public final class LoginListener implements Listener {
 
     /**
      * Rejected-branch counterpart of {@link #onPlayerJoin}: when Paper's login validation rejects
-     * a connection (ban/whitelist/full/...), delete exactly the account row this attempt created
-     * at pre-login. MONITOR and read-only: this handler never modifies the event. The event fires
-     * in both the login and configuration phases, and its connection is phase-specific
-     * ({@link PlayerLoginConnection} or {@link PlayerConfigurationConnection} since 1.21.7), which
-     * is where the profile name comes from — the marker key is built from the pre-login name and
-     * address, and the connection supplies the equivalents. If neither phase type (or no name) is
-     * available the marker cannot be derived and is left to
-     * {@link #sweepStalePendingRegistrations()}. When address resolution yields no usable IP
-     * (a non-INET address with a null client address), the computed registration key cannot match
-     * the marker and orphan cleanup likewise falls back to that sweep. A second fire is a no-op:
-     * the marker is gone.
+     * a connection (ban/whitelist/full/...), log out both profile UUIDs this connection presented
+     * so in-flight auth cannot linger. MONITOR and read-only: this handler never modifies the event.
      */
     @EventHandler(priority = EventPriority.MONITOR)
     public void onConnectionValidateLogin(PlayerConnectionValidateLoginEvent event) {
@@ -868,34 +751,6 @@ public final class LoginListener implements Listener {
         if (name == null || name.isBlank()) {
             return;
         }
-        SocketAddress socketAddress = connection.getAddress();
-        InetAddress ip = socketAddress instanceof InetSocketAddress inetSocketAddress
-            ? inetSocketAddress.getAddress() : null;
-        if (ip == null && connection.getClientAddress() != null) {
-            ip = connection.getClientAddress().getAddress();
-        }
-        String key = registrationKey(name, ip, uuid);
-        String createdToken = pendingRegistrations.remove(key);
-        pendingRegistrationCreatedAt.remove(key);
-        if (createdToken == null || createdToken.isBlank()) {
-            return;
-        }
-        // This attempt created the row at pre-login; the join was rejected, so delete exactly
-        // that row (token-matched) instead of orphaning the account.
-        deleteTokenMatchedOrphan(name, createdToken);
-    }
-
-    /** Deletes exactly the account row minted with {@code token}; a blank token deletes nothing. */
-    private void deleteTokenMatchedOrphan(String name, String token) {
-        if (token == null || token.isBlank()) {
-            return;
-        }
-        storage.deleteAccountIfToken(name, token).whenComplete((deleted, error) -> {
-            if (error != null) {
-                plugin.getLogger().log(Level.WARNING, "Could not delete orphaned account for "
-                    + logName(name), error);
-            }
-        });
     }
 
     /**
@@ -976,11 +831,6 @@ public final class LoginListener implements Listener {
 
     private enum CommitResult { COMMITTED, MIGRATED, CONFLICT }
 
-    private static String registrationKey(String name, InetAddress address, UUID profileUuid) {
-        return name.toLowerCase(Locale.ROOT) + "@" + (address == null ? "" : address.getHostAddress())
-            + "@" + (profileUuid == null ? "" : profileUuid);
-    }
-
     private Component message(String key) {
         if (plugin instanceof com.hizeric.logincore.LoginCore core) {
             String configured = core.getSettings().message(key);
@@ -998,15 +848,5 @@ public final class LoginListener implements Listener {
             text = "<red>Login verification failed.";
         }
         return miniMessage.deserialize(text);
-    }
-
-    // shortcut: premium auto-registration mints a 32-byte random password no user knows; if
-    // premium verification later fails the account is unrecoverable via password and must be
-    // reset by an administrator or re-verified through the premium handshake. Upgrade to a
-    // documented recovery flow (admin reset / premium re-verify) when product scope allows.
-    private String randomPassword() {
-        byte[] bytes = new byte[32];
-        secureRandom.nextBytes(bytes);
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 }

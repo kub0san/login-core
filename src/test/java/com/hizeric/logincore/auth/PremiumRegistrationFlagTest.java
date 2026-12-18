@@ -9,7 +9,6 @@ import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.session.VerifiedSessions.VerifiedSession;
 import com.hizeric.logincore.storage.Storage;
 import org.bukkit.entity.Player;
-import org.bukkit.event.Event;
 import net.kyori.adventure.text.Component;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -20,10 +19,6 @@ import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -40,55 +35,6 @@ class PremiumRegistrationFlagTest {
     @TempDir
     Path temporaryDirectory;
 
-    @Test
-    void deferredPremiumRegistrationIsLoggedInInTheDatabase() throws Exception {
-        Path database = temporaryDirectory.resolve("premium.db");
-        try (Storage storage = new Storage(database)) {
-            VerifiedSessions sessions = new VerifiedSessions();
-            assertTrue(sessions.put(session()));
-            LoginListener listener = new LoginListener(
-                plugin(), new AuthState(), storage, sessions, ignored -> { },
-                ignored -> { },                 // grant
-                name -> false,                  // isRegistered: account not yet registered
-                (name, password) -> {           // register: actually create the account row
-                    try {
-                        if (!storage.registerPlayer(name, password)
-                                .get(5, java.util.concurrent.TimeUnit.SECONDS)) {
-                            return false;
-                        }
-                        storage.setLoggedIn(name)
-                                .get(5, java.util.concurrent.TimeUnit.SECONDS);
-                        return true;
-                    } catch (Exception ex) {
-                        return false;
-                    }
-                },
-                (name, address) -> false,       // isBanned
-                Runnable::run                   // onMain: runs inline (no live scheduler in TestPlugin)
-            );
-
-            AsyncPlayerPreLoginEvent preLogin = preLoginEvent();
-            listener.onAsyncPreLogin(preLogin);
-            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, preLogin.getLoginResult());
-            assertEquals(1, loggedFlag(database),
-                "the DB login flag must be set during pre-login, not at PlayerJoinEvent");
-            assertTrue(TestPlugin.firedEvents().isEmpty(), "events wait for PlayerJoinEvent");
-
-            List<String> kicks = new ArrayList<>();
-            listener.onPlayerJoin(new PlayerJoinEvent(player(kicks), Component.text("hi")));
-            assertTrue(kicks.isEmpty(), kicks.toString());
-
-            List<Event> fired = TestPlugin.firedEvents();
-            assertEquals(2, fired.size(), fired.toString());
-            assertEquals(1, fired.stream().filter(RegisterEvent.class::isInstance)
-                .filter(event -> NAME.equals(((RegisterEvent) event).getPlayer().getName())).count());
-            assertEquals(1, fired.stream().filter(LoginEvent.class::isInstance)
-                .filter(event -> NAME.equals(((LoginEvent) event).getPlayer().getName())).count());
-
-            assertEquals(1, loggedFlag(database),
-                "a deferred premium registration must be persisted as logged in");
-        }
-    }
 
     @Test
     void premiumAutoLoginFiresLoginEvent() throws Exception {
@@ -104,7 +50,7 @@ class PremiumRegistrationFlagTest {
             // cookie store hops through onMain before touching the player.
             LoginListener listener = new LoginListener(
                 plugin(), authState, storage, sessions, ignored -> { }, ignored -> { },
-                name -> true, (name, password) -> true, (name, address) -> false, Runnable::run);
+                name -> true, (name, address) -> false, Runnable::run);
 
             AsyncPlayerPreLoginEvent preLogin = preLoginEvent();
             listener.onAsyncPreLogin(preLogin);
@@ -168,19 +114,6 @@ class PremiumRegistrationFlagTest {
                 case "kickPlayer" -> { kicks.add("kickPlayer"); yield null; }
                 default -> null;
             });
-    }
-
-    private static int loggedFlag(Path database) throws Exception {
-        Class.forName("org.sqlite.JDBC");
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database.toAbsolutePath());
-             PreparedStatement statement = connection.prepareStatement(
-                 "SELECT isLogged FROM accounts WHERE username = ? COLLATE NOCASE")) {
-            statement.setString(1, NAME);
-            try (ResultSet result = statement.executeQuery()) {
-                assertTrue(result.next(), "the premium registration must create an account row");
-                return result.getInt("isLogged");
-            }
-        }
     }
 
     private static TestPlugin plugin() {
