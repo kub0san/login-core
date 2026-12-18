@@ -572,8 +572,10 @@ public final class LoginListener implements Listener {
      * True when a player with this login name (case-insensitive) is already online. Bedrock
      * logins are exempt (Floodgate owns that identity path). The lookup itself is main-thread
      * state (Phase A H-4, as in {@link #evictOnlineSquatter}): off-main callers hop via
-     * {@code onMain} and wait bounded — timeout/interrupt/failure fails OPEN, so a slow or
-     * stuck main thread never hangs logins. Already on the main thread, lookup runs inline.
+     * {@code onMain} and wait bounded — timeout/interrupt/failure fails CLOSED (returns true,
+     * refusing the login), so a slow or stuck main thread blocks logins rather than allowing a
+     * duplicate name. Already on the main thread, lookup runs inline and a lookup error fails
+     * open to avoid blocking logins on a transient Bukkit API hiccup.
      */
     private boolean isDuplicateOnline(AsyncPlayerPreLoginEvent event) {
         if (bedrockEnabled && bedrock.isBedrock(event.getUniqueId())) {
@@ -601,12 +603,12 @@ public final class LoginListener implements Listener {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             plugin.getLogger().log(Level.FINE, "Duplicate check interrupted for "
-                + logName(event.getName()) + "; failing open", ex);
-            return false;
+                + logName(event.getName()) + "; failing closed", ex);
+            return true;
         } catch (ExecutionException | TimeoutException | RuntimeException ex) {
             plugin.getLogger().log(Level.FINE, "Could not check for an online duplicate of "
-                + logName(event.getName()), ex);
-            return false;
+                + logName(event.getName()) + "; failing closed", ex);
+            return true;
         }
     }
 
