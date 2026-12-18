@@ -132,22 +132,29 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         this.shadowMode = "SHADOW".equalsIgnoreCase(config.getString("mode", "ENFORCE"));
         this.existingAccountPolicy = config.getString("existing-account-policy", "REQUIRE_PASSWORD_ONCE");
         Map<String, String> snapshot = new java.util.HashMap<>();
-        var section = config.getConfigurationSection("messages");
-        if (section != null) {
-            for (String key : section.getKeys(false)) {
-                String value = section.getString(key);
-                if (value != null) {
-                    snapshot.put(key, value);
-                }
-            }
-        }
         if (plugin instanceof com.hizeric.logincore.LoginCore core) {
-            // Language overrides (messages/<language>.yml) win over inline config strings;
-            // snapshotted at construction, so changing them is restart-only (see Settings).
+            // Inline config.yml messages and language overrides come from the Settings
+            // snapshot, so reload consistently refuses changes to them (restart-only keys).
             for (String key : com.hizeric.logincore.config.Settings.MESSAGE_KEYS) {
+                String inline = core.getSettings().inlineMessages().get(key);
+                if (inline != null) {
+                    snapshot.put(key, inline);
+                }
                 String override = core.getSettings().messageOverrides().get(key);
                 if (override != null) {
                     snapshot.put(key, override);
+                }
+            }
+        } else {
+            // Non-LoginCore plugins (e.g. tests) have no Settings snapshot; read inline
+            // messages straight from the config section instead.
+            var section = config.getConfigurationSection("messages");
+            if (section != null) {
+                for (String key : section.getKeys(false)) {
+                    String value = section.getString(key);
+                    if (value != null) {
+                        snapshot.put(key, value);
+                    }
                 }
             }
         }

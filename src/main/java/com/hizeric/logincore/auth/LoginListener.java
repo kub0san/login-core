@@ -95,8 +95,10 @@ public final class LoginListener implements Listener {
     /** Production wiring: LoginCore supplies the effective (Q7-reconciled) config toggles. */
     public LoginListener(Plugin plugin, AuthState authState, Storage storage,
                                VerifiedSessions verifiedSessions, Consumer<String> onVerifiedLogin,
-                               boolean migrationEnabled, boolean cookieEnabled) {
-        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin);
+                               boolean migrationEnabled, boolean cookieEnabled,
+                                boolean usePremiumUuid, boolean stableOfflineUuid) {
+        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin,
+            usePremiumUuid, stableOfflineUuid);
         this.migrationEnabled = migrationEnabled;
         this.cookieEnabled = cookieEnabled;
     }
@@ -105,52 +107,63 @@ public final class LoginListener implements Listener {
     public LoginListener(Plugin plugin, AuthState authState, Storage storage,
                                VerifiedSessions verifiedSessions, Consumer<String> onVerifiedLogin,
                                boolean migrationEnabled, boolean cookieEnabled,
-                               BedrockSupport bedrock, boolean bedrockEnabled) {
+                               BedrockSupport bedrock, boolean bedrockEnabled,
+                            boolean usePremiumUuid, boolean stableOfflineUuid) {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin,
             name -> await(storage.setLoggedIn(name)),
             name -> await(storage.isRegistered(name)),
-            bukkitBanCheck(plugin), mainThreadExecutor(plugin), bedrock, bedrockEnabled);
+            bukkitBanCheck(plugin), mainThreadExecutor(plugin), bedrock, bedrockEnabled,
+            usePremiumUuid, stableOfflineUuid);
         this.migrationEnabled = migrationEnabled;
         this.cookieEnabled = cookieEnabled;
     }
 
     public LoginListener(Plugin plugin, AuthState authState, Storage storage,
-                               VerifiedSessions verifiedSessions, Consumer<String> onVerifiedLogin) {
+                               VerifiedSessions verifiedSessions, Consumer<String> onVerifiedLogin,
+                                   boolean usePremiumUuid, boolean stableOfflineUuid) {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin,
             name -> await(storage.setLoggedIn(name)),
             name -> await(storage.isRegistered(name)),
-            bukkitBanCheck(plugin), mainThreadExecutor(plugin));
-    }
-
-    LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
-                        Consumer<String> onVerifiedLogin, Consumer<String> grant) {
-        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, name -> true,
-            bukkitBanCheck(plugin), mainThreadExecutor(plugin));
+            bukkitBanCheck(plugin), mainThreadExecutor(plugin),
+            usePremiumUuid, stableOfflineUuid);
     }
 
     LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
                         Consumer<String> onVerifiedLogin, Consumer<String> grant,
-                        Predicate<String> isRegistered) {
-        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, isRegistered,
-            bukkitBanCheck(plugin), mainThreadExecutor(plugin));
+                        boolean usePremiumUuid, boolean stableOfflineUuid) {
+        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, name -> true,
+            bukkitBanCheck(plugin), mainThreadExecutor(plugin),
+            usePremiumUuid, stableOfflineUuid);
     }
 
     LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
                         Consumer<String> onVerifiedLogin, Consumer<String> grant,
                         Predicate<String> isRegistered,
-                        BiPredicate<String, InetAddress> isBanned, Consumer<Runnable> onMain) {
+                        boolean usePremiumUuid, boolean stableOfflineUuid) {
         this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, isRegistered,
-            isBanned, onMain, BedrockSupport.DISABLED, false);
+            bukkitBanCheck(plugin), mainThreadExecutor(plugin),
+            usePremiumUuid, stableOfflineUuid);
     }
 
     LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
                         Consumer<String> onVerifiedLogin, Consumer<String> grant,
                         Predicate<String> isRegistered,
                         BiPredicate<String, InetAddress> isBanned, Consumer<Runnable> onMain,
-                        BedrockSupport bedrock, boolean bedrockEnabled) {
+                        boolean usePremiumUuid, boolean stableOfflineUuid) {
+        this(plugin, authState, storage, verifiedSessions, onVerifiedLogin, grant, isRegistered,
+            isBanned, onMain, BedrockSupport.DISABLED, false,
+            usePremiumUuid, stableOfflineUuid);
+    }
+
+    LoginListener(Plugin plugin, AuthState authState, Storage storage, VerifiedSessions verifiedSessions,
+                        Consumer<String> onVerifiedLogin, Consumer<String> grant,
+                        Predicate<String> isRegistered,
+                        BiPredicate<String, InetAddress> isBanned, Consumer<Runnable> onMain,
+                        BedrockSupport bedrock, boolean bedrockEnabled,
+                        boolean usePremiumUuid, boolean stableOfflineUuid) {
         this.plugin = plugin;
-        this.usePremiumUuid = plugin.getConfig().getBoolean("use-premium-uuid", true);
-        this.stableOfflineUuid = plugin.getConfig().getBoolean("stable-offline-uuid", true);
+        this.usePremiumUuid = usePremiumUuid;
+        this.stableOfflineUuid = stableOfflineUuid;
         this.identityConflictMessage = plugin.getConfig().getString("messages.identity-conflict");
         this.accountConflictMessage = plugin.getConfig().getString("messages.account-conflict");
         this.authState = authState;
