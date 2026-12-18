@@ -146,12 +146,14 @@ tasks {
     register<xyz.jpenilla.runpaper.task.RunServer>("runServer264") {
         minecraftVersion("26.4")
         jvmArgs("-Xms2G", "-Xmx2G")
+        systemProperty("com.mojang.eula.agree", true)
         pluginJars(named("jar"))
     }
 
     register<xyz.jpenilla.runpaper.task.RunServer>("runServer2641") {
         minecraftVersion("26.4.1")
         jvmArgs("-Xms2G", "-Xmx2G")
+        systemProperty("com.mojang.eula.agree", true)
         pluginJars(named("jar"))
     }
 
