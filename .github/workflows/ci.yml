@@ -30,10 +30,14 @@ jobs:
           cache: gradle
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
-      - name: Clear cached log4j artifacts
-        run: rm -rf ~/.gradle/caches/modules-2/files-2.1/org.apache.logging.log4j
+      - name: Clear cached Gradle artifacts
+        run: rm -rf ~/.gradle/caches
+      - name: Print verification metadata BOM entry
+        run: |
+          sha256sum gradle/verification-metadata.xml
+          grep -A3 'name="log4j-bom" version="2.26.1"' gradle/verification-metadata.xml
       - name: Build and test
-        run: ./gradlew build
+        run: ./gradlew build --no-build-cache --no-configuration-cache
       - name: Print resolved log4j BOM hash
         if: always()
         run: |
