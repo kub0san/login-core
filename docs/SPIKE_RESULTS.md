@@ -142,5 +142,6 @@ Geyser/Floodgate lane exists); the evidence below is the basis for the fail-clos
   Fixture: `src/test/resources/golden/session-key-26-4.properties`.
 - **S8f PacketEvents 2.15.0 shape**: `WrapperLoginClientEncryptionResponse#getClientKeyBytes()`
   returns `byte[]`; `#getSignature()` returns `byte[]` (`javap`).
-- **Not yet verified**: cracked-client regression on 26.4/26.4.1; live mixed-version refusal; 26.3
-  dev-lane regression with the same jar.
+- **Not yet verified**: live cracked-client regression on 26.4/26.4.1, live mixed-version
+  refusal, and a 26.3 dev-lane regression with the same jar — no 778/779 client instances
+  are available. CI boot smoke for 26.4/26.4.1 was added and is green (PR #67).
