@@ -18,6 +18,7 @@ import io.papermc.paper.connection.PlayerConfigurationConnection;
 import io.papermc.paper.connection.PlayerConnection;
 import io.papermc.paper.connection.PlayerLoginConnection;
 import io.papermc.paper.event.connection.PlayerConnectionValidateLoginEvent;
+import io.papermc.paper.ban.BanListType;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.BanList;
@@ -199,9 +200,9 @@ public final class LoginListener implements Listener {
     private static BiPredicate<String, InetAddress> bukkitBanCheck(Plugin plugin) {
         return (name, address) -> {
             BanList names = plugin.getServer().getBanList(BanList.Type.NAME);
-            BanList ips = plugin.getServer().getBanList(BanList.Type.IP);
+            BanList<InetAddress> ips = plugin.getServer().getBanList(BanListType.IP);
             return (names != null && names.isBanned(name))
-                || (ips != null && address != null && ips.isBanned(address.getHostAddress()));
+                || (ips != null && ips.isBanned(address));
         };
     }
 
@@ -364,7 +365,7 @@ public final class LoginListener implements Listener {
                     && event.getLoginResult() == AsyncPlayerPreLoginEvent.Result.ALLOWED
                     && isUuidBanned(event.getUniqueId())) {
                 authState.logout(event.getUniqueId());
-                event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, "You are banned from this server.");
+                event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, Component.text("You are banned from this server."));
                 return;
             }
             // Duplicate-name refusal (always on): a different connection already holds this
@@ -372,7 +373,7 @@ public final class LoginListener implements Listener {
             if (isDuplicateOnline(event)) {
                 authState.logout(event.getUniqueId());
                 event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
-                    "Another player with this name is already online. Please reconnect.");
+                    Component.text("Another player with this name is already online. Please reconnect."));
                 return;
             }
             // Phase C IP-only mode: a live IP-bound session may authenticate this connection
@@ -394,7 +395,7 @@ public final class LoginListener implements Listener {
         if (isBanned.test(event.getName(), event.getAddress()) || isUuidBanned(event.getUniqueId())) {
             consumePendingSession(event, profileSwitched);
             authState.logout(event.getUniqueId());
-            event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, "You are banned from this server.");
+            event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, Component.text("You are banned from this server."));
             return;
         }
         // Duplicate-name refusal, verified path: same rule as the pending-empty branch, but
@@ -405,7 +406,7 @@ public final class LoginListener implements Listener {
             consumePendingSession(event, profileSwitched);
             authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
-                "Another player with this name is already online. Please reconnect.");
+                Component.text("Another player with this name is already online. Please reconnect."));
             return;
         }
         if (session.requiresPasswordOnce()) {
@@ -416,7 +417,7 @@ public final class LoginListener implements Listener {
             if (!isRegistered.test(event.getName())) {
                 consumePendingSession(event, profileSwitched);
                 event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
-                    "Your account changed during login. Please reconnect.");
+                    Component.text("Your account changed during login. Please reconnect."));
             }
             return;
         }
@@ -435,7 +436,7 @@ public final class LoginListener implements Listener {
             if (session.shouldRegister() && isRegistered.test(event.getName()) && !migrationApplies(session)) {
                 authState.logout(event.getUniqueId());
                 event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
-                    "An account with this name already exists. Please reconnect or contact an administrator.");
+                    Component.text("An account with this name already exists. Please reconnect or contact an administrator."));
                 return;
             }
             // Single transactional commit, on the async pre-login thread: never on the main thread.
@@ -459,7 +460,7 @@ public final class LoginListener implements Listener {
             // A pre-login kick gets no PlayerQuitEvent, so clear any authentication set before the failure.
             authState.logout(event.getUniqueId());
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
-                "Authentication could not be completed. Please try again later.");
+                Component.text("Authentication could not be completed. Please try again later."));
         }
     }
 
