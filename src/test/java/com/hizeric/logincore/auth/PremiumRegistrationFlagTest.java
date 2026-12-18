@@ -47,7 +47,25 @@ class PremiumRegistrationFlagTest {
             VerifiedSessions sessions = new VerifiedSessions();
             assertTrue(sessions.put(session()));
             LoginListener listener = new LoginListener(
-                plugin(), new AuthState(), storage, sessions, ignored -> { });
+                plugin(), new AuthState(), storage, sessions, ignored -> { },
+                ignored -> { },                 // grant
+                name -> false,                  // isRegistered: account not yet registered
+                (name, password) -> {           // register: actually create the account row
+                    try {
+                        if (!storage.registerPlayer(name, password)
+                                .get(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                            return false;
+                        }
+                        storage.setLoggedIn(name)
+                                .get(5, java.util.concurrent.TimeUnit.SECONDS);
+                        return true;
+                    } catch (Exception ex) {
+                        return false;
+                    }
+                },
+                (name, address) -> false,       // isBanned
+                Runnable::run                   // onMain: runs inline (no live scheduler in TestPlugin)
+            );
 
             AsyncPlayerPreLoginEvent preLogin = preLoginEvent();
             listener.onAsyncPreLogin(preLogin);

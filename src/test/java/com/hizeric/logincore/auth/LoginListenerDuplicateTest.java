@@ -56,10 +56,10 @@ class LoginListenerDuplicateTest {
     }
 
     @Test
-    void neverCompletingMainHopFailsOpenWithinBound() throws Exception {
+    void neverCompletingMainHopFailsClosedWithinBound() throws Exception {
         try (Storage storage = new Storage(temporaryDirectory.resolve("hop-timeout.db"))) {
             // onMain seam that never runs the task: the lookup hop must time out (fixed 1s
-            // bound in LoginListener) and fail open rather than hang the login.
+            // bound in LoginListener) and fail closed rather than allow a duplicate login.
             LoginListener listener = new LoginListener(TestPlugin.create(), new AuthState(), storage,
                 new VerifiedSessions(), ignored -> { }, name -> { }, name -> true,
                 (name, password) -> true, (name, address) -> false, task -> { });
@@ -70,8 +70,8 @@ class LoginListenerDuplicateTest {
             listener.onAsyncPreLogin(event);
             long elapsedMillis = (System.nanoTime() - started) / 1_000_000;
 
-            assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, event.getLoginResult(),
-                "a stuck main hop must fail open");
+            assertEquals(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, event.getLoginResult(),
+                "a stuck main hop must fail closed and refuse the duplicate login");
             assertTrue(elapsedMillis < 5_000, "bounded wait took " + elapsedMillis + "ms");
         }
     }
