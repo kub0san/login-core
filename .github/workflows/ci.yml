@@ -136,3 +136,85 @@ jobs:
           path: run-1.21.11/logs/
           if-no-files-found: warn
           retention-days: 7
+
+  paper-264-smoke:
+    name: Paper 26.4 smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: gradle
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+      - name: Boot Paper 26.4 with the plugin
+        run: |
+          set -e
+          log=run/logs/latest.log
+          ./gradlew runServer264 --console=plain &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for i in $(seq 1 120); do
+            if [ -f "$log" ] && grep -q "Done (" "$log"; then break; fi
+            if ! kill -0 $pid 2>/dev/null; then break; fi
+            sleep 5
+          done
+          if [ -f "$log" ]; then tail -n 60 "$log"; fi
+          grep -q "Done (" "$log" || { echo "::error::Paper 26.4 never finished starting"; exit 1; }
+          grep -q "Enabling LoginCore" "$log" || { echo "::error::LoginCore never enabled on Paper 26.4"; exit 1; }
+          echo "Paper 26.4 booted and enabled LoginCore."
+      - name: Upload server log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paper-264-smoke-log
+          path: run/logs/
+          if-no-files-found: warn
+          retention-days: 7
+
+  paper-2641-smoke:
+    name: Paper 26.4.1 smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: gradle
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+      - name: Boot Paper 26.4.1 with the plugin
+        run: |
+          set -e
+          log=run/logs/latest.log
+          ./gradlew runServer2641 --console=plain &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for i in $(seq 1 120); do
+            if [ -f "$log" ] && grep -q "Done (" "$log"; then break; fi
+            if ! kill -0 $pid 2>/dev/null; then break; fi
+            sleep 5
+          done
+          if [ -f "$log" ]; then tail -n 60 "$log"; fi
+          grep -q "Done (" "$log" || { echo "::error::Paper 26.4.1 never finished starting"; exit 1; }
+          grep -q "Enabling LoginCore" "$log" || { echo "::error::LoginCore never enabled on Paper 26.4.1"; exit 1; }
+          echo "Paper 26.4.1 booted and enabled LoginCore."
+      - name: Upload server log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paper-2641-smoke-log
+          path: run/logs/
+          if-no-files-found: warn
+          retention-days: 7
