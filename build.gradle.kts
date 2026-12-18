@@ -132,8 +132,8 @@ tasks {
     // Server baselines (exact, as pinned here): compile floor is the timestamped
     // paperApiVersion in gradle.properties (1.21.11-R0.1-20260511.115010-91);
     // the test lane compiles/runs against paperTestApiVersion
-    // (26.3.build.273-stable). The runServer/runServer264 lanes below FLOAT:
-    // minecraftVersion("26.3"/"26.4") resolves the latest patch build of that
+    // (26.3.build.273-stable). The runServer/runServer264/runServer2641 lanes below FLOAT:
+    // minecraftVersion("26.3"/"26.4"/"26.4.1") resolves the latest patch build of that
     // Minecraft version at download time, so the exact server jar depends on
     // when it was fetched -- "which build is deployed" is answered by the jar
     // manifest Git-Sha (code) plus this note (lanes), not by a server pin.
@@ -145,6 +145,12 @@ tasks {
 
     register<xyz.jpenilla.runpaper.task.RunServer>("runServer264") {
         minecraftVersion("26.4")
+        jvmArgs("-Xms2G", "-Xmx2G")
+        pluginJars(named("jar"))
+    }
+
+    register<xyz.jpenilla.runpaper.task.RunServer>("runServer2641") {
+        minecraftVersion("26.4.1")
         jvmArgs("-Xms2G", "-Xmx2G")
         pluginJars(named("jar"))
     }

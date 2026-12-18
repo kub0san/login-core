@@ -7,12 +7,14 @@ import com.github.retrooper.packetevents.protocol.packettype.PacketType;
 import com.github.retrooper.packetevents.protocol.player.User;
 import com.github.retrooper.packetevents.protocol.player.ClientVersion;
 import com.github.retrooper.packetevents.util.crypto.SignatureData;
+import com.github.retrooper.packetevents.wrapper.handshaking.client.WrapperHandshakingClientHandshake;
 import com.github.retrooper.packetevents.wrapper.login.client.WrapperLoginClientEncryptionResponse;
 import com.github.retrooper.packetevents.wrapper.login.client.WrapperLoginClientLoginStart;
 import com.github.retrooper.packetevents.wrapper.login.server.WrapperLoginServerApplyOptions;
 import com.github.retrooper.packetevents.wrapper.login.server.WrapperLoginServerDisconnect;
 import com.github.retrooper.packetevents.wrapper.login.server.WrapperLoginServerEncryptionRequest;
 import io.netty.channel.Channel;
+import io.netty.util.AttributeKey;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import com.hizeric.logincore.bedrock.BedrockSettings;
 import com.hizeric.logincore.command.InputSanitizer;
@@ -62,6 +64,7 @@ import java.util.regex.Pattern;
 public final class PremiumLoginListener extends PacketListenerAbstract implements Listener {
 
     private static final Pattern VALID_NAME = Pattern.compile("^[A-Za-z0-9_]{3,16}$");
+    static final AttributeKey<Integer> HANDSHAKE_PROTOCOL = AttributeKey.valueOf("logincore.handshake-protocol");
     private final JavaPlugin plugin;
     private final Storage storage;
     private final VerifiedSessions verifiedSessions;
@@ -158,8 +161,21 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
         return InputSanitizer.sanitizeForLog(name);
     }
 
+    /** The raw handshake protocol wins: PacketEvents maps unknown newer protocols (779) onto the latest known ClientVersion (778). */
+    static int effectiveProtocol(Channel channel, ClientVersion version) {
+        Integer raw = channel == null ? null : channel.attr(HANDSHAKE_PROTOCOL).get();
+        return raw != null ? raw : version.getProtocolVersion();
+    }
+
     @Override
     public void onPacketReceive(PacketReceiveEvent event) {
+        if (event.getPacketType() == PacketType.Handshaking.Client.HANDSHAKE) {
+            Channel channel = channel(event.getChannel());
+            if (channel != null) {
+                channel.attr(HANDSHAKE_PROTOCOL).set(new WrapperHandshakingClientHandshake(event).getProtocolVersion());
+            }
+            return;
+        }
         if (event.getConnectionState() != ConnectionState.LOGIN) {
             return;
         }
@@ -396,7 +412,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             disconnect(attempt, "lookup-unavailable");
             return;
         }
-        int clientProtocol = attempt.clientVersion.getProtocolVersion();
+        int clientProtocol = effectiveProtocol(attempt.channel, attempt.clientVersion);
         int serverProtocolVersion = serverProtocol.getAsInt();
         HandshakeProtocol.Route route = HandshakeProtocol.route(clientProtocol, serverProtocolVersion);
         attempt.route = route;
@@ -580,7 +596,7 @@ public final class PremiumLoginListener extends PacketListenerAbstract implement
             SessionKeyExchange.SessionKeys keys = SessionKeyExchange.derive(shared,
                 exchange.keyPair.getPublic().getEncoded(), peer.getEncoded(),
                 SessionKeyExchange.SERVER_ID, attempt.name,
-                attempt.clientVersion.getProtocolVersion(), exchange.salt, true);
+                effectiveProtocol(attempt.channel, attempt.clientVersion), exchange.salt, true);
             if (!MessageDigest.isEqual(keys.integritySignature(), signature)) {
                 disconnect(attempt, "verify-failed");
                 return;

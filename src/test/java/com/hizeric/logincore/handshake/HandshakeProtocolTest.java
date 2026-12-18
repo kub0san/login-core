@@ -23,9 +23,10 @@ class HandshakeProtocolTest {
     void rejectsMixedOrUnknownVersions() {
         assertEquals(HandshakeProtocol.Route.UNSUPPORTED, HandshakeProtocol.route(778, 774));
         assertEquals(HandshakeProtocol.Route.UNSUPPORTED, HandshakeProtocol.route(774, 778));
-        assertEquals(HandshakeProtocol.Route.UNSUPPORTED, HandshakeProtocol.route(779, 779),
-            "later revisions are not assumed compatible");
-        assertEquals(HandshakeProtocol.Route.UNSUPPORTED, HandshakeProtocol.route(778, 779));
+        assertEquals(HandshakeProtocol.Route.MODERN, HandshakeProtocol.route(779, 779));
+        assertEquals(HandshakeProtocol.Route.UNSUPPORTED, HandshakeProtocol.route(778, 779),
+            "mixed versions must not be routed as a match");
+        assertEquals(HandshakeProtocol.Route.UNSUPPORTED, HandshakeProtocol.route(779, 778));
         assertEquals(HandshakeProtocol.Route.UNSUPPORTED, HandshakeProtocol.route(-1, 778));
         assertEquals(HandshakeProtocol.Route.UNSUPPORTED, HandshakeProtocol.route(778, -1));
         assertEquals(HandshakeProtocol.Route.UNSUPPORTED, HandshakeProtocol.route(0, 0));

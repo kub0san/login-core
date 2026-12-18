@@ -9,8 +9,8 @@ public final class HandshakeProtocol {
 
     /** First protocol that uses the X25519 exchange (26.4). Drift is guarded by a test against PacketEvents. */
     public static final int FIRST_MODERN_PROTOCOL = 778;
-    /** Exact allowlist: later revisions are a non-goal and must be added deliberately. */
-    static final Set<Integer> MODERN_PROTOCOLS = Set.of(778);
+    /** Exact allowlist: 26.4 (778) and 26.4.1 (779); later revisions are a non-goal and must be added deliberately. */
+    static final Set<Integer> MODERN_PROTOCOLS = Set.of(778, 779);
 
     private HandshakeProtocol() {
     }

@@ -7,6 +7,7 @@ import com.hizeric.logincore.bedrock.BedrockSupport;
 import com.hizeric.logincore.mojang.MojangClient;
 import com.hizeric.logincore.session.VerifiedSessions;
 import com.hizeric.logincore.storage.Storage;
+import org.bukkit.Bukkit;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.security.GeneralSecurityException;
@@ -71,7 +72,27 @@ public final class PremiumHandshakeSupport implements PremiumSupport {
         }
     }
 
-    /** Lazy PacketEvents server protocol; caches only a successful (positive) resolution. */
+    /**
+     * First positive value wins, Paper first: PacketEvents collapses 26.4.1 (779) onto 26.4 (778),
+     * while Paper's {@code UnsafeValues#getProtocolVersion()} reports the true server protocol.
+     */
+    static int resolveServerProtocol(IntSupplier paperProtocol, IntSupplier packetEventsProtocol) {
+        try {
+            int value = paperProtocol.getAsInt();
+            if (value > 0) {
+                return value;
+            }
+        } catch (RuntimeException ignored) {
+            // non-Paper or an API change: fall through to PacketEvents
+        }
+        try {
+            return packetEventsProtocol.getAsInt();
+        } catch (RuntimeException ex) {
+            return -1;
+        }
+    }
+
+    /** Lazy server protocol; caches only a successful (positive) resolution. */
     private static IntSupplier serverProtocol() {
         return new IntSupplier() {
             private volatile int cached = -1;
@@ -83,7 +104,9 @@ public final class PremiumHandshakeSupport implements PremiumSupport {
                     return value;
                 }
                 try {
-                    value = PacketEvents.getAPI().getServerManager().getVersion().getProtocolVersion();
+                    value = resolveServerProtocol(
+                        () -> Bukkit.getUnsafe().getProtocolVersion(),
+                        () -> PacketEvents.getAPI().getServerManager().getVersion().getProtocolVersion());
                 } catch (RuntimeException ex) {
                     value = -1;
                 }

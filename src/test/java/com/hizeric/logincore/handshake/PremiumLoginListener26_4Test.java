@@ -74,6 +74,17 @@ class PremiumLoginListener26_4Test {
     }
 
     @Test
+    void effectiveProtocolPrefersTheRawHandshakeOverClientVersion() {
+        EmbeddedChannel channel = new EmbeddedChannel();
+
+        assertEquals(778, PremiumLoginListener.effectiveProtocol(channel, ClientVersion.V_26_4));
+
+        channel.attr(PremiumLoginListener.HANDSHAKE_PROTOCOL).set(779);
+        assertEquals(779, PremiumLoginListener.effectiveProtocol(channel, ClientVersion.V_26_4));
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
     void unsupportedVersionIsKickedWithVersionMessage() throws Exception {
         TestPlugin plugin = TestPlugin.create();
         plugin.getConfig().set("messages.version-unsupported", "<red>marker-version-unsupported");
